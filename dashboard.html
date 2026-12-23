@@ -1,0 +1,1720 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Benchmark workbench, SIMD bitmask inspector, and live context-aware XSS sandbox for blood-html-template vs Go 1.27.5 html/template.">
+<title>blood-html-template: Context-Aware HTML Engine for Blood v0.0.19</title>
+<style>
+/* Hallmark · shape: app screen · genre: modern-minimal · theme: Precision Telemetry Bench (custom) · contrast: pass · v2.0.0
+ * critique: single-file static benchmark workbench with interactive XSS context sandbox, live AVX2 nibble-swizzle bitmask inspector, and opt-in Slop Mode easter egg
+ */
+:root {
+  --bg: #f3f5f8;
+  --surface: #ffffff;
+  --surface-alt: #eaeff5;
+  --surface-hover: #dfe7f0;
+  --border: #cfd8e3;
+  --border-strong: #9fb0c5;
+  --ink: #111826;
+  --ink-muted: #465366;
+  --ink-faint: #5d6b7d;
+  --blood: #be123c;
+  --blood-deep: #881337;
+  --blood-soft: #ffe4e6;
+  --go: #0e7490;
+  --go-soft: #e0f2fe;
+  --ok: #15803d;
+  --ok-soft: #dcfce7;
+  --warn: #b45309;
+  --warn-soft: #fef3c7;
+  --code-bg: #0e1522;
+  --code-ink: #e2e8f0;
+  --code-accent: #fb7185;
+  --code-ok: #4ade80;
+  --code-cyan: #38bdf8;
+  --focus: #1d4ed8;
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.06);
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  --dur-micro: 120ms;
+  --dur-short: 200ms;
+  --container: 1200px;
+}
+
+/* Easter Egg #1: Opt-in Certified AI Slop Mode (fully tokenized!) */
+[data-theme="slop"] {
+  --bg: #090616;
+  --surface: #130d2b;
+  --surface-alt: #1c1340;
+  --surface-hover: #281b59;
+  --border: #432f8a;
+  --border-strong: #7c5cff;
+  --ink: #f8f5ff;
+  --ink-muted: #c7bdf0;
+  --ink-faint: #9c8fd1;
+  --blood: #ff2e93;
+  --blood-deep: #ff69b4;
+  --blood-soft: #3d0f33;
+  --go: #22e3ff;
+  --go-soft: #0a3444;
+  --ok: #2ef2a0;
+  --ok-soft: #093828;
+  --warn: #ffc233;
+  --warn-soft: #3d2c0a;
+  --code-bg: #05030d;
+  --code-ink: #f5f2ff;
+  --code-accent: #ff4fa8;
+  --code-ok: #2ef2a0;
+  --code-cyan: #22e3ff;
+  --focus: #22e3ff;
+  --shadow-sm: 0 2px 10px rgba(5, 3, 13, 0.5);
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  overflow-x: clip;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 16px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+a {
+  color: var(--blood);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+a:hover {
+  color: var(--blood-deep);
+}
+
+button, input, select, a, summary {
+  font-family: inherit;
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+button:disabled, input:disabled, select:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Header / Navigation */
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.topbar-inner {
+  max-width: var(--container);
+  margin: 0 auto;
+  padding: 12px 24px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 700;
+  font-size: 16px;
+  color: var(--ink);
+  text-decoration: none;
+}
+
+.brand-mark {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-sm);
+  background: var(--blood);
+  color: var(--surface);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.nav-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.nav-links a {
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  color: var(--ink-muted);
+  text-decoration: none;
+  font-size: 14px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background-color var(--dur-micro), color var(--dur-micro);
+}
+
+.nav-links a:hover {
+  background: var(--surface-alt);
+  color: var(--ink);
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 8px 16px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  text-decoration: none;
+  transition: background-color var(--dur-micro), border-color var(--dur-micro), transform var(--dur-micro);
+}
+
+.btn:hover {
+  background: var(--surface-alt);
+}
+
+.btn:active {
+  transform: translateY(1px);
+}
+
+.btn-primary {
+  background: var(--blood);
+  border-color: var(--blood);
+  color: var(--surface);
+}
+
+.btn-primary:hover {
+  background: var(--blood-deep);
+  border-color: var(--blood-deep);
+  color: var(--surface);
+}
+
+.btn-sm {
+  padding: 4px 12px;
+  font-size: 13px;
+}
+
+.btn[aria-pressed="true"] {
+  background: var(--blood-soft);
+  border-color: var(--blood);
+  color: var(--blood-deep);
+}
+
+/* Main Container */
+.wrap {
+  max-width: var(--container);
+  margin: 0 auto;
+  padding: 28px 24px 64px;
+}
+
+/* Slop Banner (Easter Egg #1) */
+.slop-banner {
+  display: none;
+  margin-bottom: 20px;
+  padding: 12px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--blood);
+  background: var(--blood-soft);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+
+[data-theme="slop"] .slop-banner {
+  display: flex;
+}
+
+/* Sentinel Banner (Easter Egg #2) */
+.sentinel-banner {
+  display: none;
+  margin-bottom: 20px;
+  padding: 12px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--ok);
+  background: var(--ok-soft);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+
+.sentinel-banner.active {
+  display: flex;
+}
+
+/* Hero Section (fits cleanly inside 1280x800!) */
+.hero {
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 28px 28px 24px;
+  box-shadow: var(--shadow-sm);
+  margin-bottom: 24px;
+}
+
+.hero-top {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  gap: 24px;
+  align-items: end;
+}
+
+.hero h1 {
+  margin: 0 0 12px;
+  font-size: clamp(28px, 3.4vw, 40px);
+  line-height: 1.12;
+  font-weight: 800;
+  color: var(--ink);
+  text-wrap: balance;
+  overflow-wrap: break-word;
+  min-width: 0;
+}
+
+.hero-lead {
+  margin: 0 0 20px;
+  font-size: 16px;
+  color: var(--ink-muted);
+  max-width: 60ch;
+}
+
+.hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+}
+
+.hero-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 16px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-alt);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  color: var(--ink-muted);
+}
+
+.hero-meta strong {
+  color: var(--ink);
+}
+
+.kpi-strip {
+  margin-top: 24px;
+  padding-top: 20px;
+  border-top: 1px solid var(--border);
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.kpi-item {
+  min-width: 0;
+  padding-right: 12px;
+  border-right: 1px solid var(--border);
+}
+
+.kpi-item:last-child {
+  border-right: none;
+  padding-right: 0;
+}
+
+.kpi-label {
+  font-size: 13px;
+  color: var(--ink-muted);
+  margin-bottom: 4px;
+}
+
+.kpi-val {
+  font-family: var(--font-mono);
+  font-size: clamp(22px, 2.3vw, 28px);
+  font-weight: 700;
+  color: var(--blood);
+  line-height: 1.15;
+}
+
+.kpi-val.ok {
+  color: var(--ok);
+}
+
+.kpi-val.go {
+  color: var(--go);
+}
+
+.kpi-sub {
+  margin-top: 4px;
+  font-size: 13px;
+  color: var(--ink-faint);
+}
+
+/* Panels / Sections */
+.panel {
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 24px 28px;
+  margin-bottom: 24px;
+  box-shadow: var(--shadow-sm);
+}
+
+.panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 20px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+.panel-head h2 {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 700;
+  color: var(--ink);
+  text-wrap: balance;
+  overflow-wrap: break-word;
+  min-width: 0;
+}
+
+.panel-note {
+  margin: 0;
+  font-size: 14px;
+  color: var(--ink-muted);
+}
+
+/* Tabs */
+.tab-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 20px;
+}
+
+.tab-btn {
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: var(--surface-alt);
+  color: var(--ink-muted);
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--dur-micro), color var(--dur-micro), border-color var(--dur-micro);
+}
+
+.tab-btn:hover {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+
+.tab-btn[aria-selected="true"] {
+  background: var(--blood);
+  border-color: var(--blood);
+  color: var(--surface);
+}
+
+/* Horizontal Bar Race Chart */
+.race-list {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.race-row {
+  display: grid;
+  grid-template-columns: minmax(0, 260px) minmax(0, 1fr) minmax(0, 160px);
+  gap: 16px;
+  align-items: center;
+}
+
+.race-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.race-sub {
+  display: block;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--ink-faint);
+  font-family: var(--font-mono);
+}
+
+.bar-track {
+  height: 24px;
+  background: var(--surface-alt);
+  border-radius: 999px;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+}
+
+.bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transform-origin: left center;
+  transition: transform var(--dur-short);
+}
+
+.bar-fill.blood {
+  background: var(--blood);
+}
+
+.bar-fill.go {
+  background: var(--go);
+}
+
+.bar-fill.ok {
+  background: var(--ok);
+}
+
+.bar-fill.muted {
+  background: var(--border-strong);
+}
+
+.race-stat {
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.race-stat span {
+  display: block;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--ink-muted);
+}
+
+/* Interactive Scale Calculator */
+.calc-strip {
+  margin-top: 20px;
+  padding-top: 20px;
+  border-top: 1px solid var(--border);
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) repeat(3, minmax(0, 1fr));
+  gap: 16px;
+  align-items: center;
+}
+
+.slider-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.slider-wrap label {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.slider-wrap input[type="range"] {
+  width: 100%;
+  accent-color: var(--blood);
+}
+
+.calc-metric {
+  padding-left: 16px;
+  border-left: 1px solid var(--border);
+}
+
+.calc-metric-label {
+  font-size: 13px;
+  color: var(--ink-muted);
+}
+
+.calc-metric-val {
+  font-family: var(--font-mono);
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+/* Live XSS Context Sandbox */
+.sandbox-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr);
+  gap: 20px;
+}
+
+.field-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.field-group label {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.input-ctl {
+  width: 100%;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 14px;
+}
+
+.preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.preset-btn {
+  padding: 4px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.preset-btn:hover {
+  background: var(--surface-alt);
+}
+
+.code-out {
+  background: var(--code-bg);
+  color: var(--code-ink);
+  border-radius: var(--radius-sm);
+  padding: 16px;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-x: auto;
+  margin: 0 0 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.pipe-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 12px;
+}
+
+.pill {
+  display: inline-block;
+  padding: 4px 8px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  background: var(--surface-alt);
+  border: none;
+  color: var(--ink);
+}
+
+.pill.blood {
+  background: var(--blood-soft);
+  color: var(--blood-deep);
+}
+
+.pill.ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.pill.warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+/* Hill Climb Timeline */
+.climb-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+  gap: 24px;
+  align-items: start;
+}
+
+.climb-svg-wrap {
+  background: var(--surface-alt);
+  border-radius: var(--radius-md);
+  padding: 16px;
+}
+
+.climb-svg-wrap svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.round-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.round-item {
+  width: 100%;
+  text-align: left;
+  padding: 12px 16px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink);
+  cursor: pointer;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: baseline;
+  transition: background-color var(--dur-micro), border-color var(--dur-micro);
+}
+
+.round-item:hover {
+  background: var(--surface-alt);
+}
+
+.round-item[aria-pressed="true"] {
+  border-color: var(--blood);
+  background: var(--blood-soft);
+}
+
+.round-title {
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.round-desc {
+  grid-column: 1 / -1;
+  font-size: 13px;
+  color: var(--ink-muted);
+}
+
+.round-ns {
+  font-family: var(--font-mono);
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--blood);
+  white-space: nowrap;
+}
+
+/* Easter Egg #3: Interactive AVX2 vpshufb 32-Byte Lane Inspector */
+.simd-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.lane-grid {
+  display: grid;
+  grid-template-columns: repeat(16, minmax(0, 1fr));
+  gap: 4px;
+  margin-bottom: 12px;
+}
+
+.lane-cell {
+  border-radius: 4px;
+  padding: 4px;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  background: var(--surface-alt);
+  color: var(--ink);
+}
+
+.lane-cell.hit {
+  background: var(--blood);
+  color: var(--surface);
+  font-weight: 700;
+}
+
+.lane-cell small {
+  display: block;
+  font-size: 10px;
+  opacity: 0.78;
+}
+
+.mask-readout {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  color: var(--ink-muted);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+}
+
+.mask-readout strong {
+  color: var(--ink);
+}
+
+/* Tables */
+.table-scroll {
+  overflow-x: auto;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+
+th, td {
+  padding: 12px;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+
+th {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  background: var(--surface-alt);
+}
+
+td.num, th.num {
+  text-align: right;
+  font-family: var(--font-mono);
+}
+
+td.mono {
+  font-family: var(--font-mono);
+  font-size: 13px;
+}
+
+/* Two-Column Split for Fold Parity & Architecture */
+.split-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 24px;
+}
+
+.fact-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.fact-list li {
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+  font-size: 14px;
+  color: var(--ink-muted);
+}
+
+.fact-list li:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.fact-list strong {
+  color: var(--ink);
+}
+
+/* Footer */
+.footer {
+  max-width: var(--container);
+  margin: 0 auto;
+  padding: 20px 24px 40px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  font-size: 13px;
+  color: var(--ink-faint);
+}
+
+.footer-hint {
+  font-family: var(--font-mono);
+}
+
+@media (max-width: 900px) {
+  .hero-top, .sandbox-grid, .climb-grid, .split-grid, .calc-strip {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .kpi-item {
+    border-right: none;
+    padding-right: 0;
+  }
+  .race-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  .race-stat {
+    text-align: left;
+  }
+  .calc-metric {
+    border-left: none;
+    padding-left: 0;
+  }
+  .lane-grid {
+    grid-template-columns: repeat(8, minmax(0, 1fr));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="#top">
+      <span class="brand-mark" aria-hidden="true">{{}}</span>
+      <span>blood-html-template</span>
+    </a>
+    <nav class="nav-links" aria-label="Dashboard sections">
+      <a href="#races">A/B races</a>
+      <a href="#xss-lab">XSS sandbox</a>
+      <a href="#hill-climb">Hill climb</a>
+      <a href="#simd-lanes">AVX2 lanes</a>
+      <a href="#parity">Fold parity</a>
+      <button type="button" class="btn btn-sm" id="slopToggle" aria-pressed="false">Slop mode</button>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap" id="top">
+
+  <div class="slop-banner" role="status" id="slopBanner">
+    <span>Certified AI Slop Mode active: 35.9× zero-alloc AVX2 engine</span>
+    <button type="button" class="btn btn-sm" id="slopExit">Exit slop mode</button>
+  </div>
+
+  <div class="sentinel-banner" role="status" id="sentinelBanner">
+    <span>ZbloodZ sentinel armed: untrusted URLs, CSS expressions, and empty unquoted attrs neutralize to #ZbloodZ / ZbloodZ.</span>
+    <button type="button" class="btn btn-sm" id="sentinelExit">Dismiss</button>
+  </div>
+
+  <!-- HERO -->
+  <section class="hero" aria-labelledby="hero-title">
+    <div class="hero-top">
+      <div>
+        <h1 id="hero-title">35.9× faster than Go html/template, with zero heap allocations.</h1>
+        <p class="hero-lead">A pure-Blood, capability-free context-aware HTML template engine modeled on Go’s html/template and ready for upstream merge.</p>
+        <div class="hero-actions">
+          <a class="btn btn-primary" href="#xss-lab">Try the XSS context lab</a>
+          <a class="btn" href="#races">Inspect all 4 A/B races</a>
+          <a href="https://github.com/grierj/blood-html-template" target="_blank" rel="noopener">View on GitHub</a>
+        </div>
+      </div>
+      <div class="hero-meta">
+        <div><strong>Runtime:</strong> Blood v0.0.19 (-O3) vs Go 1.27.5</div>
+        <div><strong>Hardware:</strong> AMD Ryzen 9 3900X (Linux x86-64-v3)</div>
+        <div><strong>Capabilities:</strong> caps: [] (0 OS deps, 0 lint findings)</div>
+        <div><strong>Verification:</strong> 17/17 native &amp; VM tests, @budget(0 allocs)</div>
+      </div>
+    </div>
+
+    <div class="kpi-strip">
+      <div class="kpi-item">
+        <div class="kpi-label">200-row table (std.json.Value)</div>
+        <div class="kpi-val">63.2 µs</div>
+        <div class="kpi-sub">vs 2,265 µs Go struct (35.9×)</div>
+      </div>
+      <div class="kpi-item">
+        <div class="kpi-label">Steady-state heap allocations</div>
+        <div class="kpi-val ok">0 allocs</div>
+        <div class="kpi-sub">vs 17,914 allocs in Go map</div>
+      </div>
+      <div class="kpi-item">
+        <div class="kpi-label">Clean 1 KB HTML SIMD scan</div>
+        <div class="kpi-val">37.25 ns</div>
+        <div class="kpi-sub">27.5 GB/s (21.5× over scalar)</div>
+      </div>
+      <div class="kpi-item">
+        <div class="kpi-label">Real Fold Go template parity</div>
+        <div class="kpi-val go">4,317 / 4,317 B</div>
+        <div class="kpi-sub">75/75 non-reflection pages sealed</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 1: ALL 4 A/B RACES + HEAD-TO-HEAD VS GO -->
+  <section class="panel" id="races" aria-labelledby="races-title">
+    <div class="panel-head">
+      <div>
+        <h2 id="races-title">Measured A/B races and Go 1.27.5 head-to-head</h2>
+        <p class="panel-note">30-sample medians from blood bench (-O3) alongside Go 1.27.5 go test -bench=. -benchmem -count=5 on the identical 200-row × 10-column SSR table (~44 KB output).</p>
+      </div>
+    </div>
+
+    <div class="tab-bar" role="tablist" aria-label="Benchmark race views">
+      <button type="button" class="tab-btn" role="tab" aria-selected="true" data-race="go">vs Go 1.27.5</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-race="engine">VM races</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-race="simd-html">HTML escapers</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-race="simd-js">JS escapers</button>
+    </div>
+
+    <div id="raceChart" class="race-list" aria-live="polite"></div>
+
+    <div class="calc-strip">
+      <div class="slider-wrap">
+        <label for="rpsSlider">Request throughput simulator: <strong id="rpsVal">10,000</strong> renders/sec</label>
+        <input type="range" id="rpsSlider" min="1000" max="50000" step="1000" value="10000">
+      </div>
+      <div class="calc-metric">
+        <div class="calc-metric-label">Blood CPU time / sec</div>
+        <div class="calc-metric-val" id="calcBloodCpu">0.63 cores</div>
+      </div>
+      <div class="calc-metric">
+        <div class="calc-metric-label">Go struct CPU time / sec</div>
+        <div class="calc-metric-val" id="calcGoCpu">22.65 cores</div>
+      </div>
+      <div class="calc-metric">
+        <div class="calc-metric-label">GC allocations avoided / sec</div>
+        <div class="calc-metric-val" id="calcAllocs">157.1M allocs</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 2: LIVE CONTEXT-AWARE XSS SANDBOX -->
+  <section class="panel" id="xss-lab" aria-labelledby="xss-title">
+    <div class="panel-head">
+      <div>
+        <h2 id="xss-title">Interactive context-aware XSS sandbox</h2>
+        <p class="panel-note">Mirrors Blood’s compile-time context automaton and 3-stage EscPipeline. Choose a context and test any payload, or inspect fail-closed seal() rejections.</p>
+      </div>
+      <button type="button" class="pill blood" id="sentinelTrigger" title="Click 3 times for sentinel mode">Sentinel: ZbloodZ</button>
+    </div>
+
+    <div class="sandbox-grid">
+      <div>
+        <div class="field-group">
+          <label for="ctxSelect">Template context</label>
+          <select id="ctxSelect" class="input-ctl">
+            <option value="html">HTML text: &lt;p&gt;{{.}}&lt;/p&gt;</option>
+            <option value="unquoted">Unquoted attribute: &lt;input value={{.}}&gt;</option>
+            <option value="url">URL href: &lt;a href="{{.}}"&gt;link&lt;/a&gt;</option>
+            <option value="urlquery">URL query: &lt;a href="/search?q={{.}}"&gt;q&lt;/a&gt;</option>
+            <option value="srcset">Srcset candidate: &lt;img srcset="{{.}} 1x"&gt;</option>
+            <option value="jsval">Script value: &lt;script&gt;const x = {{.}};&lt;/script&gt;</option>
+            <option value="jstml">ES6 template literal: &lt;script&gt;const s = `hi {{.}}`;&lt;/script&gt;</option>
+            <option value="jsre">JS regexp: &lt;script&gt;const r = /{{.}}/;&lt;/script&gt;</option>
+            <option value="onclick">Event handler: &lt;button onclick="go('{{.}}')"&gt;ok&lt;/button&gt;</option>
+            <option value="cssval">CSS value: &lt;div style="color: {{.}}"&gt;&lt;/div&gt;</option>
+            <option value="cssurl">CSS url() 3-stage: &lt;div style="background: url('{{.}}')"&gt;&lt;/div&gt;</option>
+            <option value="rcdata">RCDATA textarea: &lt;textarea&gt;{{.}}&lt;/textarea&gt;</option>
+            <option value="fail-tag">Fail-closed seal(): &lt;{{.}}&gt;hi&lt;/p&gt;</option>
+            <option value="fail-srcdoc">Fail-closed seal(): &lt;iframe srcdoc="{{.}}"&gt;&lt;/iframe&gt;</option>
+            <option value="fail-script">Fail-closed seal(): &lt;script&gt;var s = "&lt;/script&gt;";&lt;/script&gt;</option>
+            <option value="fail-branch">Fail-closed seal(): &lt;a href="{{if .A}}x"{{end}}"&gt;&lt;/a&gt;</option>
+          </select>
+        </div>
+
+        <div class="field-group">
+          <label for="payloadInput">Untrusted input value</label>
+          <input id="payloadInput" class="input-ctl" type="text" value="&lt;/script&gt;&lt;script&gt;alert(1)&lt;/script&gt;">
+        </div>
+
+        <div class="preset-row" aria-label="Attack presets">
+          <button type="button" class="preset-btn" data-payload="&lt;/script&gt;&lt;script&gt;alert(1)&lt;/script&gt;">&lt;/script&gt; breakout</button>
+          <button type="button" class="preset-btn" data-payload="javascript:alert(1)">javascript: URL</button>
+          <button type="button" class="preset-btn" data-payload="');alert(1)//">onclick quote break</button>
+          <button type="button" class="preset-btn" data-payload="expression(alert(1))">CSS expression</button>
+          <button type="button" class="preset-btn" data-payload="`${alert(1)}`">ES6 ${…}</button>
+          <button type="button" class="preset-btn" data-payload="https://a.com/x,https://evil.com/y 2x">srcset comma</button>
+          <button type="button" class="preset-btn" data-payload="">empty string</button>
+        </div>
+      </div>
+
+      <div>
+        <div class="pipe-pills" id="pipePills"></div>
+        <pre class="code-out" id="sandboxOutput"></pre>
+        <p class="panel-note" id="sandboxExplain"></p>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 3: 5-ROUND HILL-CLIMBING TRAJECTORY -->
+  <section class="panel" id="hill-climb" aria-labelledby="climb-title">
+    <div class="panel-head">
+      <div>
+        <h2 id="climb-title">Profile-guided hill climbing: 724.1 µs down to 63.2 µs</h2>
+        <p class="panel-note">Every round was driven by blood profile --static findings and verified with blood bench before keeping.</p>
+      </div>
+    </div>
+
+    <div class="climb-grid">
+      <div class="climb-svg-wrap">
+        <svg viewBox="0 0 560 270" role="img" aria-label="Hill-climbing latency curve from 724 microseconds down to 63 microseconds">
+          <line x1="56" y1="30" x2="56" y2="225" stroke="var(--border-strong)" stroke-width="1"/>
+          <line x1="56" y1="225" x2="540" y2="225" stroke="var(--border-strong)" stroke-width="1"/>
+          <line x1="56" y1="176" x2="540" y2="176" stroke="var(--border)" stroke-dasharray="4 4"/>
+          <line x1="56" y1="127" x2="540" y2="127" stroke="var(--border)" stroke-dasharray="4 4"/>
+          <line x1="56" y1="78" x2="540" y2="78" stroke="var(--border)" stroke-dasharray="4 4"/>
+
+          <text x="48" y="229" text-anchor="end" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">0</text>
+          <text x="48" y="180" text-anchor="end" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">200</text>
+          <text x="48" y="131" text-anchor="end" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">400</text>
+          <text x="48" y="82" text-anchor="end" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">600</text>
+          <text x="48" y="34" text-anchor="end" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">800µs</text>
+
+          <polyline fill="none" stroke="var(--blood)" stroke-width="3" points="86,48 174,194 262,205 350,208 438,209 520,210"/>
+
+          <circle cx="86" cy="48" r="5" fill="var(--border-strong)"/>
+          <circle cx="174" cy="194" r="5" fill="var(--blood)"/>
+          <circle cx="262" cy="205" r="5" fill="var(--blood)"/>
+          <circle cx="350" cy="208" r="5" fill="var(--blood)"/>
+          <circle cx="438" cy="209" r="5" fill="var(--blood)"/>
+          <circle cx="520" cy="210" r="6" fill="var(--ok)"/>
+
+          <text x="86" y="38" text-anchor="middle" fill="var(--ink)" font-size="11" font-family="var(--font-mono)" font-weight="700">724µs</text>
+          <text x="174" y="184" text-anchor="middle" fill="var(--ink)" font-size="11" font-family="var(--font-mono)" font-weight="700">128µs</text>
+          <text x="262" y="194" text-anchor="middle" fill="var(--ink)" font-size="11" font-family="var(--font-mono)" font-weight="700">81.5µs</text>
+          <text x="350" y="197" text-anchor="middle" fill="var(--ink)" font-size="11" font-family="var(--font-mono)" font-weight="700">68.0µs</text>
+          <text x="438" y="198" text-anchor="middle" fill="var(--ink)" font-size="11" font-family="var(--font-mono)" font-weight="700">64.4µs</text>
+          <text x="520" y="196" text-anchor="middle" fill="var(--ok)" font-size="11" font-family="var(--font-mono)" font-weight="700">63.2µs</text>
+
+          <text x="86" y="246" text-anchor="middle" fill="var(--ink-muted)" font-size="11">AST</text>
+          <text x="174" y="246" text-anchor="middle" fill="var(--ink-muted)" font-size="11">VM v0</text>
+          <text x="262" y="246" text-anchor="middle" fill="var(--ink-muted)" font-size="11">Round 2</text>
+          <text x="350" y="246" text-anchor="middle" fill="var(--ink-muted)" font-size="11">Round 3</text>
+          <text x="438" y="246" text-anchor="middle" fill="var(--ink-muted)" font-size="11">Value</text>
+          <text x="520" y="246" text-anchor="middle" fill="var(--ink-muted)" font-size="11">JSON</text>
+        </svg>
+        <p class="panel-note" id="roundDetail" style="margin-top: 10px;"></p>
+      </div>
+
+      <div class="round-list" id="roundList"></div>
+    </div>
+  </section>
+
+  <!-- SECTION 4: INTERACTIVE AVX2 NIBBLE-SWIZZLE INSPECTOR (EASTER EGG #3) -->
+  <section class="panel" id="simd-lanes" aria-labelledby="simd-title">
+    <div class="panel-head">
+      <div>
+        <h2 id="simd-title">Live AVX2 u8x32 nibble-swizzle bitmask inspector</h2>
+        <p class="panel-note">See how escape_html_bytes scans 32 bytes in one vpshufb pass and drains stop bits with rem &amp;= rem - 1 (blsr) straight into SpareWriter.</p>
+      </div>
+    </div>
+
+    <div class="simd-controls">
+      <input id="simdInput" class="input-ctl" type="text" maxlength="32" value="&lt;a href=&quot;x&quot;&gt;A &amp; B 'ok'&lt;/a&gt; 01234" aria-label="32-byte SIMD lane input">
+      <button type="button" class="btn" id="simdCleanBtn">Load clean 32B</button>
+    </div>
+
+    <div class="lane-grid" id="laneGrid" aria-label="32 SIMD byte lanes"></div>
+    <div class="mask-readout" id="maskReadout"></div>
+  </section>
+
+  <!-- SECTION 5: FOLD REAL-WORLD PARITY & UPSTREAM MODULE LEDGER -->
+  <section class="panel" id="parity" aria-labelledby="parity-title">
+    <div class="panel-head">
+      <div>
+        <h2 id="parity-title">Real-world Fold verification and upstream #517 architecture</h2>
+        <p class="panel-note">Tested against the real production Go html/template suite from grierj/fold (base.html, 8 partials, 76 pages).</p>
+      </div>
+    </div>
+
+    <div class="split-grid">
+      <div>
+        <ul class="fact-list">
+          <li><strong>75 / 75 non-reflection Fold pages sealed:</strong> Every production Fold page (except outbox.html, which calls Go’s reflective time.Time.Format method) parsed, context-analyzed, specialized, and compiled cleanly.</li>
+          <li><strong>4,317 / 4,317 byte-for-byte Go parity:</strong> Rendering Fold’s full base.html + all 8 partials + pages/notfound.html matched Go 1.27.5 html/template byte-for-byte after normalizing &#34; to Blood’s &amp;quot;.</li>
+          <li><strong>3 real-world compiler bugs caught &amp; fixed:</strong> Basic-block literal coalescing across else branches (block_start_pc), boolean-attribute and tag-name branch joins (State.TagName / AttrName), and spaced multi-field argument chains (Token.spaced).</li>
+          <li><strong>Zero-allocation proof:</strong> Verified via @budget(max_heap_allocs: 0) test wrappers for steady-state Value and std.json.Value rendering, including 2-stage [UrlFilter, HtmlAttr] escaping.</li>
+        </ul>
+      </div>
+
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Module</th>
+              <th>Role</th>
+              <th class="num">Caps</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td class="mono">types.blood</td><td>Safe* wrappers (http.SafeHtml parity), Value, Func, Error</td><td class="num">[]</td></tr>
+            <tr><td class="mono">escape.blood</td><td>AVX2 u8x32 escapers, URL LUT, 0-alloc 3-stage pipelines</td><td class="num">[]</td></tr>
+            <tr><td class="mono">lex.blood / ast.blood</td><td>Full Go syntax lexer + Box-free flat ParsedArena</td><td class="num">[]</td></tr>
+            <tr><td class="mono">context.blood</td><td>HTML/JS/CSS/URL/RCDATA automaton + specialization</td><td class="num">[]</td></tr>
+            <tr><td class="mono">compile.blood / vm.blood</td><td>Coalesced slab, fused ops, borrowed-row loop, Row PIC</td><td class="num">[]</td></tr>
+            <tr><td class="mono">html_template.blood</td><td>Templates / Sealed / RenderScratch facade (#517)</td><td class="num">[]</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<footer class="footer">
+  <div>blood-html-template (Blood v0.0.19, caps: [], 0 lint findings, commit 163bbb8)</div>
+  <div class="footer-hint">Shortcuts: press s for slop mode, type zbloodz for sentinel check</div>
+</footer>
+
+<script>
+(function () {
+  "use strict";
+
+  // -------------------------------------------------------------------------
+  // Data: Real measured 30-sample blood bench & Go 1.27.5 benchmarks
+  // -------------------------------------------------------------------------
+  var RACES = {
+    go: [
+      { name: "Go 1.27.5 html/template (map[string]any)", sub: "17,914 allocs/op, 374 KB/op", val: 2289116, unit: "ns", fmt: "2,289.1 µs", ratio: "1.0× baseline", tone: "go" },
+      { name: "Go 1.27.5 html/template (typed struct)", sub: "15,707 allocs/op, 337 KB/op", val: 2264974, unit: "ns", fmt: "2,265.0 µs", ratio: "1.01×", tone: "go" },
+      { name: "Blood Race 1 baseline: Flat AST walker", sub: "Same SpecializedSet, recursive walker", val: 724138, unit: "ns", fmt: "724.1 µs", ratio: "3.1× faster", tone: "muted" },
+      { name: "Blood Bytecode VM render() (fresh SafeHtml)", sub: "Allocates fresh output + scratch", val: 70341, unit: "ns", fmt: "70.3 µs", ratio: "32.2× faster", tone: "blood" },
+      { name: "Blood Bytecode VM (Value, RenderScratch)", sub: "0 heap allocs/op (@budget proven)", val: 64446, unit: "ns", fmt: "64.4 µs", ratio: "35.1× faster", tone: "ok" },
+      { name: "Blood Bytecode VM (std.json.Value, zero-copy)", sub: "0 heap allocs/op (@budget proven)", val: 63178, unit: "ns", fmt: "63.2 µs", ratio: "35.9× faster", tone: "ok" }
+    ],
+    engine: [
+      { name: "Race 1B: Flat Arena AST recursive walker", sub: "Cloning Value eval, no bytecode", val: 724138, unit: "ns", fmt: "724.1 µs", ratio: "1.0×", tone: "muted" },
+      { name: "Race 4B: Bytecode VM without Row PIC", sub: "Linear 10-field map scan per row", val: 85721, unit: "ns", fmt: "85.7 µs", ratio: "8.4× vs AST", tone: "go" },
+      { name: "Race 3B: Bytecode VM render() (fresh SafeHtml)", sub: "Single-call ergonomic API", val: 70341, unit: "ns", fmt: "70.3 µs", ratio: "10.3× vs AST", tone: "blood" },
+      { name: "Race 1A / 4A: Bytecode VM + Row PIC (Value)", sub: "0 allocs, borrowed-row fast path", val: 64446, unit: "ns", fmt: "64.4 µs", ratio: "11.2× vs AST", tone: "ok" },
+      { name: "Race 3A: Bytecode VM + Row PIC (std.json.Value)", sub: "0 allocs, zero-copy JSON traversal", val: 63178, unit: "ns", fmt: "63.2 µs", ratio: "11.5× vs AST", tone: "ok" }
+    ],
+    "simd-html": [
+      { name: "HTML dirty 1 KB: scalar loop", sub: "Byte-by-byte branch check", val: 1898.6, unit: "ns", fmt: "1,898.6 ns", ratio: "0.54 GB/s", tone: "muted" },
+      { name: "HTML dirty 1 KB: u8x16 SIMD (pkg/http style)", sub: "16-byte shuffle + push_bytes", val: 1163.1, unit: "ns", fmt: "1,163.1 ns", ratio: "1.63× vs scalar", tone: "go" },
+      { name: "HTML dirty 1 KB: Hybrid u8x32 + SpareWriter", sub: "32B bitmask drain (blsr), 0 cap checks", val: 581.8, unit: "ns", fmt: "581.8 ns", ratio: "3.26× vs scalar", tone: "blood" },
+      { name: "HTML clean 1 KB: scalar loop", sub: "Byte-by-byte clean scan", val: 802.2, unit: "ns", fmt: "802.2 ns", ratio: "1.28 GB/s", tone: "muted" },
+      { name: "HTML clean 1 KB: u8x16 SIMD", sub: "16-byte stride", val: 67.52, unit: "ns", fmt: "67.5 ns", ratio: "15.2 GB/s", tone: "go" },
+      { name: "HTML clean 1 KB: Hybrid find_stop_nibble (2×u8x32)", sub: "64-byte stride + single memcpy", val: 37.25, unit: "ns", fmt: "37.25 ns", ratio: "27.5 GB/s (21.5×)", tone: "ok" }
+    ],
+    "simd-js": [
+      { name: "JS dirty 1 KB: scalar loop", sub: "Branch check + U+2028/U+2029", val: 2647.2, unit: "ns", fmt: "2,647.2 ns", ratio: "0.39 GB/s", tone: "muted" },
+      { name: "JS dirty 1 KB: u8x16 SIMD", sub: "16-byte nibble swizzle", val: 1909.6, unit: "ns", fmt: "1,909.6 ns", ratio: "1.39× vs scalar", tone: "go" },
+      { name: "JS dirty 1 KB: u8x32 bitmask drain + SpareWriter", sub: "32-byte AVX2 + blsr drain", val: 955.4, unit: "ns", fmt: "955.4 ns", ratio: "2.77× vs scalar", tone: "blood" },
+      { name: "JS clean 1 KB: scalar loop", sub: "Byte-by-byte clean scan", val: 1013.2, unit: "ns", fmt: "1,013.2 ns", ratio: "1.01 GB/s", tone: "muted" },
+      { name: "JS clean 1 KB: u8x16 SIMD", sub: "16-byte stride", val: 94.36, unit: "ns", fmt: "94.4 ns", ratio: "10.9 GB/s", tone: "go" },
+      { name: "JS clean 1 KB: u8x32 AVX2 fast path", sub: "32-byte stride + single memcpy", val: 53.32, unit: "ns", fmt: "53.32 ns", ratio: "19.2 GB/s (19.0×)", tone: "ok" }
+    ]
+  };
+
+  var raceChart = document.getElementById("raceChart");
+  function renderRace(key) {
+    var rows = RACES[key] || RACES.go;
+    var maxVal = 0;
+    for (var i = 0; i < rows.length; i++) {
+      if (rows[i].val > maxVal) maxVal = rows[i].val;
+    }
+    var html = "";
+    for (var j = 0; j < rows.length; j++) {
+      var r = rows[j];
+      var pct = Math.max(2.5, (r.val / maxVal) * 100);
+      html += '<div class="race-row">' +
+        '<div class="race-name">' + r.name + '<span class="race-sub">' + r.sub + '</span></div>' +
+        '<div class="bar-track"><div class="bar-fill ' + r.tone + '" style="width:' + pct.toFixed(1) + '%"></div></div>' +
+        '<div class="race-stat">' + r.fmt + '<span>' + r.ratio + '</span></div>' +
+        '</div>';
+    }
+    raceChart.innerHTML = html;
+  }
+
+  var tabBtns = document.querySelectorAll(".tab-btn[data-race]");
+  tabBtns.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      tabBtns.forEach(function (b) { b.setAttribute("aria-selected", "false"); });
+      btn.setAttribute("aria-selected", "true");
+      renderRace(btn.getAttribute("data-race"));
+    });
+  });
+  renderRace("go");
+
+  // Throughput calculator
+  var rpsSlider = document.getElementById("rpsSlider");
+  function updateCalc() {
+    var rps = Number(rpsSlider.value);
+    document.getElementById("rpsVal").textContent = rps.toLocaleString();
+    var bloodCores = (rps * 63178) / 1e9;
+    var goCores = (rps * 2264974) / 1e9;
+    var savedAllocsM = (rps * 15707) / 1e6;
+    document.getElementById("calcBloodCpu").textContent = bloodCores.toFixed(2) + " cores";
+    document.getElementById("calcGoCpu").textContent = goCores.toFixed(2) + " cores";
+    document.getElementById("calcAllocs").textContent = savedAllocsM.toFixed(1) + "M allocs";
+  }
+  rpsSlider.addEventListener("input", updateCalc);
+  updateCalc();
+
+  // -------------------------------------------------------------------------
+  // Live XSS Context Sandbox (exact mirror of escape.blood + context.blood)
+  // -------------------------------------------------------------------------
+  function escHtml(s) {
+    return s.replace(/[&<>"'\x00]/g, function (c) {
+      if (c === "&") return "&amp;";
+      if (c === "<") return "&lt;";
+      if (c === ">") return "&gt;";
+      if (c === '"') return "&quot;";
+      if (c === "'") return "&#39;";
+      return "\uFFFD";
+    });
+  }
+
+  function escUnq(s) {
+    if (s.length === 0) return "ZbloodZ";
+    var out = "";
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charCodeAt(i);
+      var ch = s[i];
+      if (c === 0) out += "\uFFFD";
+      else if (ch === '"') out += "&quot;";
+      else if (ch === "&") out += "&amp;";
+      else if (ch === "'") out += "&#39;";
+      else if (ch === "<") out += "&lt;";
+      else if (ch === ">") out += "&gt;";
+      else if (c <= 32 || ch === "+" || ch === "=" || ch === "`") out += "&#" + c + ";";
+      else out += ch;
+    }
+    return out;
+  }
+
+  function isSafeUrl(s) {
+    var trimmed = s.replace(/^[\x00-\x20]+/, "");
+    var m = /^([^/?#]+):/.exec(trimmed);
+    if (!m) return true;
+    var scheme = m[1].toLowerCase();
+    return scheme === "http" || scheme === "https" || scheme === "mailto" || scheme === "tel" || scheme === "webcal";
+  }
+
+  function pctHex(code) {
+    return "%" + code.toString(16).toUpperCase().padStart(2, "0");
+  }
+
+  function escUrlNorm(s, blockComma) {
+    var out = "";
+    for (var i = 0; i < s.length; i++) {
+      var ch = s[i];
+      if (/[A-Za-z0-9\-_.~!#$&*+,/:;=?@\[\]]/.test(ch) && !(blockComma && ch === ",")) {
+        out += ch;
+      } else if (ch === "%" && /^[0-9a-fA-F]{2}/.test(s.slice(i + 1, i + 3))) {
+        out += s.slice(i, i + 3);
+        i += 2;
+      } else {
+        var bytes = new TextEncoder().encode(ch);
+        for (var k = 0; k < bytes.length; k++) out += pctHex(bytes[k]);
+      }
+    }
+    return out;
+  }
+
+  function filterUrl(s) {
+    return isSafeUrl(s) ? escUrlNorm(s, false) : "#ZbloodZ";
+  }
+
+  function escUrlQuery(s) {
+    var out = "";
+    for (var i = 0; i < s.length; i++) {
+      var ch = s[i];
+      if (/[A-Za-z0-9\-_.~]/.test(ch)) out += ch;
+      else {
+        var bytes = new TextEncoder().encode(ch);
+        for (var k = 0; k < bytes.length; k++) out += pctHex(bytes[k]);
+      }
+    }
+    return out;
+  }
+
+  function escJsStr(s) {
+    var out = "";
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charCodeAt(i);
+      var ch = s[i];
+      if (c === 0x2028) out += "\\u2028";
+      else if (c === 0x2029) out += "\\u2029";
+      else if (ch === "\\") out += "\\\\";
+      else if (ch === "\n") out += "\\n";
+      else if (ch === "\r") out += "\\r";
+      else if (ch === "\t") out += "\\t";
+      else if (ch === "/") out += "\\/";
+      else if (c < 32 || c === 127 || "\"$&'+<=>`".indexOf(ch) !== -1) {
+        out += "\\u" + c.toString(16).toLowerCase().padStart(4, "0");
+      } else out += ch;
+    }
+    return out;
+  }
+
+  function escJsRe(s) {
+    if (s.length === 0) return "(?:)";
+    var out = "";
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charCodeAt(i);
+      var ch = s[i];
+      if (c < 32 || c === 127 || "<>&\"'`".indexOf(ch) !== -1) {
+        out += "\\u" + c.toString(16).toLowerCase().padStart(4, "0");
+      } else if ("/\\.*+?()[]{}^$|-".indexOf(ch) !== -1) {
+        out += "\\" + ch;
+      } else out += ch;
+    }
+    return out;
+  }
+
+  function escCssStr(s) {
+    var out = "";
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charCodeAt(i);
+      var ch = s[i];
+      if (c < 32 || c === 127 || "\"'\\<>&()/:;{}".indexOf(ch) !== -1) {
+        out += "\\" + c.toString(16).toLowerCase().padStart(2, "0");
+        if (i + 1 < s.length && /[0-9a-fA-F \t]/.test(s[i + 1])) out += " ";
+      } else out += ch;
+    }
+    return out;
+  }
+
+  function filterCssVal(s) {
+    if (s.length === 0) return "";
+    if (!/^[a-zA-Z0-9#.\-_% ,]+$/.test(s) || s.indexOf("--") !== -1) return "ZbloodZ";
+    return s;
+  }
+
+  var CTX_SPECS = {
+    html: {
+      steps: ["HtmlText"],
+      status: "ok",
+      explain: "Single-pass SIMD find_stop_nibble + u8x32 bitmask drain neutralizes <, >, &, quotes, and NUL.",
+      run: function (v) { return "<p>" + escHtml(v) + "</p>"; }
+    },
+    unquoted: {
+      steps: ["HtmlAttrUnquoted", "standalone_unquoted: true"],
+      status: "ok",
+      explain: "Escapes whitespace, quotes, =, <, >, +, and backticks. Empty values emit ZbloodZ so the browser never swallows the next attribute.",
+      run: function (v) { return "<input value=" + escUnq(v) + ">"; }
+    },
+    url: {
+      steps: ["UrlFilter", "HtmlAttr (fused LUT)"],
+      status: "ok",
+      explain: "Single-pass fused filter_url_html_attr_bytes checks safe schemes (http, https, mailto, tel, webcal) and blocks javascript:/data:/vbscript: with #ZbloodZ.",
+      run: function (v) { return '<a href="' + escHtml(filterUrl(v)) + '">link</a>'; }
+    },
+    urlquery: {
+      steps: ["UrlQuery", "HtmlAttr"],
+      status: "ok",
+      explain: "After static ?, context transitions to UrlPart.QueryOrFrag and RFC 3986 percent-encodes delimiters so parameters cannot be smuggled.",
+      run: function (v) { return '<a href="/search?q=' + escHtml(escUrlQuery(v)) + '">q</a>'; }
+    },
+    srcset: {
+      steps: ["Srcset", "HtmlAttr"],
+      status: "ok",
+      explain: "Filters unsafe URL schemes AND percent-encodes commas and spaces so one value cannot inject a second srcset candidate.",
+      run: function (v) { return '<img srcset="' + escHtml(isSafeUrl(v) ? escUrlNorm(v, true) : "#ZbloodZ") + ' 1x">'; }
+    },
+    jsval: {
+      steps: ["JsValue"],
+      status: "ok",
+      explain: "Auto-quotes strings as safe JS/JSON literals and escapes <, >, &, /, U+2028, U+2029 so <\/script> can never close the script element.",
+      run: function (v) { return '<script>const x = "' + escJsStr(v) + '";<\/script>'; }
+    },
+    jstml: {
+      steps: ["JsText (JsTmplLit)"],
+      status: "ok",
+      explain: "Escapes backticks (\\u0060) and dollar signs (\\u0024) inside ES6 template literals so ${…} interpolation cannot be injected.",
+      run: function (v) { return "<script>const s = `hi " + escJsStr(v) + "`;<\/script>"; }
+    },
+    jsre: {
+      steps: ["JsRegexp"],
+      status: "ok",
+      explain: "Tracks JS Regexp vs DivOp context (including keywords like return /…/) and escapes regex metacharacters and slashes.",
+      run: function (v) { return "<script>const r = /" + escJsRe(v) + "/;<\/script>"; }
+    },
+    onclick: {
+      steps: ["JsText", "HtmlAttr"],
+      status: "ok",
+      explain: "2-stage composed pipeline runs JS string escaping first, then HTML attribute escaping with 0 heap allocations via pre-allocated scratch buffers.",
+      run: function (v) { return "<button onclick=\"go('" + escHtml(escJsStr(v)) + "')\">ok</button>"; }
+    },
+    cssval: {
+      steps: ["CssValue", "HtmlAttr"],
+      status: "ok",
+      explain: "Allows safe colors, lengths, and identifiers; rejects expression(…), url(…), semicolons, and double-hyphen custom properties with ZbloodZ.",
+      run: function (v) { return '<div style="color: ' + escHtml(filterCssVal(v)) + '"></div>'; }
+    },
+    cssurl: {
+      steps: ["UrlFilter", "CssText", "HtmlAttr"],
+      status: "ok",
+      explain: "3-stage composed pipeline: URL scheme filter -> CSS hex escapes -> HTML attribute escapes (0 heap allocations in steady state).",
+      run: function (v) { return "<div style=\"background: url('" + escHtml(escCssStr(filterUrl(v))) + "')\"></div>"; }
+    },
+    rcdata: {
+      steps: ["Rcdata"],
+      status: "ok",
+      explain: "Inside <textarea> and <title>, even trusted SafeHtml is HTML-escaped so </textarea><script> can never break out.",
+      run: function (v) { return "<textarea>" + escHtml(v) + "</textarea>"; }
+    },
+    "fail-tag": {
+      steps: ["seal() FAIL", "ErrorKind.DynamicTagOrAttr"],
+      status: "warn",
+      explain: "Rejected at seal() time: dynamic HTML tag names (<{{.}}>) and attribute names (<div {{.}}=\"1\">) fail closed before any request runs.",
+      run: function () { return 'Error { kind: DynamicTagOrAttr, template: "main", line: 1, col: 2, message: "action inside HTML tag name is not allowed" }'; }
+    },
+    "fail-srcdoc": {
+      steps: ["seal() FAIL", "ErrorKind.UnsupportedSrcdoc"],
+      status: "warn",
+      explain: "Rejected at seal() time: iframe srcdoc accepts nested HTML documents and is explicitly blocked.",
+      run: function () { return 'Error { kind: UnsupportedSrcdoc, template: "main", line: 1, col: 17, message: "action inside `srcdoc` attribute is not supported" }'; }
+    },
+    "fail-script": {
+      steps: ["seal() FAIL", "ErrorKind.UnclosedJsToken"],
+      status: "warn",
+      explain: "Rejected at seal() time: HTML5 closes <script> on <\/script> even inside a JS string literal.",
+      run: function () { return 'Error { kind: UnclosedJsToken, template: "main", line: 1, col: 1, message: "`<\\/script>` inside unclosed JS string, regexp, or comment" }'; }
+    },
+    "fail-branch": {
+      steps: ["seal() FAIL", "ErrorKind.AmbiguousContext"],
+      status: "warn",
+      explain: "Rejected at seal() time: if/else branches and quote-toggling range loops must join to a single unambiguous browser parser context.",
+      run: function () { return 'Error { kind: AmbiguousContext, template: "main", line: 1, col: 10, message: "template branches end in different contexts" }'; }
+    }
+  };
+
+  var ctxSelect = document.getElementById("ctxSelect");
+  var payloadInput = document.getElementById("payloadInput");
+  var pipePills = document.getElementById("pipePills");
+  var sandboxOutput = document.getElementById("sandboxOutput");
+  var sandboxExplain = document.getElementById("sandboxExplain");
+
+  function updateSandbox() {
+    var spec = CTX_SPECS[ctxSelect.value] || CTX_SPECS.html;
+    var pillsHtml = "";
+    for (var i = 0; i < spec.steps.length; i++) {
+      var cls = spec.status === "warn" ? "warn" : (i === 0 ? "blood" : "ok");
+      pillsHtml += '<span class="pill ' + cls + '">' + spec.steps[i] + '</span>';
+    }
+    pipePills.innerHTML = pillsHtml;
+    sandboxOutput.textContent = spec.run(payloadInput.value);
+    sandboxExplain.textContent = spec.explain;
+  }
+
+  ctxSelect.addEventListener("change", updateSandbox);
+  payloadInput.addEventListener("input", updateSandbox);
+  document.querySelectorAll(".preset-btn").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      payloadInput.value = btn.getAttribute("data-payload");
+      updateSandbox();
+    });
+  });
+  updateSandbox();
+
+  // -------------------------------------------------------------------------
+  // Hill-Climb Interactive Rounds
+  // -------------------------------------------------------------------------
+  var ROUNDS = [
+    {
+      title: "Race 1 Baseline: Flat Arena AST Walker",
+      ns: "724.1 µs",
+      desc: "Executes the exact same SpecializedSet without bytecode lowering, fused opcodes, PathSlot, or Row PIC.",
+      detail: "Baseline (3.1× faster than Go): every field lookup traverses and clones Values on every row."
+    },
+    {
+      title: "VM v0: Bytecode + PathSlot + Coalesced Slab",
+      ns: "127.8 µs",
+      desc: "Flat @derive(Copy) bytecode, zero-clone PathSlot stack, single coalesced lit_slab, 0-alloc [u8] multi-stage pipelines.",
+      detail: "5.7× faster than AST walker. blood profile --static revealed exec_vm was 17.2 KB with 488 spills and 59 loop traps."
+    },
+    {
+      title: "Round 1 & 2: Hybrid u8x32 + Borrowed-Row Loop",
+      ns: "81.5 µs",
+      desc: "Added EmitLitField1Html super-op, direct borrowed-row list fast path, @inline(never) cold outlining, and u8x32 bitmask-draining escapers.",
+      detail: "Cut 2,000 root-to-row path traversals to 1 and halved bytecode dispatches per row. Dirty HTML SIMD jumped 3.4×."
+    },
+    {
+      title: "Round 3: URL LUT + Zero-CoW PIC Outlining",
+      ns: "68.0 µs",
+      desc: "Replaced 22-branch URL byte classifier with 256-byte URL_HTML_SAFE_LUT; outlined PIC misses to eliminate __blood_buf_cow_t_Buf_u16 in hot loop.",
+      detail: "exec_fast_list_rows_val shrank from 5.4 KB / 168 spills down to 2.9 KB / 103 spills with zero CoW guards."
+    },
+    {
+      title: "Rounds 4 & 5: @inline Hot HTML + Direct URL",
+      ns: "63.2 µs",
+      desc: "Resolved EvictedLeafInLoop on emit_val_html_direct / emit_json_html_direct and fast-pathed http/https URL scheme matching.",
+      detail: "Final 30-sample median: 64.4 µs (Value) and 63.2 µs (std.json.Value), ~696 MB/s and 35.9× faster than Go html/template."
+    }
+  ];
+
+  var roundList = document.getElementById("roundList");
+  var roundDetail = document.getElementById("roundDetail");
+
+  function renderRounds(activeIdx) {
+    var html = "";
+    for (var i = 0; i < ROUNDS.length; i++) {
+      var r = ROUNDS[i];
+      var pressed = i === activeIdx ? "true" : "false";
+      html += '<button type="button" class="round-item" data-round="' + i + '" aria-pressed="' + pressed + '">' +
+        '<span class="round-title">' + r.title + '</span>' +
+        '<span class="round-ns">' + r.ns + '</span>' +
+        '<span class="round-desc">' + r.desc + '</span>' +
+        '</button>';
+    }
+    roundList.innerHTML = html;
+    roundDetail.textContent = ROUNDS[activeIdx].detail;
+    roundList.querySelectorAll(".round-item").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        renderRounds(Number(btn.getAttribute("data-round")));
+      });
+    });
+  }
+  renderRounds(4);
+
+  // -------------------------------------------------------------------------
+  // Easter Egg #3: Interactive AVX2 u8x32 Nibble-Swizzle Bitmask Inspector
+  // -------------------------------------------------------------------------
+  var HTML_LO = [0x01, 0, 0x02, 0, 0, 0, 0x04, 0x08, 0, 0, 0, 0, 0x10, 0, 0x20, 0];
+  var HTML_HI = [0x01, 0, 0x0E, 0x30, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+  var simdInput = document.getElementById("simdInput");
+  var laneGrid = document.getElementById("laneGrid");
+  var maskReadout = document.getElementById("maskReadout");
+
+  function updateSimdLanes() {
+    var raw = simdInput.value;
+    var bytes = new TextEncoder().encode(raw);
+    var mask = 0;
+    var hits = [];
+    var html = "";
+    for (var i = 0; i < 32; i++) {
+      var b = i < bytes.length ? bytes[i] : 32;
+      var stop = (HTML_LO[b & 15] & HTML_HI[b >> 4]) !== 0 && i < bytes.length;
+      if (stop) {
+        mask = (mask | (1 << i)) >>> 0;
+        hits.push(i);
+      }
+      var chDisp = i >= bytes.length ? "." : (b < 32 ? "\\x" + b.toString(16) : String.fromCharCode(b));
+      html += '<div class="lane-cell' + (stop ? " hit" : "") + '">' +
+        escHtml(chDisp) +
+        '<small>' + i + '</small></div>';
+    }
+    laneGrid.innerHTML = html;
+    var hexMask = "0x" + mask.toString(16).toUpperCase().padStart(8, "0");
+    var pathMsg = hits.length === 0
+      ? "Clean fast path: 1 single out.push_bytes(sb) (37.25 ns / 1 KB)"
+      : "blsr drain (" + hits.length + " hits at lanes [" + hits.join(", ") + "]) straight into SpareWriter";
+    maskReadout.innerHTML =
+      '<span><strong>u32 bitmask:</strong> ' + hexMask + '</span>' +
+      '<span><strong>Branch taken:</strong> ' + pathMsg + '</span>';
+  }
+
+  simdInput.addEventListener("input", updateSimdLanes);
+  document.getElementById("simdCleanBtn").addEventListener("click", function () {
+    simdInput.value = "The quick brown fox jumps over 0";
+    updateSimdLanes();
+  });
+  updateSimdLanes();
+
+  // -------------------------------------------------------------------------
+  // Easter Eggs #1 (Slop Mode) & #2 (ZbloodZ Sentinel Mode)
+  // -------------------------------------------------------------------------
+  var slopToggle = document.getElementById("slopToggle");
+  var slopExit = document.getElementById("slopExit");
+  function setSlop(on) {
+    if (on) {
+      document.documentElement.setAttribute("data-theme", "slop");
+      slopToggle.setAttribute("aria-pressed", "true");
+    } else {
+      document.documentElement.removeAttribute("data-theme");
+      slopToggle.setAttribute("aria-pressed", "false");
+    }
+  }
+  slopToggle.addEventListener("click", function () {
+    setSlop(document.documentElement.getAttribute("data-theme") !== "slop");
+  });
+  slopExit.addEventListener("click", function () { setSlop(false); });
+
+  var sentinelBanner = document.getElementById("sentinelBanner");
+  var sentinelClicks = 0;
+  function triggerSentinel() {
+    sentinelBanner.classList.add("active");
+    ctxSelect.value = "url";
+    payloadInput.value = "javascript:alert('contained')";
+    updateSandbox();
+  }
+  document.getElementById("sentinelTrigger").addEventListener("click", function () {
+    sentinelClicks += 1;
+    if (sentinelClicks >= 3) {
+      sentinelClicks = 0;
+      triggerSentinel();
+    }
+  });
+  document.getElementById("sentinelExit").addEventListener("click", function () {
+    sentinelBanner.classList.remove("active");
+  });
+
+  var keyBuf = "";
+  document.addEventListener("keydown", function (e) {
+    var tag = e.target && e.target.tagName ? e.target.tagName.toLowerCase() : "";
+    if (tag === "input" || tag === "textarea" || tag === "select") return;
+    if (e.key === "s" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      setSlop(document.documentElement.getAttribute("data-theme") !== "slop");
+      return;
+    }
+    if (e.key.length === 1) {
+      keyBuf = (keyBuf + e.key.toLowerCase()).slice(-7);
+      if (keyBuf === "zbloodz") {
+        keyBuf = "";
+        triggerSentinel();
+      }
+    }
+  });
+})();
+</script>
+</body>
+</html>
