@@ -1,0 +1,216 @@
+/// Public API facade for `html.template`: Go `html/template`-style, context-aware
+/// HTML templating engine for Blood (`caps: []`, zero external dependencies).
+///
+/// Designed for drop-in upstream integration with `anomalyco/blood#517` + `#2562`:
+/// - `Templates.new()` -> `.add(...)` / `.add_fn(...)` / `.add_try_fn(...)` / `.allow_url_scheme(...)` -> `.seal()`
+/// - `Sealed.render(name, data)` -> `SafeHtml`
+/// - `Sealed.render_into(name, data, mut out)` (atomic rollback via `errdefer out.truncate(mark)`)
+/// - `Sealed.render_into_with_scratch(name, data, mut scratch, mut out)` (0 heap allocations!)
+/// - `Sealed.render_json(name, json)` / `render_json_into` / `render_json_into_with_scratch` (zero-copy `std.json.Value`)
+/// - Standalone escapers (`html_text`, `html_attr`, `url_filter`, `url_query`, `js_text`, `js_value`, `css_text`, `css_value`).
+namespace html.template
+
+// ---------------------------------------------------------------------------
+// Builder (`Templates`)
+// ---------------------------------------------------------------------------
+
+pub struct Templates {
+    priv arena: ParsedArena
+    priv func_names: Vec<str>
+    priv funcs: Vec<Func>
+    priv extra_schemes: Vec<str>
+}
+
+pub fn Templates.new() -> Templates {
+    Templates {
+        arena: ParsedArena.new(),
+        func_names: [],
+        funcs: [],
+        extra_schemes: [],
+    }
+}
+
+/// Parse and register a named template (and any `{{define}}` / `{{block}}` sub-templates inside it).
+pub fn Templates.add(mut t: Templates, name: str, text: str) fails { Error } {
+    parse_into_arena(mut t.arena, name, text)?
+}
+
+/// Register a pure custom template function.
+pub fn Templates.add_fn(mut t: Templates, name: str, f: fn([Value]) -> Value) {
+    for i in 0u64..t.func_names.len() {
+        if t.func_names[i] == name {
+            t.funcs[i] = .Pure { f }
+            return
+        }
+    }
+    t.func_names.push(name.clone())
+    t.funcs.push(.Pure { f })
+}
+
+/// Register a fallible custom template function.
+pub fn Templates.add_try_fn(mut t: Templates, name: str, f: fn([Value]) -> Result<Value, str>) {
+    for i in 0u64..t.func_names.len() {
+        if t.func_names[i] == name {
+            t.funcs[i] = .Fallible { f }
+            return
+        }
+    }
+    t.func_names.push(name.clone())
+    t.funcs.push(.Fallible { f })
+}
+
+/// Allow an additional URL scheme (e.g. `"irc"`, `"slack"`) in URL attributes alongside
+/// the built-in safe schemes (`http`, `https`, `mailto`, `tel`, `webcal`).
+pub fn Templates.allow_url_scheme(mut t: Templates, scheme: str) {
+    t.extra_schemes.push(scheme.clone())
+}
+
+/// Perform full compile-time HTML/JS/CSS/URL context analysis, specialize all `{{template}}`
+/// calls, strip HTML comments, validate variables/functions, and emit an immutable `Sealed` set.
+pub fn Templates.seal(move t: Templates) -> Sealed fails { Error } {
+    let Templates { arena, func_names, funcs, extra_schemes } = t
+    let spec: SpecializedSet = analyze_and_specialize(arena)?
+    compile_specialized(arena, spec, func_names, move funcs, move extra_schemes)?
+}
+
+/// Convenience helper: parse and seal a single template named `"main"`.
+pub fn compile(text: str) -> Sealed fails { Error } {
+    let t = Templates.new()
+    t.add("main", text)?
+    t.seal()?
+}
+
+// ---------------------------------------------------------------------------
+// Rendering (`Sealed`)
+// ---------------------------------------------------------------------------
+
+priv fn Sealed.lookup_entry(s: Sealed, name: str) -> u32 fails { Error } {
+    match s.entry_by_name.lookup(name) {
+        .Some(id) => id,
+        .None => fail make_err(.UnknownTemplate, name, 0u32, 0u32, "unknown template \"$name\""),
+    }
+}
+
+/// Render template `name` with `data` directly into `out` using a caller-owned `RenderScratch`.
+/// Rolls back `out` to its initial length on error (`errdefer`).
+/// Steady-state allocations: **0 heap allocations** when `out` has capacity and `scratch` is reused!
+pub fn Sealed.render_into_with_scratch(
+    s: Sealed,
+    name: str,
+    data: Value,
+    mut scratch: RenderScratch,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    let mark: u64 = out.len()
+    errdefer out.truncate(mark)
+    let id: u32 = s.lookup_entry(name)?
+    exec_vm(s, id, false, data, .Null, mut scratch, mut out)?
+}
+
+/// Render template `name` with `data` into `out` (allocating a temporary `RenderScratch`).
+/// Rolls back `out` to its initial length on error.
+pub fn Sealed.render_into(s: Sealed, name: str, data: Value, mut out: std.bytes.Bytes) fails { Error } {
+    let scratch = RenderScratch.new()
+    s.render_into_with_scratch(name, data, mut scratch, mut out)?
+}
+
+/// Render template `name` with `data`, returning a trusted `SafeHtml` string.
+pub fn Sealed.render(s: Sealed, name: str, data: Value) -> SafeHtml fails { Error } {
+    let id: u32 = s.lookup_entry(name)?
+    let est: u64 = s.templates[id.to_u64()].est_bytes.to_u64()
+    let out = std.bytes.Bytes.with_capacity(est)
+    let scratch = RenderScratch.new()
+    exec_vm(s, id, false, data, .Null, mut scratch, mut out)?
+    let txt: str = out.to_str() ?? ""
+    SafeHtml.raw_trusted(move txt)
+}
+
+/// Zero-copy render directly from a `std.json.Value` tree using a reusable `RenderScratch`.
+pub fn Sealed.render_json_into_with_scratch(
+    s: Sealed,
+    name: str,
+    data: std.json.Value,
+    mut scratch: RenderScratch,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    let mark: u64 = out.len()
+    errdefer out.truncate(mark)
+    let id: u32 = s.lookup_entry(name)?
+    exec_vm(s, id, true, .Null, data, mut scratch, mut out)?
+}
+
+/// Zero-copy render directly from a `std.json.Value` tree into `out`.
+pub fn Sealed.render_json_into(s: Sealed, name: str, data: std.json.Value, mut out: std.bytes.Bytes) fails { Error } {
+    let scratch = RenderScratch.new()
+    s.render_json_into_with_scratch(name, data, mut scratch, mut out)?
+}
+
+/// Zero-copy render directly from a `std.json.Value` tree, returning `SafeHtml`.
+pub fn Sealed.render_json(s: Sealed, name: str, data: std.json.Value) -> SafeHtml fails { Error } {
+    let id: u32 = s.lookup_entry(name)?
+    let est: u64 = s.templates[id.to_u64()].est_bytes.to_u64()
+    let out = std.bytes.Bytes.with_capacity(est)
+    let scratch = RenderScratch.new()
+    exec_vm(s, id, true, .Null, data, mut scratch, mut out)?
+    let txt: str = out.to_str() ?? ""
+    SafeHtml.raw_trusted(move txt)
+}
+
+// ---------------------------------------------------------------------------
+// Standalone Escaper Convenience API (matches `anomalyco/blood#517`)
+// ---------------------------------------------------------------------------
+
+pub fn html_text(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    escape_html_into(mut b, s)
+    b.to_str() ?? ""
+}
+
+pub fn html_attr(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    escape_html_into(mut b, s)
+    b.to_str() ?? ""
+}
+
+pub fn html_attr_unquoted(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    escape_attr_unquoted_into(mut b, s)
+    b.to_str() ?? ""
+}
+
+pub fn url_filter(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let empty: [str; 0] = []
+    filter_url_into(mut b, s, empty)
+    b.to_str() ?? ""
+}
+
+pub fn url_query(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    escape_url_query_into(mut b, s)
+    b.to_str() ?? ""
+}
+
+pub fn js_text(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    escape_js_str_into(mut b, s)
+    b.to_str() ?? ""
+}
+
+pub fn js_value(v: Value) -> str {
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    escape_js_val_into(mut b, v)
+    b.to_str() ?? ""
+}
+
+pub fn css_text(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    escape_css_str_into(mut b, s)
+    b.to_str() ?? ""
+}
+
+pub fn css_value(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    filter_css_val_into(mut b, s)
+    b.to_str() ?? ""
+}

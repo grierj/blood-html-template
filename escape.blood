@@ -1,0 +1,1186 @@
+/// Standalone, SIMD-accelerated context escapers (`html_text`, `html_attr`,
+/// `attr_unquoted`, `url_filter`, `url_query`, `srcset`, `js_text`, `js_value`,
+/// `js_regexp`, `css_text`, `css_value`) and zero-allocation composed pipeline execution.
+///
+/// Every core escaper operates directly on `[u8]` slices (`*_bytes`) so 2-stage and
+/// 3-stage composed pipelines (e.g. `[UrlFilter, HtmlAttr]`, `[UrlFilter, CssText, HtmlAttr]`)
+/// run with **0 heap allocations** in steady state using pre-allocated scratch buffers.
+namespace html.template
+
+pub const SENTINEL_UNSAFE: str = "ZbloodZ"
+pub const SENTINEL_URL: str = "#ZbloodZ"
+pub const SENTINEL_CSS: str = "ZbloodZ"
+
+// ---------------------------------------------------------------------------
+// Nibble-swizzle tables for SIMD HTML escaping (`& < > " '` + NUL)
+// ---------------------------------------------------------------------------
+priv const HTML_STOP_LO: [u8; 16] = [
+    0x01u8, 0x00u8, 0x02u8, 0x00u8,
+    0x00u8, 0x00u8, 0x04u8, 0x08u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x10u8, 0x00u8, 0x20u8, 0x00u8,
+]
+priv const HTML_STOP_HI: [u8; 16] = [
+    0x01u8, 0x00u8, 0x0Eu8, 0x30u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8,
+]
+
+priv const HEX_UPPER: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
+]
+
+priv const HEX_LOWER: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+]
+
+priv const DEFAULT_URL_SCHEMES: [str; 5] = ["http", "https", "mailto", "tel", "webcal"]
+
+// 256-byte LUT: 1 = byte is URL-norm-safe AND HTML-attribute-safe (excludes '&', '"', '\'', '<', '>', '%', space, etc.)
+priv const URL_HTML_SAFE_LUT: [u8; 256] = [
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    // 0x20 ' ' .. 0x2F '/':  ! # $ * + , - . /
+    0u8,1u8,0u8,1u8,1u8,0u8,0u8,0u8,0u8,0u8,1u8,1u8,1u8,1u8,1u8,1u8,
+    // 0x30 '0' .. 0x3F '?': 0-9 : ; = ?
+    1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,0u8,1u8,0u8,1u8,
+    // 0x40 '@' .. 0x4F 'O': @ A-O
+    1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,
+    // 0x50 'P' .. 0x5F '_': P-Z [ ] _
+    1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,0u8,1u8,0u8,1u8,
+    // 0x60 '`' .. 0x6F 'o': a-o
+    0u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,
+    // 0x70 'p' .. 0x7F DEL: p-z ~
+    1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,0u8,0u8,0u8,1u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+]
+
+// ---------------------------------------------------------------------------
+// 1. HTML Text & Quoted Attribute Escaper (`std.bytes.find_stop_nibble` 64B stride)
+// ---------------------------------------------------------------------------
+
+priv const HTML_STOP_LO32: [u8; 32] = [
+    0x01u8, 0x00u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x04u8, 0x08u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x10u8, 0x00u8, 0x20u8, 0x00u8,
+    0x01u8, 0x00u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x04u8, 0x08u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x10u8, 0x00u8, 0x20u8, 0x00u8,
+]
+priv const HTML_STOP_HI32: [u8; 32] = [
+    0x01u8, 0x00u8, 0x0Eu8, 0x30u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x01u8, 0x00u8, 0x0Eu8, 0x30u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+]
+
+priv const JS_STOP_LO32: [u8; 32] = [
+    0x08u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x01u8,
+    0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x06u8, 0x02u8, 0x02u8, 0x01u8,
+    0x08u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x01u8,
+    0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x06u8, 0x02u8, 0x02u8, 0x01u8,
+]
+priv const JS_STOP_HI32: [u8; 32] = [
+    0x00u8, 0x00u8, 0x01u8, 0x02u8, 0x00u8, 0x04u8, 0x08u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x01u8, 0x02u8, 0x00u8, 0x04u8, 0x08u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+]
+
+@inline(never)
+priv fn escape_html_dirty(mut out: std.bytes.Bytes, sb: [u8], first: u64) {
+    let n: u64 = sb.len()
+    let max_add: u64 = first + (n - first) * 6u64
+    let _ = out.write_spare(max_add) { mut w =>
+        let at: u64 = 0u64
+        let i: u64 = first
+        if n - i >= 32u64 {
+            let lo32: simd<u8, 32> = std.simd.u8x32.from_array(HTML_STOP_LO32)
+            let hi32: simd<u8, 32> = std.simd.u8x32.from_array(HTML_STOP_HI32)
+            let nib32: simd<u8, 32> = std.simd.u8x32.splat(15u8)
+            let sh4: simd<u8, 32> = std.simd.u8x32.splat(4u8)
+            while n - i >= 32u64 {
+                let v: simd<u8, 32> = std.simd.u8x32.load(sb, i)
+                let rem: u32 = ((std.simd.u8x32.swizzle(lo32, v & nib32) & std.simd.u8x32.swizzle(hi32, v >> sh4)) != 0u8).bitmask()
+                while rem != 0u32 {
+                    let hit: u64 = i + rem.trailing_zeros().to_u64()
+                    if at < hit { w.push_bytes(sb[at..hit]) }
+                    match sb[hit] {
+                        38u8 => w.push_bytes(b"&amp;"),
+                        60u8 => w.push_bytes(b"&lt;"),
+                        62u8 => w.push_bytes(b"&gt;"),
+                        34u8 => w.push_bytes(b"&quot;"),
+                        39u8 => w.push_bytes(b"&#39;"),
+                        _ => w.push_bytes(b"\xEF\xBF\xBD"),
+                    }
+                    at = hit + 1u64
+                    rem = rem & (rem - 1u32)
+                }
+                i += 32u64
+            }
+        }
+        while i < n {
+            let b: u8 = sb[i]
+            if b == 0u8 || b == 38u8 || b == 60u8 || b == 62u8 || b == 34u8 || b == 39u8 {
+                if at < i { w.push_bytes(sb[at..i]) }
+                match b {
+                    38u8 => w.push_bytes(b"&amp;"),
+                    60u8 => w.push_bytes(b"&lt;"),
+                    62u8 => w.push_bytes(b"&gt;"),
+                    34u8 => w.push_bytes(b"&quot;"),
+                    39u8 => w.push_bytes(b"&#39;"),
+                    _ => w.push_bytes(b"\xEF\xBF\xBD"),
+                }
+                at = i + 1u64
+            }
+            i += 1u64
+        }
+        if at < n { w.push_bytes(sb[at..n]) }
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn escape_html_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
+    let n: u64 = sb.len()
+    if n == 0u64 { return }
+    let first: u64 = std.bytes.find_stop_nibble(sb, 0u64, n, HTML_STOP_LO, HTML_STOP_HI)
+    if first == n {
+        out.push_bytes(sb)
+        return
+    }
+    escape_html_dirty(mut out, sb, first)
+}
+
+/// Escape `s` for HTML text or quoted attribute values (`& < > " '` and NUL -> U+FFFD).
+pub fn escape_html_into(mut out: std.bytes.Bytes, s: str) {
+    let sb: [u8] = s
+    escape_html_bytes(mut out, sb)
+}
+
+/// Alternate `u8x16` SIMD HTML escaper (kept for Race 2 A/B benchmarking against `find_stop_nibble`).
+@overflow(wrap)
+pub fn escape_html_u8x16_into(mut out: std.bytes.Bytes, s: str) {
+    let sb: [u8] = s
+    let n: u64 = sb.len()
+    if n == 0u64 { return }
+    let lo16: simd<u8, 16> = std.simd.u8x16.from_array(HTML_STOP_LO)
+    let hi16: simd<u8, 16> = std.simd.u8x16.from_array(HTML_STOP_HI)
+    let nib16: simd<u8, 16> = std.simd.u8x16.splat(15u8)
+    let at: u64 = 0u64
+    while at < n {
+        let i: u64 = at
+        if n - i >= 16u64 {
+            while n - i >= 16u64 {
+                let v: simd<u8, 16> = std.simd.u8x16.load(sb, i)
+                let m: u32 = ((std.simd.u8x16.swizzle(lo16, v & nib16) & std.simd.u8x16.swizzle(hi16, v >> std.simd.u8x16.splat(4u8))) != 0u8).bitmask() & 0xffffu32
+                if m != 0u32 { i += m.trailing_zeros().to_u64(); break }
+                i += 16u64
+            }
+            if n - i < 16u64 {
+                while i < n {
+                    let b: u8 = sb[i]
+                    if b == 0u8 || b == 38u8 || b == 60u8 || b == 62u8 || b == 34u8 || b == 39u8 { break }
+                    i += 1u64
+                }
+            }
+        } else {
+            while i < n {
+                let b: u8 = sb[i]
+                if b == 0u8 || b == 38u8 || b == 60u8 || b == 62u8 || b == 34u8 || b == 39u8 { break }
+                i += 1u64
+            }
+        }
+        if at < i { out.push_bytes(sb[at..i]) }
+        if i >= n { break }
+        let ent: [u8] = match sb[i] {
+            38u8 => b"&amp;",
+            60u8 => b"&lt;",
+            62u8 => b"&gt;",
+            34u8 => b"&quot;",
+            39u8 => b"&#39;",
+            _ => b"\xEF\xBF\xBD",
+        }
+        out.push_bytes(ent)
+        at = i + 1u64
+    }
+}
+
+/// Scalar HTML escaper baseline (for Race 2 A/B benchmarking).
+@overflow(wrap)
+pub fn escape_html_scalar_into(mut out: std.bytes.Bytes, s: str) {
+    let sb: [u8] = s
+    let n: u64 = sb.len()
+    let at: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = sb[i]
+        if b != 0u8 && b != 38u8 && b != 60u8 && b != 62u8 && b != 34u8 && b != 39u8 {
+            i += 1u64
+            continue
+        }
+        if at < i { out.push_bytes(sb[at..i]) }
+        let ent: [u8] = match b {
+            38u8 => b"&amp;",
+            60u8 => b"&lt;",
+            62u8 => b"&gt;",
+            34u8 => b"&quot;",
+            39u8 => b"&#39;",
+            _ => b"\xEF\xBF\xBD",
+        }
+        out.push_bytes(ent)
+        i += 1u64
+        at = i
+    }
+    if at < n { out.push_bytes(sb[at..n]) }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Unquoted HTML Attribute Escaper
+// ---------------------------------------------------------------------------
+
+priv fn is_unquoted_attr_stop(b: u8) -> bool {
+    b <= 32u8 || b == 34u8 || b == 38u8 || b == 39u8 || b == 43u8 || b == 60u8 || b == 61u8 || b == 62u8 || b == 96u8
+}
+
+@overflow(wrap)
+pub fn escape_attr_unquoted_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
+    let n: u64 = sb.len()
+    if n == 0u64 { return }
+    let at: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if !is_unquoted_attr_stop(sb[i]) {
+            i += 1u64
+            continue
+        }
+        if at < i { out.push_bytes(sb[at..i]) }
+        let b: u8 = sb[i]
+        match b {
+            0u8 => out.push_bytes(b"\xEF\xBF\xBD"),
+            9u8 => out.push_bytes(b"&#9;"),
+            10u8 => out.push_bytes(b"&#10;"),
+            12u8 => out.push_bytes(b"&#12;"),
+            13u8 => out.push_bytes(b"&#13;"),
+            32u8 => out.push_bytes(b"&#32;"),
+            34u8 => out.push_bytes(b"&quot;"),
+            38u8 => out.push_bytes(b"&amp;"),
+            39u8 => out.push_bytes(b"&#39;"),
+            43u8 => out.push_bytes(b"&#43;"),
+            60u8 => out.push_bytes(b"&lt;"),
+            61u8 => out.push_bytes(b"&#61;"),
+            62u8 => out.push_bytes(b"&gt;"),
+            96u8 => out.push_bytes(b"&#96;"),
+            _ => {
+                out.push_bytes(b"&#")
+                out.push_u64(b.to_u64())
+                out.push_byte(';')
+            },
+        }
+        i += 1u64
+        at = i
+    }
+    if at < n { out.push_bytes(sb[at..n]) }
+}
+
+pub fn escape_attr_unquoted_into(mut out: std.bytes.Bytes, s: str) {
+    let sb: [u8] = s
+    escape_attr_unquoted_bytes(mut out, sb)
+}
+
+// ---------------------------------------------------------------------------
+// 3. URL Filtering, Normalization, Query Encoding & Srcset Escaping
+// ---------------------------------------------------------------------------
+
+pub fn is_safe_url_bytes(sb: [u8], extra_schemes: [str]) -> bool {
+    let n: u64 = sb.len()
+    let start: u64 = 0u64
+    while start < n && sb[start] <= 32u8 { start += 1u64 }
+    let i: u64 = start
+    while i < n {
+        let b: u8 = sb[i]
+        if b == '/' || b == '?' || b == '#' { return true }
+        if b == ':' {
+            let slen: u64 = i - start
+            if slen == 5u64 && std.bytes.eq_ignore_ascii_case(sb, start, i, "https") { return true }
+            if slen == 4u64 && std.bytes.eq_ignore_ascii_case(sb, start, i, "http") { return true }
+            if slen == 6u64 && (std.bytes.eq_ignore_ascii_case(sb, start, i, "mailto") || std.bytes.eq_ignore_ascii_case(sb, start, i, "webcal")) { return true }
+            if slen == 3u64 && std.bytes.eq_ignore_ascii_case(sb, start, i, "tel") { return true }
+            for k in 0u64..extra_schemes.len() {
+                if std.bytes.eq_ignore_ascii_case(sb, start, i, extra_schemes[k]) { return true }
+            }
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn is_safe_url(s: str, extra_schemes: [str]) -> bool {
+    let sb: [u8] = s
+    is_safe_url_bytes(sb, extra_schemes)
+}
+
+priv fn is_url_unreserved(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        || b == '-' || b == '_' || b == '.' || b == '~'
+}
+
+priv fn is_url_norm_safe(b: u8) -> bool {
+    is_url_unreserved(b)
+        || b == '!' || b == '#' || b == '$' || b == '&' || b == '*' || b == '+'
+        || b == ',' || b == '/' || b == ':' || b == ';' || b == '=' || b == '?'
+        || b == '@' || b == '[' || b == ']'
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn push_pct(mut out: std.bytes.Bytes, b: u8) {
+    out.push_byte('%')
+    out.push_byte(HEX_UPPER[(b >> 4u8).to_u64()])
+    out.push_byte(HEX_UPPER[(b & 15u8).to_u64()])
+}
+
+@overflow(wrap)
+pub fn escape_url_norm_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
+    let n: u64 = sb.len()
+    let at: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = sb[i]
+        if is_url_norm_safe(b) {
+            i += 1u64
+            continue
+        }
+        if b == '%' && i + 2u64 < n && is_hex_digit(sb[i + 1u64]) && is_hex_digit(sb[i + 2u64]) {
+            i += 3u64
+            continue
+        }
+        if at < i { out.push_bytes(sb[at..i]) }
+        push_pct(mut out, b)
+        i += 1u64
+        at = i
+    }
+    if at < n { out.push_bytes(sb[at..n]) }
+}
+
+pub fn escape_url_norm_into(mut out: std.bytes.Bytes, s: str) {
+    let sb: [u8] = s
+    escape_url_norm_bytes(mut out, sb)
+}
+
+pub fn filter_url_bytes(mut out: std.bytes.Bytes, sb: [u8], extra_schemes: [str]) {
+    if !is_safe_url_bytes(sb, extra_schemes) {
+        out.push_str(SENTINEL_URL)
+        return
+    }
+    escape_url_norm_bytes(mut out, sb)
+}
+
+/// Fused single-pass `[UrlFilter, HtmlAttr]` escaper using a 256-byte branchless LUT
+/// (avoids intermediate scratch buffer AND 22-branch byte classification for `href="{{.url}}"`!).
+@overflow(wrap)
+pub fn filter_url_html_attr_bytes(mut out: std.bytes.Bytes, sb: [u8], extra_schemes: [str]) {
+    if !is_safe_url_bytes(sb, extra_schemes) {
+        out.push_str(SENTINEL_URL)
+        return
+    }
+    let n: u64 = sb.len()
+    let at: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = sb[i]
+        if URL_HTML_SAFE_LUT[b.to_u64()] != 0u8 {
+            i += 1u64
+            continue
+        }
+        if b == '&' {
+            if at < i { out.push_bytes(sb[at..i]) }
+            out.push_bytes(b"&amp;")
+            i += 1u64
+            at = i
+            continue
+        }
+        if b == '%' && i + 2u64 < n && is_hex_digit(sb[i + 1u64]) && is_hex_digit(sb[i + 2u64]) {
+            i += 3u64
+            continue
+        }
+        if at < i { out.push_bytes(sb[at..i]) }
+        push_pct(mut out, b)
+        i += 1u64
+        at = i
+    }
+    if at < n { out.push_bytes(sb[at..n]) }
+}
+
+pub fn filter_url_into(mut out: std.bytes.Bytes, s: str, extra_schemes: [str]) {
+    let sb: [u8] = s
+    filter_url_bytes(mut out, sb, extra_schemes)
+}
+
+@overflow(wrap)
+pub fn escape_url_query_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
+    let n: u64 = sb.len()
+    let at: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if is_url_unreserved(sb[i]) {
+            i += 1u64
+            continue
+        }
+        if at < i { out.push_bytes(sb[at..i]) }
+        push_pct(mut out, sb[i])
+        i += 1u64
+        at = i
+    }
+    if at < n { out.push_bytes(sb[at..n]) }
+}
+
+pub fn escape_url_query_into(mut out: std.bytes.Bytes, s: str) {
+    let sb: [u8] = s
+    escape_url_query_bytes(mut out, sb)
+}
+
+@overflow(wrap)
+pub fn escape_srcset_bytes(mut out: std.bytes.Bytes, sb: [u8], extra_schemes: [str]) {
+    if !is_safe_url_bytes(sb, extra_schemes) {
+        out.push_str(SENTINEL_URL)
+        return
+    }
+    let n: u64 = sb.len()
+    let at: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = sb[i]
+        if is_url_norm_safe(b) && b != ',' {
+            i += 1u64
+            continue
+        }
+        if b == '%' && i + 2u64 < n && is_hex_digit(sb[i + 1u64]) && is_hex_digit(sb[i + 2u64]) {
+            i += 3u64
+            continue
+        }
+        if at < i { out.push_bytes(sb[at..i]) }
+        push_pct(mut out, b)
+        i += 1u64
+        at = i
+    }
+    if at < n { out.push_bytes(sb[at..n]) }
+}
+
+pub fn escape_srcset_into(mut out: std.bytes.Bytes, s: str, extra_schemes: [str]) {
+    let sb: [u8] = s
+    escape_srcset_bytes(mut out, sb, extra_schemes)
+}
+
+// ---------------------------------------------------------------------------
+// 4. JavaScript String, Value (JSON-in-Script), and RegExp Escapers
+// ---------------------------------------------------------------------------
+
+priv fn is_js_str_stop(b: u8) -> bool {
+    b < 32u8 || b == '"' || b == '$' || b == '&' || b == '\'' || b == '+'
+        || b == '/' || b == '<' || b == '=' || b == '>' || b == '\\'
+        || b == '`' || b == 127u8 || b == 0xE2u8
+}
+
+priv const JS_STOP_LO: [u8; 16] = [
+    0x08u8, 0x00u8, 0x01u8, 0x00u8,
+    0x01u8, 0x00u8, 0x01u8, 0x01u8,
+    0x00u8, 0x00u8, 0x00u8, 0x01u8,
+    0x06u8, 0x02u8, 0x02u8, 0x01u8,
+]
+priv const JS_STOP_HI: [u8; 16] = [
+    0x00u8, 0x00u8, 0x01u8, 0x02u8,
+    0x00u8, 0x04u8, 0x08u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8,
+]
+
+priv fn push_js_u4(mut out: std.bytes.Bytes, b: u8) {
+    out.push_bytes(b"\\u00")
+    out.push_byte(HEX_LOWER[(b >> 4u8).to_u64()])
+    out.push_byte(HEX_LOWER[(b & 15u8).to_u64()])
+}
+
+/// SIMD `u8x32` AVX2 JS string escaper with clean-slice fast path + bitmask draining into `SpareWriter`.
+pub fn escape_js_str_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
+    let n: u64 = sb.len()
+    if n == 0u64 { return }
+    let lo32: simd<u8, 32> = std.simd.u8x32.from_array(JS_STOP_LO32)
+    let hi32: simd<u8, 32> = std.simd.u8x32.from_array(JS_STOP_HI32)
+    let nib32: simd<u8, 32> = std.simd.u8x32.splat(15u8)
+    let sh4: simd<u8, 32> = std.simd.u8x32.splat(4u8)
+    let min_ok: simd<u8, 32> = std.simd.u8x32.splat(32u8)
+    let del_v: simd<u8, 32> = std.simd.u8x32.splat(127u8)
+    let e2_v: simd<u8, 32> = std.simd.u8x32.splat(0xE2u8)
+
+    // Fast clean-string scan (32B/iter)
+    let first: u64 = 0u64
+    let first_mask: u32 = 0u32
+    while n - first >= 32u64 {
+        let v: simd<u8, 32> = std.simd.u8x32.load(sb, first)
+        let sw = (std.simd.u8x32.swizzle(lo32, v & nib32) & std.simd.u8x32.swizzle(hi32, v >> sh4)) != 0u8
+        let m: u32 = (sw | (v < min_ok) | (v == del_v) | (v == e2_v)).bitmask()
+        if m != 0u32 {
+            first_mask = m
+            break
+        }
+        first += 32u64
+    }
+    if first_mask == 0u32 {
+        while first < n && !is_js_str_stop(sb[first]) { first += 1u64 }
+        if first == n {
+            out.push_bytes(sb)
+            return
+        }
+    }
+
+    let max_add: u64 = first + (n - first) * 6u64
+    let _ = out.write_spare(max_add) { mut w =>
+        let at: u64 = 0u64
+        let i: u64 = first
+        let rem: u32 = first_mask
+        while n - i >= 32u64 {
+            if rem == 0u32 {
+                let v: simd<u8, 32> = std.simd.u8x32.load(sb, i)
+                let sw = (std.simd.u8x32.swizzle(lo32, v & nib32) & std.simd.u8x32.swizzle(hi32, v >> sh4)) != 0u8
+                rem = (sw | (v < min_ok) | (v == del_v) | (v == e2_v)).bitmask()
+            }
+            while rem != 0u32 {
+                let hit: u64 = i + rem.trailing_zeros().to_u64()
+                rem = rem & (rem - 1u32)
+                if hit < at { continue }
+                if at < hit { w.push_bytes(sb[at..hit]) }
+                let b: u8 = sb[hit]
+                if b == 0xE2u8 {
+                    if hit + 2u64 < n && sb[hit + 1u64] == 0x80u8 && (sb[hit + 2u64] == 0xA8u8 || sb[hit + 2u64] == 0xA9u8) {
+                        w.push_bytes(if sb[hit + 2u64] == 0xA8u8 { b"\\u2028" } else { b"\\u2029" })
+                        at = hit + 3u64
+                    } else {
+                        w.push(0xE2u8)
+                        at = hit + 1u64
+                    }
+                    continue
+                }
+                match b {
+                    92u8 => w.push_bytes(b"\\\\"),
+                    10u8 => w.push_bytes(b"\\n"),
+                    13u8 => w.push_bytes(b"\\r"),
+                    9u8 => w.push_bytes(b"\\t"),
+                    47u8 => w.push_bytes(b"\\/"),
+                    _ => {
+                        w.push_bytes(b"\\u00")
+                        w.push(HEX_LOWER[(b >> 4u8).to_u64()])
+                        w.push(HEX_LOWER[(b & 15u8).to_u64()])
+                    },
+                }
+                at = hit + 1u64
+            }
+            i += 32u64
+        }
+        let j: u64 = if at > i { at } else { i }
+        while j < n {
+            if !is_js_str_stop(sb[j]) {
+                j += 1u64
+                continue
+            }
+            if at < j { w.push_bytes(sb[at..j]) }
+            let b: u8 = sb[j]
+            if b == 0xE2u8 {
+                if j + 2u64 < n && sb[j + 1u64] == 0x80u8 && (sb[j + 2u64] == 0xA8u8 || sb[j + 2u64] == 0xA9u8) {
+                    w.push_bytes(if sb[j + 2u64] == 0xA8u8 { b"\\u2028" } else { b"\\u2029" })
+                    j += 3u64
+                    at = j
+                    continue
+                }
+                w.push(0xE2u8)
+                j += 1u64
+                at = j
+                continue
+            }
+            match b {
+                92u8 => w.push_bytes(b"\\\\"),
+                10u8 => w.push_bytes(b"\\n"),
+                13u8 => w.push_bytes(b"\\r"),
+                9u8 => w.push_bytes(b"\\t"),
+                47u8 => w.push_bytes(b"\\/"),
+                _ => {
+                    w.push_bytes(b"\\u00")
+                    w.push(HEX_LOWER[(b >> 4u8).to_u64()])
+                    w.push(HEX_LOWER[(b & 15u8).to_u64()])
+                },
+            }
+            j += 1u64
+            at = j
+        }
+        if at < n { w.push_bytes(sb[at..n]) }
+    }
+}
+
+/// Alternate `u8x16` SIMD JS string escaper (kept for Race 2 A/B benchmarking against `u8x32`).
+@overflow(wrap)
+pub fn escape_js_str_u8x16_into(mut out: std.bytes.Bytes, s: str) {
+    let sb: [u8] = s
+    let n: u64 = sb.len()
+    if n == 0u64 { return }
+    let lo16: simd<u8, 16> = std.simd.u8x16.from_array(JS_STOP_LO)
+    let hi16: simd<u8, 16> = std.simd.u8x16.from_array(JS_STOP_HI)
+    let nib16: simd<u8, 16> = std.simd.u8x16.splat(15u8)
+    let min_ok: simd<u8, 16> = std.simd.u8x16.splat(32u8)
+    let del_v: simd<u8, 16> = std.simd.u8x16.splat(127u8)
+    let e2_v: simd<u8, 16> = std.simd.u8x16.splat(0xE2u8)
+    let at: u64 = 0u64
+    while at < n {
+        let i: u64 = at
+        while n - i >= 16u64 {
+            let v: simd<u8, 16> = std.simd.u8x16.load(sb, i)
+            let sw = (std.simd.u8x16.swizzle(lo16, v & nib16) & std.simd.u8x16.swizzle(hi16, v >> std.simd.u8x16.splat(4u8))) != 0u8
+            let bad = sw | (v < min_ok) | (v == del_v) | (v == e2_v)
+            let m: u32 = bad.bitmask() & 0xffffu32
+            if m != 0u32 { i += m.trailing_zeros().to_u64(); break }
+            i += 16u64
+        }
+        if n - i < 16u64 {
+            while i < n && !is_js_str_stop(sb[i]) { i += 1u64 }
+        }
+        if at < i { out.push_bytes(sb[at..i]) }
+        if i >= n { break }
+        let b: u8 = sb[i]
+        if b == 0xE2u8 {
+            if i + 2u64 < n && sb[i + 1u64] == 0x80u8 && (sb[i + 2u64] == 0xA8u8 || sb[i + 2u64] == 0xA9u8) {
+                if sb[i + 2u64] == 0xA8u8 {
+                    out.push_bytes(b"\\u2028")
+                } else {
+                    out.push_bytes(b"\\u2029")
+                }
+                at = i + 3u64
+                continue
+            }
+            out.push_byte(0xE2u8)
+            at = i + 1u64
+            continue
+        }
+        match b {
+            92u8 => out.push_bytes(b"\\\\"),
+            10u8 => out.push_bytes(b"\\n"),
+            13u8 => out.push_bytes(b"\\r"),
+            9u8 => out.push_bytes(b"\\t"),
+            47u8 => out.push_bytes(b"\\/"),
+            _ => push_js_u4(mut out, b),
+        }
+        at = i + 1u64
+    }
+}
+
+pub fn escape_js_str_into(mut out: std.bytes.Bytes, s: str) {
+    let sb: [u8] = s
+    escape_js_str_bytes(mut out, sb)
+}
+
+/// Scalar LUT variant of `escape_js_str_into` for Race 2 A/B benchmarking.
+@overflow(wrap)
+pub fn escape_js_str_scalar_into(mut out: std.bytes.Bytes, s: str) {
+    let sb: [u8] = s
+    let n: u64 = sb.len()
+    if n == 0u64 { return }
+    let at: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if !is_js_str_stop(sb[i]) {
+            i += 1u64
+            continue
+        }
+        if at < i { out.push_bytes(sb[at..i]) }
+        let b: u8 = sb[i]
+        if b == 0xE2u8 {
+            if i + 2u64 < n && sb[i + 1u64] == 0x80u8 && (sb[i + 2u64] == 0xA8u8 || sb[i + 2u64] == 0xA9u8) {
+                out.push_bytes(if sb[i + 2u64] == 0xA8u8 { b"\\u2028" } else { b"\\u2029" })
+                i += 3u64
+                at = i
+                continue
+            }
+            out.push_byte(0xE2u8)
+            i += 1u64
+            at = i
+            continue
+        }
+        match b {
+            92u8 => out.push_bytes(b"\\\\"),
+            10u8 => out.push_bytes(b"\\n"),
+            13u8 => out.push_bytes(b"\\r"),
+            9u8 => out.push_bytes(b"\\t"),
+            47u8 => out.push_bytes(b"\\/"),
+            _ => push_js_u4(mut out, b),
+        }
+        i += 1u64
+        at = i
+    }
+    if at < n { out.push_bytes(sb[at..n]) }
+}
+
+@overflow(wrap)
+pub fn escape_js_regexp_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
+    let n: u64 = sb.len()
+    if n == 0u64 {
+        out.push_bytes(b"(?:)")
+        return
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = sb[i]
+        if b == 0xE2u8 && i + 2u64 < n && sb[i + 1u64] == 0x80u8 && (sb[i + 2u64] == 0xA8u8 || sb[i + 2u64] == 0xA9u8) {
+            out.push_bytes(if sb[i + 2u64] == 0xA8u8 { b"\\u2028" } else { b"\\u2029" })
+            i += 3u64
+            continue
+        }
+        if b < 32u8 || b == 127u8 || b == '<' || b == '>' || b == '&' || b == '"' || b == '\'' || b == '`' {
+            push_js_u4(mut out, b)
+        } else if b == '/' || b == '\\' || b == '.' || b == '*' || b == '+' || b == '?'
+            || b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}'
+            || b == '^' || b == '$' || b == '|' || b == '-' {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+}
+
+pub fn escape_js_regexp_into(mut out: std.bytes.Bytes, s: str) {
+    let sb: [u8] = s
+    escape_js_regexp_bytes(mut out, sb)
+}
+
+pub fn escape_js_json_into(mut out: std.bytes.Bytes, v: std.json.Value) {
+    match v {
+        .Null => out.push_bytes(b"null"),
+        .Bool { value } => out.push_str(if value { "true" } else { "false" }),
+        .Number { value } => out.push_str(value.text),
+        .Str { value } => {
+            out.push_byte('"')
+            escape_js_str_into(mut out, value)
+            out.push_byte('"')
+        },
+        .List { items } => {
+            out.push_byte('[')
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push_byte(',') }
+                escape_js_json_into(mut out, items.get(i))
+            }
+            out.push_byte(']')
+        },
+        .Object { keys, values } => {
+            out.push_byte('{')
+            for i in 0u64..keys.len() {
+                if i > 0u64 { out.push_byte(',') }
+                out.push_byte('"')
+                escape_js_str_into(mut out, keys.get(i))
+                out.push_bytes(b"\":")
+                escape_js_json_into(mut out, values.get(i))
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+pub fn escape_js_val_into(mut out: std.bytes.Bytes, v: Value) {
+    match v {
+        .Null => out.push_bytes(b"null"),
+        .Bool { value } => out.push_str(if value { "true" } else { "false" }),
+        .Int { value } => out.push_i64(value),
+        .Uint { value } => out.push_u64(value),
+        .Float { value } => out.push_str(std.text.show(value)),
+        .Str { value } => {
+            out.push_byte('"')
+            escape_js_str_into(mut out, value)
+            out.push_byte('"')
+        },
+        .Js { value } => out.push_str(value.text),
+        .JsStr { value } => {
+            out.push_byte('"')
+            out.push_str(value.text)
+            out.push_byte('"')
+        },
+        .Html { value } => {
+            out.push_byte('"')
+            escape_js_str_into(mut out, value.text)
+            out.push_byte('"')
+        },
+        .Attr { value } => {
+            out.push_byte('"')
+            escape_js_str_into(mut out, value.text)
+            out.push_byte('"')
+        },
+        .Css { value } => {
+            out.push_byte('"')
+            escape_js_str_into(mut out, value.text)
+            out.push_byte('"')
+        },
+        .Url { value } => {
+            out.push_byte('"')
+            escape_js_str_into(mut out, value.text)
+            out.push_byte('"')
+        },
+        .Srcset { value } => {
+            out.push_byte('"')
+            escape_js_str_into(mut out, value.text)
+            out.push_byte('"')
+        },
+        .Json { value } => escape_js_json_into(mut out, value),
+        .List { items } => {
+            out.push_byte('[')
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push_byte(',') }
+                escape_js_val_into(mut out, items[i])
+            }
+            out.push_byte(']')
+        },
+        .Map { entries } => {
+            out.push_byte('{')
+            for i in 0u64..entries.len() {
+                if i > 0u64 { out.push_byte(',') }
+                out.push_byte('"')
+                escape_js_str_into(mut out, entries[i].0)
+                out.push_bytes(b"\":")
+                escape_js_val_into(mut out, entries[i].1)
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. CSS String & CSS Value Escapers
+// ---------------------------------------------------------------------------
+
+priv fn is_css_str_stop(b: u8) -> bool {
+    b < 32u8 || b == '"' || b == '\'' || b == '\\' || b == '<' || b == '>'
+        || b == '&' || b == '(' || b == ')' || b == '/' || b == ':' || b == ';'
+        || b == '{' || b == '}' || b == 127u8
+}
+
+@overflow(wrap)
+pub fn escape_css_str_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
+    let n: u64 = sb.len()
+    if n == 0u64 { return }
+    let at: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if !is_css_str_stop(sb[i]) {
+            i += 1u64
+            continue
+        }
+        if at < i { out.push_bytes(sb[at..i]) }
+        let b: u8 = sb[i]
+        out.push_byte('\\')
+        out.push_byte(HEX_LOWER[(b >> 4u8).to_u64()])
+        out.push_byte(HEX_LOWER[(b & 15u8).to_u64()])
+        if i + 1u64 < n {
+            let nxt: u8 = sb[i + 1u64]
+            if is_hex_digit(nxt) || nxt == ' ' || nxt == '\t' {
+                out.push_byte(' ')
+            }
+        }
+        i += 1u64
+        at = i
+    }
+    if at < n { out.push_bytes(sb[at..n]) }
+}
+
+pub fn escape_css_str_into(mut out: std.bytes.Bytes, s: str) {
+    let sb: [u8] = s
+    escape_css_str_bytes(mut out, sb)
+}
+
+priv fn is_css_val_safe_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '#' || b == '.' || b == '-' || b == '_' || b == '%' || b == ',' || b == ' '
+}
+
+pub fn filter_css_val_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
+    let n: u64 = sb.len()
+    if n == 0u64 { return }
+    for i in 0u64..n {
+        if !is_css_val_safe_byte(sb[i]) {
+            out.push_str(SENTINEL_CSS)
+            return
+        }
+    }
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        if sb[i] == '-' && sb[i + 1u64] == '-' {
+            out.push_str(SENTINEL_CSS)
+            return
+        }
+        i += 1u64
+    }
+    out.push_bytes(sb)
+}
+
+pub fn filter_css_val_into(mut out: std.bytes.Bytes, s: str) {
+    let sb: [u8] = s
+    filter_css_val_bytes(mut out, sb)
+}
+
+// ---------------------------------------------------------------------------
+// 6. Zero-Allocation Composed Pipeline Execution (`[u8]` -> `Bytes`)
+// ---------------------------------------------------------------------------
+
+priv fn apply_step_bytes(mut out: std.bytes.Bytes, step: EscStep, sb: [u8], extra_schemes: [str]) {
+    match step {
+        .None => out.push_bytes(sb),
+        .HtmlText | .HtmlAttr | .Rcdata => escape_html_bytes(mut out, sb),
+        .HtmlAttrUnquoted => escape_attr_unquoted_bytes(mut out, sb),
+        .HtmlAttrFragment => {
+            if sb.len() > 0u64 { out.push_str(SENTINEL_UNSAFE) }
+        },
+        .UrlFilter => filter_url_bytes(mut out, sb, extra_schemes),
+        .UrlNorm => escape_url_norm_bytes(mut out, sb),
+        .UrlQuery => escape_url_query_bytes(mut out, sb),
+        .Srcset => escape_srcset_bytes(mut out, sb, extra_schemes),
+        .JsText => escape_js_str_bytes(mut out, sb),
+        .JsValue => {
+            out.push_byte('"')
+            escape_js_str_bytes(mut out, sb)
+            out.push_byte('"')
+        },
+        .JsRegexp => escape_js_regexp_bytes(mut out, sb),
+        .CssText => escape_css_str_bytes(mut out, sb),
+        .CssValue => filter_css_val_bytes(mut out, sb),
+        .Drop => (),
+    }
+}
+
+/// Apply an `EscPipeline` to `[u8]` using reusable `s1` / `s2` buffers with **0 heap allocations**.
+pub fn emit_bytes_with_pipeline(
+    mut out: std.bytes.Bytes,
+    mut s1: std.bytes.Bytes,
+    mut s2: std.bytes.Bytes,
+    pipe: EscPipeline,
+    sb: [u8],
+    extra_schemes: [str],
+) {
+    if pipe.s0 is .Drop { return }
+    if pipe.standalone_unquoted && sb.len() == 0u64 {
+        out.push_str(SENTINEL_UNSAFE)
+        return
+    }
+    if pipe.s1 is .None {
+        apply_step_bytes(mut out, pipe.s0, sb, extra_schemes)
+        return
+    }
+    // Fused single-pass fast path for `[UrlFilter, HtmlAttr]` (`href="{{.url}}"`)!
+    if (pipe.s0 is .UrlFilter) && (pipe.s1 is .HtmlAttr) && (pipe.s2 is .None) {
+        filter_url_html_attr_bytes(mut out, sb, extra_schemes)
+        return
+    }
+    s1.clear()
+    apply_step_bytes(mut s1, pipe.s0, sb, extra_schemes)
+    if pipe.s2 is .None {
+        apply_step_bytes(mut out, pipe.s1, s1.view_of(), extra_schemes)
+        return
+    }
+    s2.clear()
+    apply_step_bytes(mut s2, pipe.s1, s1.view_of(), extra_schemes)
+    apply_step_bytes(mut out, pipe.s2, s2.view_of(), extra_schemes)
+}
+
+pub fn emit_str_with_pipeline(
+    mut out: std.bytes.Bytes,
+    mut s1: std.bytes.Bytes,
+    mut s2: std.bytes.Bytes,
+    pipe: EscPipeline,
+    s: str,
+    extra_schemes: [str],
+) {
+    let sb: [u8] = s
+    emit_bytes_with_pipeline(mut out, mut s1, mut s2, pipe, sb, extra_schemes)
+}
+
+/// Apply an `EscPipeline` to a `std.json.Value` directly without cloning or intermediate `str` allocations.
+pub fn emit_json_with_pipeline(
+    mut out: std.bytes.Bytes,
+    mut s1: std.bytes.Bytes,
+    mut s2: std.bytes.Bytes,
+    pipe: EscPipeline,
+    v: std.json.Value,
+    extra_schemes: [str],
+) {
+    if pipe.s0 is .Drop { return }
+    if pipe.s0 is .JsValue {
+        if pipe.s1 is .None {
+            escape_js_json_into(mut out, v)
+        } else {
+            s1.clear()
+            escape_js_json_into(mut s1, v)
+            apply_step_bytes(mut out, pipe.s1, s1.view_of(), extra_schemes)
+        }
+        return
+    }
+    match v {
+        .Null => {
+            if pipe.standalone_unquoted { out.push_str(SENTINEL_UNSAFE) }
+        },
+        .Bool { value } => {
+            let txt: str = if value { "true" } else { "false" }
+            emit_str_with_pipeline(mut out, mut s1, mut s2, pipe, txt, extra_schemes)
+        },
+        .Number { value } => {
+            emit_str_with_pipeline(mut out, mut s1, mut s2, pipe, value.text, extra_schemes)
+        },
+        .Str { value } => {
+            emit_str_with_pipeline(mut out, mut s1, mut s2, pipe, value, extra_schemes)
+        },
+        _ => {
+            s2.clear()
+            escape_js_json_into(mut s2, v)
+            if pipe.s1 is .None {
+                apply_step_bytes(mut out, pipe.s0, s2.view_of(), extra_schemes)
+            } else {
+                s1.clear()
+                apply_step_bytes(mut s1, pipe.s0, s2.view_of(), extra_schemes)
+                apply_step_bytes(mut out, pipe.s1, s1.view_of(), extra_schemes)
+            }
+        },
+    }
+}
+
+/// Apply an `EscPipeline` to a typed `Value` with **0 heap allocations** in steady state.
+pub fn emit_value_with_pipeline(
+    mut out: std.bytes.Bytes,
+    mut s1: std.bytes.Bytes,
+    mut s2: std.bytes.Bytes,
+    pipe: EscPipeline,
+    v: Value,
+    extra_schemes: [str],
+) {
+    if pipe.s0 is .Drop { return }
+    if pipe.s0 is .JsValue {
+        if pipe.s1 is .None {
+            escape_js_val_into(mut out, v)
+        } else {
+            s1.clear()
+            escape_js_val_into(mut s1, v)
+            apply_step_bytes(mut out, pipe.s1, s1.view_of(), extra_schemes)
+        }
+        return
+    }
+    match v {
+        .Null => {
+            if pipe.standalone_unquoted { out.push_str(SENTINEL_UNSAFE) }
+        },
+        .Bool { value } => {
+            let txt: str = if value { "true" } else { "false" }
+            if pipe.s0 is .HtmlText || pipe.s0 is .HtmlAttr || pipe.s0 is .HtmlAttrUnquoted || pipe.s0 is .Rcdata {
+                out.push_str(txt)
+            } else {
+                emit_str_with_pipeline(mut out, mut s1, mut s2, pipe, txt, extra_schemes)
+            }
+        },
+        .Int { value } => {
+            if pipe.s0 is .HtmlText || pipe.s0 is .HtmlAttr || pipe.s0 is .HtmlAttrUnquoted || pipe.s0 is .Rcdata || pipe.s0 is .CssValue {
+                out.push_i64(value)
+            } else {
+                s2.clear()
+                s2.push_i64(value)
+                if pipe.s1 is .None {
+                    apply_step_bytes(mut out, pipe.s0, s2.view_of(), extra_schemes)
+                } else {
+                    s1.clear()
+                    apply_step_bytes(mut s1, pipe.s0, s2.view_of(), extra_schemes)
+                    apply_step_bytes(mut out, pipe.s1, s1.view_of(), extra_schemes)
+                }
+            }
+        },
+        .Uint { value } => {
+            if pipe.s0 is .HtmlText || pipe.s0 is .HtmlAttr || pipe.s0 is .HtmlAttrUnquoted || pipe.s0 is .Rcdata || pipe.s0 is .CssValue {
+                out.push_u64(value)
+            } else {
+                s2.clear()
+                s2.push_u64(value)
+                if pipe.s1 is .None {
+                    apply_step_bytes(mut out, pipe.s0, s2.view_of(), extra_schemes)
+                } else {
+                    s1.clear()
+                    apply_step_bytes(mut s1, pipe.s0, s2.view_of(), extra_schemes)
+                    apply_step_bytes(mut out, pipe.s1, s1.view_of(), extra_schemes)
+                }
+            }
+        },
+        .Float { value } => {
+            let txt: str = std.text.show(value)
+            emit_str_with_pipeline(mut out, mut s1, mut s2, pipe, txt, extra_schemes)
+        },
+        .Str { value } => emit_str_with_pipeline(mut out, mut s1, mut s2, pipe, value, extra_schemes),
+        .Html { value } => {
+            if pipe.s0 is .HtmlText {
+                out.push_str(value.text)
+            } else {
+                emit_str_with_pipeline(mut out, mut s1, mut s2, pipe, value.text, extra_schemes)
+            }
+        },
+        .Attr { value } => {
+            if pipe.s0 is .HtmlAttrFragment {
+                out.push_str(value.text)
+            } else {
+                emit_str_with_pipeline(mut out, mut s1, mut s2, pipe, value.text, extra_schemes)
+            }
+        },
+        .Url { value } => {
+            if pipe.s0 is .UrlFilter {
+                let next = EscPipeline { s0: pipe.s1, s1: pipe.s2, s2: .None, standalone_unquoted: pipe.standalone_unquoted }
+                emit_str_with_pipeline(mut out, mut s1, mut s2, next, value.text, extra_schemes)
+            } else {
+                emit_str_with_pipeline(mut out, mut s1, mut s2, pipe, value.text, extra_schemes)
+            }
+        },
+        .Srcset { value } => {
+            if pipe.s0 is .Srcset {
+                let next = EscPipeline { s0: pipe.s1, s1: pipe.s2, s2: .None, standalone_unquoted: pipe.standalone_unquoted }
+                emit_str_with_pipeline(mut out, mut s1, mut s2, next, value.text, extra_schemes)
+            } else {
+                emit_str_with_pipeline(mut out, mut s1, mut s2, pipe, value.text, extra_schemes)
+            }
+        },
+        .Js { value } => emit_str_with_pipeline(mut out, mut s1, mut s2, pipe, value.text, extra_schemes),
+        .JsStr { value } => {
+            if pipe.s0 is .JsText {
+                let next = EscPipeline { s0: pipe.s1, s1: pipe.s2, s2: .None, standalone_unquoted: pipe.standalone_unquoted }
+                emit_str_with_pipeline(mut out, mut s1, mut s2, next, value.text, extra_schemes)
+            } else {
+                emit_str_with_pipeline(mut out, mut s1, mut s2, pipe, value.text, extra_schemes)
+            }
+        },
+        .Css { value } => {
+            if pipe.s0 is .CssValue || pipe.s0 is .CssText {
+                let next = EscPipeline { s0: pipe.s1, s1: pipe.s2, s2: .None, standalone_unquoted: pipe.standalone_unquoted }
+                emit_str_with_pipeline(mut out, mut s1, mut s2, next, value.text, extra_schemes)
+            } else {
+                emit_str_with_pipeline(mut out, mut s1, mut s2, pipe, value.text, extra_schemes)
+            }
+        },
+        .Json { value } => emit_json_with_pipeline(mut out, mut s1, mut s2, pipe, value, extra_schemes),
+        .List { .. } | .Map { .. } => {
+            s2.clear()
+            escape_js_val_into(mut s2, v)
+            if pipe.s1 is .None {
+                apply_step_bytes(mut out, pipe.s0, s2.view_of(), extra_schemes)
+            } else {
+                s1.clear()
+                apply_step_bytes(mut s1, pipe.s0, s2.view_of(), extra_schemes)
+                apply_step_bytes(mut out, pipe.s1, s1.view_of(), extra_schemes)
+            }
+        },
+    }
+}

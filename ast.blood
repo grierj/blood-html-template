@@ -1,0 +1,590 @@
+/// Flat arena-indexed AST and recursive-descent parser for Go `html/template` syntax.
+/// Zero `Box`/pointer indirection: all nodes, pipelines, commands, and arguments live
+/// in dense `Vec`s so both the context analyzer (`context.blood`) and Race 1's AST
+/// baseline walker operate on compact `u32` handles.
+namespace html.template
+
+pub const NO_NODE: u32 = 0xFFFF_FFFFu32
+pub const MAX_PARSE_DEPTH: u32 = 64u32
+
+// ---------------------------------------------------------------------------
+// AST Data Structures
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum ArgKind {
+    Dot
+    Nil
+    Bool { value: bool }
+    Int { value: i64 }
+    Float { value: f64 }
+    String { str_idx: u32 }
+    Ident { str_idx: u32 }
+    FieldChain { start: u32, len: u16 }   // slice of `strings` for `.A.B`
+    VarChain { var_idx: u32, start: u32, len: u16 } // `$v` or `$v.A.B` (`var_idx` points to `""` for `$`)
+    SubPipe { pipe_idx: u32 }             // `(cmd | cmd)`
+    Chain { base_arg: u32, start: u32, len: u16 }   // `(expr).A.B`
+}
+
+@derive(Copy, Eq, Show)
+pub struct Arg {
+    pub kind: ArgKind
+    pub line: u32
+    pub col: u32
+}
+
+/// One stage in a pipeline: `arg0 arg1 ...` (`arg_start..arg_start+arg_len` in `ParsedSet.args`).
+@derive(Copy, Eq, Show)
+pub struct Cmd {
+    pub arg_start: u32
+    pub arg_len: u16
+    pub line: u32
+    pub col: u32
+}
+
+/// A pipeline: optional variable declaration (`$a := ...` or `$a, $b := ...` or `$a = ...`)
+/// followed by one or more commands separated by `|`.
+@derive(Copy, Eq, Show)
+pub struct Pipe {
+    pub is_assign: bool         // true for `=`, false for `:=`
+    pub var1_idx: u32           // NO_NODE if no variable
+    pub var2_idx: u32           // NO_NODE if <= 1 variable
+    pub cmd_start: u32
+    pub cmd_len: u16
+    pub line: u32
+    pub col: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum NodeKind {
+    Text { str_idx: u32 }
+    Action { pipe_idx: u32 }
+    If { pipe_idx: u32, then_start: u32, then_len: u32, else_start: u32, else_len: u32 }
+    Range { pipe_idx: u32, body_start: u32, body_len: u32, else_start: u32, else_len: u32 }
+    With { pipe_idx: u32, body_start: u32, body_len: u32, else_start: u32, else_len: u32 }
+    Template { name_idx: u32, pipe_idx: u32 }   // pipe_idx == NO_NODE when no arg passed
+    Break
+    Continue
+}
+
+@derive(Copy, Eq, Show)
+pub struct Node {
+    pub kind: NodeKind
+    pub line: u32
+    pub col: u32
+}
+
+pub struct ParsedTemplate {
+    pub name: str
+    pub root_start: u32
+    pub root_len: u32
+}
+
+/// Arena holding all parsed templates added to a `Templates` builder before `seal()`.
+pub struct ParsedArena {
+    pub templates: Vec<ParsedTemplate>
+    pub by_name: Map<str, u32>
+    pub nodes: Vec<Node>
+    pub child_lists: Vec<u32>   // flat array of node indices for block bodies
+    pub pipes: Vec<Pipe>
+    pub cmds: Vec<Cmd>
+    pub args: Vec<Arg>
+    pub strings: Vec<str>
+    pub field_segs: Vec<u32>    // indices into `strings` for chained field access
+}
+
+pub fn ParsedArena.new() -> ParsedArena {
+    ParsedArena {
+        templates: [],
+        by_name: Map.new(),
+        nodes: [],
+        child_lists: [],
+        pipes: [],
+        cmds: [],
+        args: [],
+        strings: [],
+        field_segs: [],
+    }
+}
+
+priv fn ParsedArena.add_str(mut a: ParsedArena, s: str) -> u32 {
+    let idx: u32 = a.strings.len().to_u32()
+    a.strings.push(s.clone())
+    idx
+}
+
+priv fn ParsedArena.add_node(mut a: ParsedArena, n: Node) -> u32 {
+    let idx: u32 = a.nodes.len().to_u32()
+    a.nodes.push(n)
+    idx
+}
+
+priv fn ParsedArena.add_list(mut a: ParsedArena, items: [u32]) -> (u32, u32) {
+    let start: u32 = a.child_lists.len().to_u32()
+    for i in 0u64..items.len() {
+        a.child_lists.push(items[i])
+    }
+    (start, items.len().to_u32())
+}
+
+// ---------------------------------------------------------------------------
+// Parser
+// ---------------------------------------------------------------------------
+
+priv struct Parser {
+    pub tmpl_name: str
+    pub toks: Vec<Token>
+    pub pos: u64
+    pub depth: u32
+    pub range_depth: u32
+}
+
+priv fn Parser.peek(p: Parser) -> TokKind {
+    if p.pos < p.toks.len() { p.toks[p.pos].kind } else { .Eof }
+}
+
+priv fn Parser.peek_at(p: Parser, off: u64) -> TokKind {
+    let i: u64 = p.pos + off
+    if i < p.toks.len() { p.toks[i].kind } else { .Eof }
+}
+
+priv fn Parser.line(p: Parser) -> u32 {
+    if p.pos < p.toks.len() { p.toks[p.pos].line } else { 1u32 }
+}
+
+priv fn Parser.col(p: Parser) -> u32 {
+    if p.pos < p.toks.len() { p.toks[p.pos].col } else { 1u32 }
+}
+
+priv fn Parser.text(p: Parser) -> str {
+    if p.pos < p.toks.len() { p.toks[p.pos].text.clone() } else { "" }
+}
+
+priv fn Parser.expect_right_delim(mut p: Parser) fails { Error } {
+    if !(p.peek() is .RightDelim) {
+        fail make_err(.Syntax, p.tmpl_name, p.line(), p.col(), "expected closing delimiter `}}`")
+    }
+    p.pos += 1u64
+}
+
+priv fn parse_arg(mut p: Parser, mut arena: ParsedArena) -> Arg fails { Error } {
+    let line: u32 = p.line()
+    let col: u32 = p.col()
+    let k: TokKind = p.peek()
+    let base: Arg = match k {
+        .Dot => {
+            p.pos += 1u64
+            Arg { kind: .Dot, line, col }
+        },
+        .Nil => {
+            p.pos += 1u64
+            Arg { kind: .Nil, line, col }
+        },
+        .BoolTrue => {
+            p.pos += 1u64
+            Arg { kind: .Bool { value: true }, line, col }
+        },
+        .BoolFalse => {
+            p.pos += 1u64
+            Arg { kind: .Bool { value: false }, line, col }
+        },
+        .Int => {
+            let iv: i64 = p.toks[p.pos].int_val
+            p.pos += 1u64
+            Arg { kind: .Int { value: iv }, line, col }
+        },
+        .Float => {
+            let fv: f64 = p.toks[p.pos].float_val
+            p.pos += 1u64
+            Arg { kind: .Float { value: fv }, line, col }
+        },
+        .String => {
+            let s: str = p.text()
+            p.pos += 1u64
+            let si: u32 = arena.add_str(s)
+            Arg { kind: .String { str_idx: si }, line, col }
+        },
+        .Ident => {
+            let s: str = p.text()
+            p.pos += 1u64
+            let si: u32 = arena.add_str(s)
+            Arg { kind: .Ident { str_idx: si }, line, col }
+        },
+        .Field => {
+            let segs: Vec<u32> = []
+            let first_s: str = p.text()
+            p.pos += 1u64
+            segs.push(arena.add_str(first_s))
+            while (p.peek() is .Field) && !p.toks[p.pos].spaced {
+                let s: str = p.text()
+                p.pos += 1u64
+                segs.push(arena.add_str(s))
+            }
+            let start: u32 = arena.field_segs.len().to_u32()
+            for i in 0u64..segs.len() { arena.field_segs.push(segs[i]) }
+            Arg { kind: .FieldChain { start, len: segs.len().to_u16() }, line, col }
+        },
+        .Var => {
+            let vn: str = p.text()
+            p.pos += 1u64
+            let vi: u32 = arena.add_str(vn)
+            let segs: Vec<u32> = []
+            while (p.peek() is .Field) && !p.toks[p.pos].spaced {
+                let s: str = p.text()
+                p.pos += 1u64
+                segs.push(arena.add_str(s))
+            }
+            let start: u32 = arena.field_segs.len().to_u32()
+            for i in 0u64..segs.len() { arena.field_segs.push(segs[i]) }
+            Arg { kind: .VarChain { var_idx: vi, start, len: segs.len().to_u16() }, line, col }
+        },
+        .LParen => {
+            p.pos += 1u64
+            if p.depth >= MAX_PARSE_DEPTH {
+                fail make_err(.RecursionLimit, p.tmpl_name, line, col, "expression nesting limit exceeded")
+            }
+            p.depth += 1u32
+            let pidx: u32 = parse_pipeline(mut p, mut arena, true)?
+            p.depth -= 1u32
+            if !(p.peek() is .RParen) {
+                fail make_err(.Syntax, p.tmpl_name, p.line(), p.col(), "expected `)`")
+            }
+            p.pos += 1u64
+            Arg { kind: .SubPipe { pipe_idx: pidx }, line, col }
+        },
+        _ => fail make_err(.Syntax, p.tmpl_name, line, col, "unexpected token in expression"),
+    }
+
+    // Optional chained `.Field` on parenthesized expression `(fn).A.B`
+    if (base.kind is .SubPipe) && (p.peek() is .Field) && !p.toks[p.pos].spaced {
+        let base_idx: u32 = arena.args.len().to_u32()
+        arena.args.push(base)
+        let segs: Vec<u32> = []
+        while (p.peek() is .Field) && !p.toks[p.pos].spaced {
+            let s: str = p.text()
+            p.pos += 1u64
+            segs.push(arena.add_str(s))
+        }
+        let start: u32 = arena.field_segs.len().to_u32()
+        for i in 0u64..segs.len() { arena.field_segs.push(segs[i]) }
+        return Arg { kind: .Chain { base_arg: base_idx, start, len: segs.len().to_u16() }, line, col }
+    }
+    base
+}
+
+priv fn can_start_arg(k: TokKind) -> bool {
+    match k {
+        .Dot | .Nil | .BoolTrue | .BoolFalse | .Int | .Float | .String
+            | .Ident | .Field | .Var | .LParen => true,
+        _ => false,
+    }
+}
+
+priv fn parse_pipeline(mut p: Parser, mut arena: ParsedArena, in_paren: bool) -> u32 fails { Error } {
+    let line: u32 = p.line()
+    let col: u32 = p.col()
+    let is_assign: bool = false
+    let var1_idx: u32 = NO_NODE
+    let var2_idx: u32 = NO_NODE
+
+    // Check for `$x := ...`, `$x = ...`, or `$k, $v := ...`
+    if !in_paren && (p.peek() is .Var) {
+        let next1: TokKind = p.peek_at(1u64)
+        if next1 is .Declare || next1 is .Assign {
+            let v1: str = p.text()
+            if v1.is_empty() {
+                fail make_err(.Syntax, p.tmpl_name, line, col, "cannot assign to `$`")
+            }
+            var1_idx = arena.add_str(v1)
+            is_assign = next1 is .Assign
+            p.pos += 2u64
+        } else if next1 is .Comma && (p.peek_at(2u64) is .Var) && ((p.peek_at(3u64) is .Declare) || (p.peek_at(3u64) is .Assign)) {
+            let v1: str = p.text()
+            let v2: str = p.toks[p.pos + 2u64].text.clone()
+            if v1.is_empty() || v2.is_empty() {
+                fail make_err(.Syntax, p.tmpl_name, line, col, "cannot assign to `$`")
+            }
+            var1_idx = arena.add_str(v1)
+            var2_idx = arena.add_str(v2)
+            is_assign = p.peek_at(3u64) is .Assign
+            p.pos += 4u64
+        }
+    }
+
+    let local_cmds: Vec<Cmd> = []
+    loop {
+        let cline: u32 = p.line()
+        let ccol: u32 = p.col()
+        let cargs: Vec<Arg> = []
+        while can_start_arg(p.peek()) {
+            cargs.push(parse_arg(mut p, mut arena)?)
+        }
+        if cargs.len() == 0u64 {
+            fail make_err(.Syntax, p.tmpl_name, cline, ccol, "missing value for command")
+        }
+        let astart: u32 = arena.args.len().to_u32()
+        for i in 0u64..cargs.len() { arena.args.push(cargs[i]) }
+        local_cmds.push(Cmd { arg_start: astart, arg_len: cargs.len().to_u16(), line: cline, col: ccol })
+        if p.peek() is .Pipe {
+            p.pos += 1u64
+            continue
+        }
+        break
+    }
+
+    let cstart: u32 = arena.cmds.len().to_u32()
+    for i in 0u64..local_cmds.len() { arena.cmds.push(local_cmds[i]) }
+    let pidx: u32 = arena.pipes.len().to_u32()
+    arena.pipes.push(Pipe {
+        is_assign,
+        var1_idx,
+        var2_idx,
+        cmd_start: cstart,
+        cmd_len: local_cmds.len().to_u16(),
+        line,
+        col,
+    })
+    pidx
+}
+
+@derive(Copy, Eq)
+priv enum StopReason {
+    Eof
+    End
+    Else
+    ElseIf
+    ElseWith
+}
+
+priv fn parse_list(mut p: Parser, mut arena: ParsedArena, allow_else: bool, allow_end: bool) -> (Vec<u32>, StopReason) fails { Error } {
+    if p.depth >= MAX_PARSE_DEPTH {
+        fail make_err(.RecursionLimit, p.tmpl_name, p.line(), p.col(), "template nesting limit exceeded")
+    }
+    p.depth += 1u32
+    let out: Vec<u32> = []
+    let stop: StopReason = .Eof
+
+    while !(p.peek() is .Eof) {
+        if p.peek() is .Text {
+            let line: u32 = p.line()
+            let col: u32 = p.col()
+            let s: str = p.text()
+            p.pos += 1u64
+            let si: u32 = arena.add_str(s)
+            out.push(arena.add_node(Node { kind: .Text { str_idx: si }, line, col }))
+            continue
+        }
+        if !(p.peek() is .LeftDelim) {
+            fail make_err(.Syntax, p.tmpl_name, p.line(), p.col(), "unexpected token outside action")
+        }
+        let aline: u32 = p.line()
+        let acol: u32 = p.col()
+        p.pos += 1u64
+
+        let kw: TokKind = p.peek()
+        match kw {
+            .KwEnd => {
+                p.pos += 1u64
+                p.expect_right_delim()?
+                if !allow_end {
+                    fail make_err(.Syntax, p.tmpl_name, aline, acol, "unexpected `{{end}}`")
+                }
+                stop = .End
+                break
+            },
+            .KwElse => {
+                if !allow_else {
+                    fail make_err(.Syntax, p.tmpl_name, aline, acol, "unexpected `{{else}}`")
+                }
+                p.pos += 1u64
+                if p.peek() is .KwIf {
+                    p.pos += 1u64
+                    stop = .ElseIf
+                    break
+                } else if p.peek() is .KwWith {
+                    p.pos += 1u64
+                    stop = .ElseWith
+                    break
+                }
+                p.expect_right_delim()?
+                stop = .Else
+                break
+            },
+            .KwIf => {
+                p.pos += 1u64
+                let node_idx: u32 = parse_if_tail(mut p, mut arena, aline, acol)?
+                out.push(node_idx)
+            },
+            .KwWith => {
+                p.pos += 1u64
+                let node_idx: u32 = parse_with_tail(mut p, mut arena, aline, acol)?
+                out.push(node_idx)
+            },
+            .KwRange => {
+                p.pos += 1u64
+                let pidx: u32 = parse_pipeline(mut p, mut arena, false)?
+                p.expect_right_delim()?
+                p.range_depth += 1u32
+                let (body_nodes, sr) = parse_list(mut p, mut arena, true, true)?
+                p.range_depth -= 1u32
+                let else_nodes: Vec<u32> = match sr {
+                    .End => [],
+                    .Else => {
+                        let (en, sr2) = parse_list(mut p, mut arena, false, true)?
+                        if !(sr2 is .End) { fail make_err(.Syntax, p.tmpl_name, aline, acol, "expected `{{end}}` for `range`") }
+                        en
+                    },
+                    _ => fail make_err(.Syntax, p.tmpl_name, aline, acol, "expected `{{end}}` for `range`"),
+                }
+                let (bs, bl) = arena.add_list(body_nodes.view_of())
+                let (es, el) = arena.add_list(else_nodes.view_of())
+                out.push(arena.add_node(Node { kind: .Range { pipe_idx: pidx, body_start: bs, body_len: bl, else_start: es, else_len: el }, line: aline, col: acol }))
+            },
+            .KwDefine => {
+                p.pos += 1u64
+                if !(p.peek() is .String) {
+                    fail make_err(.Syntax, p.tmpl_name, p.line(), p.col(), "expected string name after `define`")
+                }
+                let dname: str = p.text()
+                p.pos += 1u64
+                p.expect_right_delim()?
+                let (dnodes, sr) = parse_list(mut p, mut arena, false, true)?
+                if !(sr is .End) {
+                    fail make_err(.Syntax, p.tmpl_name, aline, acol, "expected `{{end}}` for `define \"$dname\"`")
+                }
+                let (rs, rl) = arena.add_list(dnodes.view_of())
+                register_parsed_template(mut arena, dname, rs, rl)
+            },
+            .KwTemplate => {
+                p.pos += 1u64
+                if !(p.peek() is .String) {
+                    fail make_err(.Syntax, p.tmpl_name, p.line(), p.col(), "expected string name after `template`")
+                }
+                let tname: str = p.text()
+                p.pos += 1u64
+                let ni: u32 = arena.add_str(tname)
+                let pidx: u32 = if !(p.peek() is .RightDelim) {
+                    parse_pipeline(mut p, mut arena, false)?
+                } else {
+                    NO_NODE
+                }
+                p.expect_right_delim()?
+                out.push(arena.add_node(Node { kind: .Template { name_idx: ni, pipe_idx: pidx }, line: aline, col: acol }))
+            },
+            .KwBlock => {
+                p.pos += 1u64
+                if !(p.peek() is .String) {
+                    fail make_err(.Syntax, p.tmpl_name, p.line(), p.col(), "expected string name after `block`")
+                }
+                let bname: str = p.text()
+                p.pos += 1u64
+                let pidx: u32 = parse_pipeline(mut p, mut arena, false)?
+                p.expect_right_delim()?
+                let (bnodes, sr) = parse_list(mut p, mut arena, false, true)?
+                if !(sr is .End) {
+                    fail make_err(.Syntax, p.tmpl_name, aline, acol, "expected `{{end}}` for `block \"$bname\"`")
+                }
+                let (rs, rl) = arena.add_list(bnodes.view_of())
+                // `block` defines the default template ONLY if not already defined (or replaces before seal; Go defines it immediately and later `define` overrides it)
+                if !arena.by_name.contains(bname) {
+                    register_parsed_template(mut arena, bname, rs, rl)
+                }
+                let ni: u32 = arena.add_str(bname)
+                out.push(arena.add_node(Node { kind: .Template { name_idx: ni, pipe_idx: pidx }, line: aline, col: acol }))
+            },
+            .KwBreak => {
+                if p.range_depth == 0u32 {
+                    fail make_err(.Syntax, p.tmpl_name, aline, acol, "`break` outside `range`")
+                }
+                p.pos += 1u64
+                p.expect_right_delim()?
+                out.push(arena.add_node(Node { kind: .Break, line: aline, col: acol }))
+            },
+            .KwContinue => {
+                if p.range_depth == 0u32 {
+                    fail make_err(.Syntax, p.tmpl_name, aline, acol, "`continue` outside `range`")
+                }
+                p.pos += 1u64
+                p.expect_right_delim()?
+                out.push(arena.add_node(Node { kind: .Continue, line: aline, col: acol }))
+            },
+            _ => {
+                let pidx: u32 = parse_pipeline(mut p, mut arena, false)?
+                p.expect_right_delim()?
+                out.push(arena.add_node(Node { kind: .Action { pipe_idx: pidx }, line: aline, col: acol }))
+            },
+        }
+    }
+
+    p.depth -= 1u32
+    (out, stop)
+}
+
+priv fn parse_if_tail(mut p: Parser, mut arena: ParsedArena, aline: u32, acol: u32) -> u32 fails { Error } {
+    let pidx: u32 = parse_pipeline(mut p, mut arena, false)?
+    p.expect_right_delim()?
+    let (then_nodes, sr) = parse_list(mut p, mut arena, true, true)?
+    let else_nodes: Vec<u32> = match sr {
+        .End => [],
+        .Else => {
+            let (en, sr2) = parse_list(mut p, mut arena, false, true)?
+            if !(sr2 is .End) { fail make_err(.Syntax, p.tmpl_name, aline, acol, "expected `{{end}}` for `if`") }
+            en
+        },
+        .ElseIf => {
+            let nested: u32 = parse_if_tail(mut p, mut arena, p.line(), p.col())?
+            [nested]
+        },
+        _ => fail make_err(.Syntax, p.tmpl_name, aline, acol, "expected `{{end}}` for `if`"),
+    }
+    let (ts, tl) = arena.add_list(then_nodes.view_of())
+    let (es, el) = arena.add_list(else_nodes.view_of())
+    arena.add_node(Node { kind: .If { pipe_idx: pidx, then_start: ts, then_len: tl, else_start: es, else_len: el }, line: aline, col: acol })
+}
+
+priv fn parse_with_tail(mut p: Parser, mut arena: ParsedArena, aline: u32, acol: u32) -> u32 fails { Error } {
+    let pidx: u32 = parse_pipeline(mut p, mut arena, false)?
+    p.expect_right_delim()?
+    let (body_nodes, sr) = parse_list(mut p, mut arena, true, true)?
+    let else_nodes: Vec<u32> = match sr {
+        .End => [],
+        .Else => {
+            let (en, sr2) = parse_list(mut p, mut arena, false, true)?
+            if !(sr2 is .End) { fail make_err(.Syntax, p.tmpl_name, aline, acol, "expected `{{end}}` for `with`") }
+            en
+        },
+        .ElseWith => {
+            let nested: u32 = parse_with_tail(mut p, mut arena, p.line(), p.col())?
+            [nested]
+        },
+        _ => fail make_err(.Syntax, p.tmpl_name, aline, acol, "expected `{{end}}` for `with`"),
+    }
+    let (bs, bl) = arena.add_list(body_nodes.view_of())
+    let (es, el) = arena.add_list(else_nodes.view_of())
+    arena.add_node(Node { kind: .With { pipe_idx: pidx, body_start: bs, body_len: bl, else_start: es, else_len: el }, line: aline, col: acol })
+}
+
+priv fn register_parsed_template(mut arena: ParsedArena, name: str, root_start: u32, root_len: u32) {
+    match (try arena.by_name.get(name)) {
+        .Ok(existing_idx) => {
+            arena.templates[existing_idx.to_u64()] = ParsedTemplate { name: name.clone(), root_start, root_len }
+        },
+        .Err(_) => {
+            let idx: u32 = arena.templates.len().to_u32()
+            arena.templates.push(ParsedTemplate { name: name.clone(), root_start, root_len })
+            arena.by_name.insert(name.clone(), idx)
+        },
+    }
+}
+
+/// Parse `text` as template `name` (plus any `{{define}}` / `{{block}}` sub-templates) into `arena`.
+pub fn parse_into_arena(mut arena: ParsedArena, name: str, text: str) fails { Error } {
+    let toks = lex_template(name, text)?
+    let p = Parser { tmpl_name: name.clone(), toks, pos: 0u64, depth: 0u32, range_depth: 0u32 }
+    let (roots, sr) = parse_list(mut p, mut arena, false, false)?
+    if !(sr is .Eof) {
+        fail make_err(.Syntax, name, p.line(), p.col(), "unexpected closing directive")
+    }
+    let (rs, rl) = arena.add_list(roots.view_of())
+    register_parsed_template(mut arena, name, rs, rl)
+}

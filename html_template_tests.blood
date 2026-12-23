@@ -1,0 +1,323 @@
+/// Comprehensive functional, security (Go `html/template` XSS corpus),
+/// JSON zero-copy, error-rollback, and `@budget(max_heap_allocs: 0)` test suite
+/// for `html.template`.
+namespace html.template
+
+priv fn render_one(src: str, data: Value) -> str fails { Error } {
+    let s = compile(src)?
+    let out = s.render("main", data)?
+    out.into_str()
+}
+
+priv fn expect_seal_err(src: str, expected: ErrorKind) -> bool {
+    let t = Templates.new()
+    match (try t.add("main", src)) {
+        .Err(e) => e.kind == expected,
+        .Ok(_) => match (try t.seal()) {
+            .Err(e) => e.kind == expected,
+            .Ok(_) => false,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Core Syntax, Pipelines, Control Flow, Variables & Builtins
+// ---------------------------------------------------------------------------
+
+test "basic html text escaping and whitespace trim" {
+    let out = render_one("  {{- . -}}  ", Value.str("<b>Hi & \"bye\" 'ok'</b>"))?
+    assert(out == "&lt;b&gt;Hi &amp; &quot;bye&quot; &#39;ok&#39;&lt;/b&gt;")
+
+    let cmt = render_one("a {{- /* hidden comment */ -}} b<!-- html comment -->c", Value.null())?
+    assert(cmt == "abc")
+}
+
+test "nested field lookup, if/else if/else, with/else with" {
+    let tmpl = "{{if .Flag}}yes{{else if .Other}}other{{else}}no{{end}}|{{with .User}}{{.Name}}({{$$.Site}}){{else}}anon{{end}}"
+    let data = Value.map([
+        ("Site", Value.str("Fold")),
+        ("Flag", Value.bool(false)),
+        ("Other", Value.bool(true)),
+        ("User", Value.map([("Name", Value.str("Alice"))])),
+    ])
+    assert(render_one(tmpl, data)? == "other|Alice(Fold)")
+
+    let data2 = Value.map([
+        ("Site", Value.str("Fold")),
+        ("Flag", Value.bool(false)),
+        ("Other", Value.bool(false)),
+        ("User", Value.null()),
+    ])
+    assert(render_one(tmpl, data2)? == "no|anon")
+}
+
+test "range over list and map with index, break, continue, else" {
+    let tmpl = "{{range $$i, $$v := .Items}}{{if eq $$i 1}}{{continue}}{{end}}{{if eq $$i 3}}{{break}}{{end}}[{{$$i}}={{$$v}}]{{else}}empty{{end}}"
+    let data = Value.map([
+        ("Items", Value.list([Value.str("a"), Value.str("b"), Value.str("c"), Value.str("d")])),
+    ])
+    assert(render_one(tmpl, data)? == "[0=a][2=c]")
+
+    let empty_data = Value.map([("Items", Value.list([]))])
+    assert(render_one(tmpl, empty_data)? == "empty")
+
+    let map_tmpl = "{{range $$k, $$v := .Meta}}{{$$k}}:{{$$v}};{{end}}"
+    let map_data = Value.map([
+        ("Meta", Value.map([("a", Value.int(1i64)), ("b", Value.int(2i64))])),
+    ])
+    assert(render_one(map_tmpl, map_data)? == "a:1;b:2;")
+}
+
+test "variables declare, reassign, scoping, and piped functions" {
+    let tmpl = "{{$$x := \"hi\"}}{{$$x = \"hello\"}}{{if true}}{{$$x := \"inner\"}}{{$$x}}{{end}}-{{$$x}}|{{. | printf \"[%s]\"}}"
+    assert(render_one(tmpl, Value.str("world"))? == "inner-hello|[world]")
+}
+
+test "builtins: and, or, not, len, index, slice, eq, ne, lt, le, gt, ge, print, printf" {
+    let tmpl = "{{if and (gt (len .Arr) 2) (not .Off)}}{{index .Arr 1}}|{{slice .Word 1 4}}|{{eq .N 1 2 3}}|{{ne .N 9}}|{{le .N 2}}|{{ge .N 2}}|{{lt .N 5}}|{{printf \"%04x\" 255}}{{end}}"
+    let data = Value.map([
+        ("Arr", Value.list([Value.str("x"), Value.str("y"), Value.str("z")])),
+        ("Off", Value.bool(false)),
+        ("Word", Value.str("abcdef")),
+        ("N", Value.int(2i64)),
+    ])
+    assert(render_one(tmpl, data)? == "y|bcd|true|true|true|true|true|00ff")
+}
+
+test "define, template, block override, multi-context specialization, and recursion" {
+    let t = Templates.new()
+    t.add("layout", "{{define \"val\"}}{{.}}{{end}}<div>{{template \"val\" .}}</div><a title=\"{{template \"val\" .}}\" onclick=\"f('{{template \"val\" .}}')\"></a>{{block \"footer\" .}}default{{end}}")?
+    t.add("override", "{{define \"footer\"}}custom:{{.}}{{end}}")?
+    let s = t.seal()?
+    let out = s.render("layout", Value.str("a'\"<b"))?.into_str()
+    assert(out == "<div>a&#39;&quot;&lt;b</div><a title=\"a&#39;&quot;&lt;b\" onclick=\"f('a\\u0027\\u0022\\u003cb')\"></a>custom:a&#39;&quot;&lt;b")
+
+    // Safe self-recursive tree template
+    let rt = Templates.new()
+    rt.add("tree", "<li>{{.Name}}{{if .Kids}}<ul>{{range .Kids}}{{template \"tree\" .}}{{end}}</ul>{{end}}</li>")?
+    let rs = rt.seal()?
+    let tree_data = Value.map([
+        ("Name", Value.str("root")),
+        ("Kids", Value.list([
+            Value.map([("Name", Value.str("c1")), ("Kids", Value.list([]))]),
+            Value.map([("Name", Value.str("c2")), ("Kids", Value.list([]))]),
+        ])),
+    ])
+    assert(rs.render("tree", tree_data)?.into_str() == "<li>root<ul><li>c1</li><li>c2</li></ul></li>")
+}
+
+priv fn fn_upper_first(args: [Value]) -> Value {
+    if args.len() == 0u64 { return Value.str("") }
+    Value.str("[${value_to_plain_str(args[0u64])}]")
+}
+
+priv fn fn_fail_on_bad(args: [Value]) -> Result<Value, str> {
+    if args.len() > 0u64 && value_to_plain_str(args[0u64]) == "boom" {
+        return .Err("kaboom")
+    }
+    .Ok(Value.str("ok"))
+}
+
+test "custom pure and fallible funcs + errdefer rollback on render_into" {
+    let t = Templates.new()
+    t.add_fn("wrap", fn_upper_first)
+    t.add_try_fn("check", fn_fail_on_bad)
+    t.add("main", "pre-{{wrap .A}}-{{check .B}}")?
+    let s = t.seal()?
+
+    let good = Value.map([("A", Value.str("hi")), ("B", Value.str("safe"))])
+    assert(s.render("main", good)?.into_str() == "pre-[hi]-ok")
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("KEEP:")
+    let bad = Value.map([("A", Value.str("hi")), ("B", Value.str("boom"))])
+    let failed: bool = match (try s.render_into("main", bad, mut out)) {
+        .Err(e) => e.kind is .FuncError,
+        .Ok(_) => false,
+    }
+    assert(failed)
+    assert((out.to_str() ?? "") == "KEEP:")
+}
+
+test "zero-copy std.json.Value rendering" {
+    let tmpl = "<h1>{{.title}}</h1><ul>{{range .items}}<li><a href=\"{{.url}}\">{{.name}}</a> ({{.count}})</li>{{end}}</ul><script>const CFG = {{.cfg}};</script>"
+    let s = compile(tmpl)?
+    let j: std.json.Value = std.json.decode<std.json.Value>("{\"title\":\"A & B\",\"items\":[{\"name\":\"<x>\",\"url\":\"https://example.com/?a=1&b=2\",\"count\":42},{\"name\":\"bad\",\"url\":\"javascript:alert(1)\",\"count\":0}],\"cfg\":{\"tag\":\"</script>\"}}")?
+    let out = s.render_json("main", j)?.into_str()
+    assert(out == "<h1>A &amp; B</h1><ul><li><a href=\"https://example.com/?a=1&amp;b=2\">&lt;x&gt;</a> (42)</li><li><a href=\"#ZbloodZ\">bad</a> (0)</li></ul><script>const CFG = {\"tag\":\"\\u003c\\/script\\u003e\"};</script>")
+}
+
+// ---------------------------------------------------------------------------
+// 2. Context-Aware Security & XSS Corpus (Go `html/template` invariants)
+// ---------------------------------------------------------------------------
+
+test "xss: html text, quoted and unquoted attributes, empty unquoted sentinel" {
+    assert(render_one("<p>{{.}}</p>", Value.str("<img src=x onerror=alert(1)>"))? == "<p>&lt;img src=x onerror=alert(1)&gt;</p>")
+    assert(render_one("<input value={{.}}>", Value.str("a b\"'=<>`"))? == "<input value=a&#32;b&quot;&#39;&#61;&lt;&gt;&#96;>")
+    assert(render_one("<input value={{.}}>", Value.str(""))? == "<input value=ZbloodZ>")
+    assert(render_one("<input value=pre-{{.}}>", Value.str(""))? == "<input value=pre->")
+}
+
+test "xss: url scheme filtering, query encoding, srcset, and custom url scheme" {
+    assert(render_one("<a href=\"{{.}}\">x</a>", Value.str("https://example.com/a?b=1&c=2"))? == "<a href=\"https://example.com/a?b=1&amp;c=2\">x</a>")
+    assert(render_one("<a href=\"{{.}}\">x</a>", Value.str("javascript:alert(1)"))? == "<a href=\"#ZbloodZ\">x</a>")
+    assert(render_one("<a href=\"{{.}}\">x</a>", Value.str(" \tJaVaScRiPt:alert(1)"))? == "<a href=\"#ZbloodZ\">x</a>")
+    assert(render_one("<a href=\"{{.}}\">x</a>", Value.str("data:text/html,<script>alert(1)</script>"))? == "<a href=\"#ZbloodZ\">x</a>")
+    assert(render_one("<a href=\"/search?q={{.}}\">x</a>", Value.str("a&b=c \"<>"))? == "<a href=\"/search?q=a%26b%3Dc%20%22%3C%3E\">x</a>")
+    assert(render_one("<img srcset=\"{{.}} 1x\">", Value.str("https://a.com/x,https://evil.com/y 2x"))? == "<img srcset=\"https://a.com/x%2Chttps://evil.com/y%202x 1x\">")
+    assert(render_one("<img srcset=\"{{.}} 1x\">", Value.str("javascript:alert(1)"))? == "<img srcset=\"#ZbloodZ 1x\">")
+
+    // Custom scheme allowlist
+    let t = Templates.new()
+    t.allow_url_scheme("slack")
+    t.add("main", "<a href=\"{{.}}\">open</a>")?
+    let s = t.seal()?
+    assert(s.render("main", Value.str("slack://channel?id=1"))?.into_str() == "<a href=\"slack://channel?id=1\">open</a>")
+}
+
+test "xss: script values, strings, template literals, regexp vs division, U+2028" {
+    // JS expression value (auto-quoted & </script> neutralized)
+    assert(render_one("<script>var x = {{.}};</script>", Value.str("</script><script>alert(1)</script>"))? == "<script>var x = \"\\u003c\\/script\\u003e\\u003cscript\\u003ealert(1)\\u003c\\/script\\u003e\";</script>")
+    assert(render_one("<script>var n = {{.}};</script>", Value.int(42i64))? == "<script>var n = 42;</script>")
+
+    // JS string + ES6 template literal escaping (` and $)
+    assert(render_one("<script>var s = `hi {{.}}`;</script>", Value.str("`$${alert(1)}`"))? == "<script>var s = `hi \\u0060\\u0024{alert(1)}\\u0060`;</script>")
+
+    // JS regexp vs division `/`
+    assert(render_one("<script>var r = /{{.}}/;</script>", Value.str("a/b.*(c)"))? == "<script>var r = /a\\/b\\.\\*\\(c\\)/;</script>")
+    assert(render_one("<script>function f(){return /{{.}}/;}</script>", Value.str("x/y"))? == "<script>function f(){return /x\\/y/;}</script>")
+    assert(render_one("<script>var q = a / {{.}};</script>", Value.int(5i64))? == "<script>var q = a / 5;</script>")
+
+    // Composed `on*` event handler attributes (`[JsText, HtmlAttr]` and `[JsValue, HtmlAttr]`)
+    assert(render_one("<button onclick=\"f('{{.}}')\">go</button>", Value.str("');alert(1)//"))? == "<button onclick=\"f('\\u0027);alert(1)\\/\\/')\">go</button>")
+    assert(render_one("<button onclick=\"f({{.}})\">go</button>", Value.str("x\"y"))? == "<button onclick=\"f(&quot;x\\u0022y&quot;)\">go</button>")
+}
+
+test "xss: css values, strings, url() 3-stage pipeline, and rcdata" {
+    assert(render_one("<div style=\"color: {{.}}\"></div>", Value.str("#12ab34"))? == "<div style=\"color: #12ab34\"></div>")
+    assert(render_one("<div style=\"color: {{.}}\"></div>", Value.str("expression(alert(1))"))? == "<div style=\"color: ZbloodZ\"></div>")
+    assert(render_one("<div style=\"background: url('{{.}}')\"></div>", Value.str("javascript:alert(1)"))? == "<div style=\"background: url('#ZbloodZ')\"></div>")
+    assert(render_one("<div style=\"background: url('{{.}}')\"></div>", Value.str("https://a.com/bg.png"))? == "<div style=\"background: url('https\\3a\\2f\\2f a.com\\2f bg.png')\"></div>")
+
+    // RCDATA (`<textarea>`, `<title>`) HTML-escapes even SafeHtml!
+    assert(render_one("<textarea>{{.}}</textarea>", Value.html(SafeHtml.raw_trusted("</textarea><script>x</script>")))? == "<textarea>&lt;/textarea&gt;&lt;script&gt;x&lt;/script&gt;</textarea>")
+}
+
+test "xss: trusted Safe* wrappers and tag-space SafeAttr" {
+    assert(render_one("<div>{{.}}</div>", Value.html(SafeHtml.raw_trusted("<b>ok</b>")))? == "<div><b>ok</b></div>")
+    assert(render_one("<div {{.}}>x</div>", Value.attr(SafeAttr.raw_trusted("data-ok=\"1\"")))? == "<div data-ok=\"1\">x</div>")
+    assert(render_one("<div {{.}}>x</div>", Value.str("onclick=alert(1)"))? == "<div ZbloodZ>x</div>")
+    assert(render_one("<div {{.}}>x</div>", Value.str(""))? == "<div >x</div>")
+    assert(render_one("<a href=\"{{.}}\">x</a>", Value.url(SafeUrl.raw_trusted("custom:ok")))? == "<a href=\"custom:ok\">x</a>")
+    assert(render_one("<script>var x = {{.}};</script>", Value.js(SafeJs.raw_trusted("1 + 2")))? == "<script>var x = 1 + 2;</script>")
+}
+
+test "xss: meta refresh url= allowed, raw content blocked" {
+    assert(render_one("<meta http-equiv=\"refresh\" content=\"0;url={{.}}\">", Value.str("javascript:alert(1)"))? == "<meta http-equiv=\"refresh\" content=\"0;url=#ZbloodZ\">")
+    assert(render_one("<meta http-equiv=\"refresh\" content=\"0;url={{.}}\">", Value.str("https://example.com/ok"))? == "<meta http-equiv=\"refresh\" content=\"0;url=https://example.com/ok\">")
+}
+
+test "xss: fail-closed compile errors at seal()" {
+    assert(expect_seal_err("<{{.}}>hi</p>", .DynamicTagOrAttr))
+    assert(expect_seal_err("<div {{.}}=\"1\"></div>", .DynamicTagOrAttr))
+    assert(expect_seal_err("<div data-{{.}}=\"1\"></div>", .DynamicTagOrAttr))
+    assert(expect_seal_err("<iframe srcdoc=\"{{.}}\"></iframe>", .UnsupportedSrcdoc))
+    assert(expect_seal_err("<script type=\"{{.}}\">x</script>", .UnsafeContext))
+    assert(expect_seal_err("<meta http-equiv=\"refresh\" content=\"{{.}}\">", .UnsafeContext))
+    assert(expect_seal_err("<script>var s = \"</script>\";</script>", .UnclosedJsToken))
+    assert(expect_seal_err("<script>var s = `$${ {{.}} }`;</script>", .UnsafeContext))
+    assert(expect_seal_err("<a href=\"{{if .A}}x\"{{end}}\"></a>", .AmbiguousContext))
+    assert(expect_seal_err("<script>var s = {{range .}}\"{{end}};</script>", .AmbiguousContext))
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Allocation Steady-State Proof (`@budget(max_heap_allocs: 0)`)
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn render_zero_alloc_val(s: Sealed, data: Value, mut scratch: RenderScratch, mut out: std.bytes.Bytes) -> u64 {
+    out.clear()
+    match (try s.render_into_with_scratch("main", data, mut scratch, mut out)) {
+        .Ok(_) => out.len(),
+        .Err(_) => 0u64,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn render_zero_alloc_json(s: Sealed, data: std.json.Value, mut scratch: RenderScratch, mut out: std.bytes.Bytes) -> u64 {
+    out.clear()
+    match (try s.render_json_into_with_scratch("main", data, mut scratch, mut out)) {
+        .Ok(_) => out.len(),
+        .Err(_) => 0u64,
+    }
+}
+
+test "zero heap allocations in steady-state render_into_with_scratch (Value & JSON)" {
+    let tmpl = "<table><tbody>{{range .rows}}<tr><td>{{.id}}</td><td><a href=\"{{.url}}\">{{.name}}</a></td><td>{{.role}}</td></tr>{{end}}</tbody></table>"
+    let s = compile(tmpl)?
+
+    let rows: Vec<Value> = []
+    for i in 0i64..20i64 {
+        rows.push(Value.map([
+            ("id", Value.int(i)),
+            ("name", Value.str("User <$i> & Co")),
+            ("url", Value.str("https://example.com/u/$i")),
+            ("role", Value.str("member")),
+        ]))
+    }
+    let data = Value.map([("rows", Value.list(move rows))])
+    let scratch = RenderScratch.new()
+    let out = std.bytes.Bytes.with_capacity(8192u64)
+
+    // Warm up once (ensures scratch buffers and PIC table are sized)
+    s.render_into_with_scratch("main", data, mut scratch, mut out)?
+    let expected_len: u64 = out.len()
+    assert(expected_len > 500u64)
+
+    // Steady-state render MUST do 0 heap allocations!
+    let got_len: u64 = render_zero_alloc_val(s, data, mut scratch, mut out)
+    assert(got_len == expected_len)
+
+    // Same proof for zero-copy `std.json.Value`!
+    let j: std.json.Value = std.json.decode<std.json.Value>("{\"rows\":[{\"id\":1,\"name\":\"Alice & Bob\",\"url\":\"https://example.com/1\",\"role\":\"admin\"},{\"id\":2,\"name\":\"<Eve>\",\"url\":\"https://example.com/2\",\"role\":\"user\"}]}")?
+    out.clear()
+    s.render_json_into_with_scratch("main", j, mut scratch, mut out)?
+    let j_len: u64 = out.len()
+    assert(j_len > 100u64)
+    let got_j_len: u64 = render_zero_alloc_json(s, j, mut scratch, mut out)
+    assert(got_j_len == j_len)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Real-World Multi-Template Layout & Conditional Attribute Regressions
+// ---------------------------------------------------------------------------
+
+priv fn test_fn_button(args: [Value]) -> Value {
+    let kind: str = if args.len() > 0u64 { value_to_plain_str(args[0u64]) } else { "" }
+    let label: str = if args.len() > 1u64 { value_to_plain_str(args[1u64]) } else { "" }
+    Value.map([
+        ("Kind", Value.str(kind)),
+        ("Label", Value.str(label)),
+        ("Disabled", Value.bool(true)),
+    ])
+}
+
+test "real-world layout: conditional boolean attrs, tag-name joins, spaced multi-field args" {
+    let t = Templates.new()
+    t.add_fn("button", test_fn_button)
+    t.add("base", "<!DOCTYPE html><html lang=\"en\"{{with .Palette}} data-palette=\"{{.}}\"{{end}}><head><title>{{block \"title\" .}}{{.Site}}{{end}}</title></head><body>{{if and .Viewer .Viewer.IsAdmin}}<a href=\"/admin\">{{.Viewer.Name}}</a>{{end}}<p{{if .Title}} class=\"lead\"{{end}}>{{.Title}}</p>{{template \"button\" (button \"primary\" \"Save\")}}</body></html>")?
+    t.add("partials", "{{define \"button\"}}<button class=\"btn-{{.Kind}}\"{{- if .Disabled}} disabled{{end}}>{{.Label}}</button>{{end}}")?
+    t.add("page", "{{define \"title\"}}Home · {{.Site}}{{end}}")?
+    let s = t.seal()?
+    let data = Value.map([
+        ("Site", Value.str("Fold & Co")),
+        ("Palette", Value.str("sage")),
+        ("Title", Value.str("Welcome <all>")),
+        ("Viewer", Value.map([
+            ("Name", Value.str("Alice \"A\"")),
+            ("IsAdmin", Value.bool(true)),
+        ])),
+    ])
+    let out = s.render("base", data)?.into_str()
+    assert(out == "<!DOCTYPE html><html lang=\"en\" data-palette=\"sage\"><head><title>Home · Fold &amp; Co</title></head><body><a href=\"/admin\">Alice &quot;A&quot;</a><p class=\"lead\">Welcome &lt;all&gt;</p><button class=\"btn-primary\" disabled>Save</button></body></html>")
+}

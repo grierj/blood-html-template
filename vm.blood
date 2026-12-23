@@ -1,0 +1,2133 @@
+/// Zero-allocation Path-Index Bytecode VM for `Sealed` templates.
+///
+/// Key performance features:
+/// - `@derive(Copy)` `PathSlot` borrows directly from the root `Value` or `std.json.Value`
+///   (zero cloning across `{{range}}`, `{{with}}`, and nested `.A.B.C` field traversal!)
+/// - Fused `EmitField1Esc` / `EmitFieldChainEsc` super-instructions with per-site
+///   Monomorphic Row PIC (`pic_hints`) for O(1) field lookup in `{{range .Rows}}`
+/// - Reusable `RenderScratch` achieves 0 heap allocations in steady-state `render_into`
+/// - Full Go `html/template` builtin library (`and`, `or`, `not`, `len`, `index`, `slice`,
+///   `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `print`, `printf`, `println`, `html`, `js`, `urlquery`).
+namespace html.template
+
+pub const MAX_CALL_DEPTH: u64 = 64u64
+pub const NO_TEMP: u32 = 0xFFFF_FFFFu32
+
+// ---------------------------------------------------------------------------
+// `@derive(Copy)` Path-Index Slot Representation
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct PathSlot {
+    pub temp_idx: u32     // NO_TEMP -> root Value/Json; else index into scratch.temps
+    pub depth: u8
+    pub p0: u32
+    pub p1: u32
+    pub p2: u32
+    pub p3: u32
+    pub spill_off: u32
+}
+
+priv fn path_root() -> PathSlot {
+    PathSlot { temp_idx: NO_TEMP, depth: 0u8, p0: 0u32, p1: 0u32, p2: 0u32, p3: 0u32, spill_off: 0u32 }
+}
+
+priv fn path_of_temp(temp_idx: u32) -> PathSlot {
+    PathSlot { temp_idx, depth: 0u8, p0: 0u32, p1: 0u32, p2: 0u32, p3: 0u32, spill_off: 0u32 }
+}
+
+priv fn path_step(p: PathSlot, spill: [u32], d: u8) -> u32 {
+    match d {
+        0u8 => p.p0,
+        1u8 => p.p1,
+        2u8 => p.p2,
+        3u8 => p.p3,
+        _ => spill[p.spill_off.to_u64() + (d - 4u8).to_u64()],
+    }
+}
+
+priv fn path_push(p: PathSlot, mut spill: Vec<u32>, child_idx: u32) -> PathSlot {
+    let out: PathSlot = p
+    match p.depth {
+        0u8 => { out.p0 = child_idx; out.depth = 1u8 },
+        1u8 => { out.p1 = child_idx; out.depth = 2u8 },
+        2u8 => { out.p2 = child_idx; out.depth = 3u8 },
+        3u8 => { out.p3 = child_idx; out.depth = 4u8 },
+        _ => {
+            let extra: u64 = (p.depth - 4u8).to_u64()
+            let new_off: u32 = spill.len().to_u32()
+            for i in 0u64..extra {
+                spill.push(spill[p.spill_off.to_u64() + i])
+            }
+            spill.push(child_idx)
+            out.spill_off = new_off
+            out.depth += 1u8
+        },
+    }
+    out
+}
+
+priv fn path_set_last(mut p: PathSlot, mut spill: Vec<u32>, child_idx: u32) {
+    match p.depth {
+        1u8 => { p.p0 = child_idx },
+        2u8 => { p.p1 = child_idx },
+        3u8 => { p.p2 = child_idx },
+        4u8 => { p.p3 = child_idx },
+        _ => {
+            if p.depth > 4u8 {
+                let idx: u64 = p.spill_off.to_u64() + (p.depth - 5u8).to_u64()
+                spill[idx] = child_idx
+            }
+        },
+    }
+}
+
+@derive(Copy)
+pub enum Slot {
+    Null
+    Bool { value: bool }
+    Int { value: i64 }
+    Uint { value: u64 }
+    Float { value: f64 }
+    ConstStr { idx: u32 }
+    Path { path: PathSlot }
+}
+
+priv struct RangeFrame {
+    pub elem_path: PathSlot
+    pub container_path: PathSlot
+    pub kind: u8          // 1 = list, 2 = map
+    pub idx: u64
+    pub len: u64
+    pub key_var: u16
+    pub val_var: u16
+}
+
+@derive(Copy)
+priv struct CallFrame {
+    pub return_pc: u32
+    pub saved_dot: Slot
+    pub saved_var_base: u32
+    pub saved_var_len: u32
+    pub saved_range_base: u32
+    pub saved_dot_stack_base: u32
+    pub tmpl_id: u32
+}
+
+/// Reusable execution workspace for zero-allocation steady-state `render_into_with_scratch`.
+pub struct RenderScratch {
+    priv stack: Vec<Slot>
+    priv dot_stack: Vec<Slot>
+    priv vars: Vec<Slot>
+    priv ranges: Vec<RangeFrame>
+    priv calls: Vec<CallFrame>
+    priv temps: Vec<Value>
+    priv path_spill: Vec<u32>
+    priv pic_hints: Vec<u16>
+    priv esc_scratch: std.bytes.Bytes
+    priv esc_scratch2: std.bytes.Bytes
+    priv call_args: Vec<Value>
+}
+
+pub fn RenderScratch.new() -> RenderScratch {
+    RenderScratch {
+        stack: Vec.with_capacity<Slot>(32u64),
+        dot_stack: Vec.with_capacity<Slot>(16u64),
+        vars: Vec.with_capacity<Slot>(32u64),
+        ranges: Vec.with_capacity<RangeFrame>(8u64),
+        calls: Vec.with_capacity<CallFrame>(8u64),
+        temps: Vec.with_capacity<Value>(16u64),
+        path_spill: Vec.with_capacity<u32>(16u64),
+        pic_hints: Vec.with_capacity<u16>(64u64),
+        esc_scratch: std.bytes.Bytes.with_capacity(256u64),
+        esc_scratch2: std.bytes.Bytes.with_capacity(256u64),
+        call_args: Vec.with_capacity<Value>(8u64),
+    }
+}
+
+priv fn RenderScratch.reset(mut s: RenderScratch, pic_count: u16) {
+    s.stack.clear()
+    s.dot_stack.clear()
+    s.vars.clear()
+    s.ranges.clear()
+    s.calls.clear()
+    s.temps.clear()
+    s.path_spill.clear()
+    s.esc_scratch.clear()
+    s.esc_scratch2.clear()
+    s.call_args.clear()
+    let need: u64 = pic_count.to_u64()
+    if need > s.pic_hints.len() {
+        s.pic_hints.reserve(need - s.pic_hints.len())
+        while s.pic_hints.len() < need {
+            s.pic_hints.push(0u16)
+        }
+    }
+}
+
+priv fn RenderScratch.push_temp(mut s: RenderScratch, move v: Value) -> Slot {
+    let idx: u32 = s.temps.len().to_u32()
+    s.temps.push(v)
+    .Path { path: path_of_temp(idx) }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Clone Field Lookup (with Per-Site Monomorphic Row PIC)
+// ---------------------------------------------------------------------------
+
+priv fn find_map_field(entries: [(str, Value)], field: str, mut pic: u16) -> Option<u32> {
+    let n: u64 = entries.len()
+    let hint: u64 = pic.to_u64()
+    if hint < n && entries[hint].0 == field {
+        return .Some(hint.to_u32())
+    }
+    for i in 0u64..n {
+        if entries[i].0 == field {
+            if i < 0xFFFFu64 { pic = i.to_u16() }
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+priv fn find_json_field(keys: buf<str>, field: str, mut pic: u16) -> Option<u32> {
+    let n: u64 = keys.len()
+    let hint: u64 = pic.to_u64()
+    if hint < n && keys.get(hint) == field {
+        return .Some(hint.to_u32())
+    }
+    for i in 0u64..n {
+        if keys.get(i) == field {
+            if i < 0xFFFFu64 { pic = i.to_u16() }
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Clone Tail-Recursive Path Walkers (Value & std.json.Value)
+// ---------------------------------------------------------------------------
+
+priv fn emit_at_depth_json(
+    cur: std.json.Value,
+    path: PathSlot,
+    spill: [u32],
+    d: u8,
+    mut out: std.bytes.Bytes,
+    mut sb: std.bytes.Bytes,
+    mut sb2: std.bytes.Bytes,
+    esc: EscPipeline,
+    extra: [str],
+) {
+    if d == path.depth {
+        emit_json_with_pipeline(mut out, mut sb, mut sb2, esc, cur, extra)
+        return
+    }
+    let idx: u64 = path_step(path, spill, d).to_u64()
+    match cur {
+        .List { items } => {
+            if idx < items.len() {
+                emit_at_depth_json(items.get(idx), path, spill, d + 1u8, mut out, mut sb, mut sb2, esc, extra)
+            }
+        },
+        .Object { keys: _, values } => {
+            if idx < values.len() {
+                emit_at_depth_json(values.get(idx), path, spill, d + 1u8, mut out, mut sb, mut sb2, esc, extra)
+            }
+        },
+        _ => {
+            if esc.standalone_unquoted { out.push_str(SENTINEL_UNSAFE) }
+        },
+    }
+}
+
+priv fn emit_at_depth_val(
+    cur: Value,
+    path: PathSlot,
+    spill: [u32],
+    d: u8,
+    mut out: std.bytes.Bytes,
+    mut sb: std.bytes.Bytes,
+    mut sb2: std.bytes.Bytes,
+    esc: EscPipeline,
+    extra: [str],
+) {
+    if d == path.depth {
+        emit_value_with_pipeline(mut out, mut sb, mut sb2, esc, cur, extra)
+        return
+    }
+    let idx: u64 = path_step(path, spill, d).to_u64()
+    match cur {
+        .List { items } => {
+            if idx < items.len() {
+                emit_at_depth_val(items[idx], path, spill, d + 1u8, mut out, mut sb, mut sb2, esc, extra)
+            }
+        },
+        .Map { entries } => {
+            if idx < entries.len() {
+                emit_at_depth_val(entries[idx].1, path, spill, d + 1u8, mut out, mut sb, mut sb2, esc, extra)
+            }
+        },
+        .Json { value } => emit_at_depth_json(value, path, spill, d, mut out, mut sb, mut sb2, esc, extra),
+        _ => {
+            if esc.standalone_unquoted { out.push_str(SENTINEL_UNSAFE) }
+        },
+    }
+}
+
+/// Fused single-descent lookup + PIC + escape + emit for `{{ .Field }}`!
+priv fn emit_field1_at_depth_json(
+    cur: std.json.Value,
+    path: PathSlot,
+    spill: [u32],
+    d: u8,
+    field: str,
+    mut pic: u16,
+    mut out: std.bytes.Bytes,
+    mut sb: std.bytes.Bytes,
+    mut sb2: std.bytes.Bytes,
+    esc: EscPipeline,
+    extra: [str],
+) {
+    if d == path.depth {
+        match cur {
+            .Object { keys, values } => {
+                match find_json_field(keys, field, mut pic) {
+                    .Some(fi) => emit_json_with_pipeline(mut out, mut sb, mut sb2, esc, values.get(fi.to_u64()), extra),
+                    .None => {
+                        if esc.standalone_unquoted { out.push_str(SENTINEL_UNSAFE) }
+                    },
+                }
+            },
+            _ => {
+                if esc.standalone_unquoted { out.push_str(SENTINEL_UNSAFE) }
+            },
+        }
+        return
+    }
+    let idx: u64 = path_step(path, spill, d).to_u64()
+    match cur {
+        .List { items } => {
+            if idx < items.len() {
+                emit_field1_at_depth_json(items.get(idx), path, spill, d + 1u8, field, mut pic, mut out, mut sb, mut sb2, esc, extra)
+            }
+        },
+        .Object { keys: _, values } => {
+            if idx < values.len() {
+                emit_field1_at_depth_json(values.get(idx), path, spill, d + 1u8, field, mut pic, mut out, mut sb, mut sb2, esc, extra)
+            }
+        },
+        _ => {
+            if esc.standalone_unquoted { out.push_str(SENTINEL_UNSAFE) }
+        },
+    }
+}
+
+priv fn emit_field1_at_depth_val(
+    cur: Value,
+    path: PathSlot,
+    spill: [u32],
+    d: u8,
+    field: str,
+    mut pic: u16,
+    mut out: std.bytes.Bytes,
+    mut sb: std.bytes.Bytes,
+    mut sb2: std.bytes.Bytes,
+    esc: EscPipeline,
+    extra: [str],
+) {
+    if d == path.depth {
+        match cur {
+            .Map { entries } => {
+                match find_map_field(entries.view_of(), field, mut pic) {
+                    .Some(fi) => emit_value_with_pipeline(mut out, mut sb, mut sb2, esc, entries[fi.to_u64()].1, extra),
+                    .None => {
+                        if esc.standalone_unquoted { out.push_str(SENTINEL_UNSAFE) }
+                    },
+                }
+            },
+            .Json { value } => emit_field1_at_depth_json(value, path, spill, d, field, mut pic, mut out, mut sb, mut sb2, esc, extra),
+            _ => {
+                if esc.standalone_unquoted { out.push_str(SENTINEL_UNSAFE) }
+            },
+        }
+        return
+    }
+    let idx: u64 = path_step(path, spill, d).to_u64()
+    match cur {
+        .List { items } => {
+            if idx < items.len() {
+                emit_field1_at_depth_val(items[idx], path, spill, d + 1u8, field, mut pic, mut out, mut sb, mut sb2, esc, extra)
+            }
+        },
+        .Map { entries } => {
+            if idx < entries.len() {
+                emit_field1_at_depth_val(entries[idx].1, path, spill, d + 1u8, field, mut pic, mut out, mut sb, mut sb2, esc, extra)
+            }
+        },
+        .Json { value } => emit_field1_at_depth_json(value, path, spill, d, field, mut pic, mut out, mut sb, mut sb2, esc, extra),
+        _ => {
+            if esc.standalone_unquoted { out.push_str(SENTINEL_UNSAFE) }
+        },
+    }
+}
+
+priv fn find_field_at_depth_json(
+    cur: std.json.Value,
+    path: PathSlot,
+    spill: [u32],
+    d: u8,
+    field: str,
+    mut pic: u16,
+) -> Option<u32> {
+    if d == path.depth {
+        return match cur {
+            .Object { keys, values: _ } => find_json_field(keys, field, mut pic),
+            _ => .None,
+        }
+    }
+    let idx: u64 = path_step(path, spill, d).to_u64()
+    match cur {
+        .List { items } => {
+            if idx < items.len() { find_field_at_depth_json(items.get(idx), path, spill, d + 1u8, field, mut pic) } else { .None }
+        },
+        .Object { keys: _, values } => {
+            if idx < values.len() { find_field_at_depth_json(values.get(idx), path, spill, d + 1u8, field, mut pic) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn find_field_at_depth_val(
+    cur: Value,
+    path: PathSlot,
+    spill: [u32],
+    d: u8,
+    field: str,
+    mut pic: u16,
+) -> Option<u32> {
+    if d == path.depth {
+        return match cur {
+            .Map { entries } => find_map_field(entries.view_of(), field, mut pic),
+            .Json { value } => find_field_at_depth_json(value, path, spill, d, field, mut pic),
+            _ => .None,
+        }
+    }
+    let idx: u64 = path_step(path, spill, d).to_u64()
+    match cur {
+        .List { items } => {
+            if idx < items.len() { find_field_at_depth_val(items[idx], path, spill, d + 1u8, field, mut pic) } else { .None }
+        },
+        .Map { entries } => {
+            if idx < entries.len() { find_field_at_depth_val(entries[idx].1, path, spill, d + 1u8, field, mut pic) } else { .None }
+        },
+        .Json { value } => find_field_at_depth_json(value, path, spill, d, field, mut pic),
+        _ => .None,
+    }
+}
+
+priv fn is_truthy_json(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Number { value } => {
+            value.text != "0" && value.text != "0.0" && value.text != "-0" && value.text != "-0.0"
+        },
+        .Str { value } => !value.is_empty(),
+        .List { items } => items.len() > 0u64,
+        .Object { keys, values: _ } => keys.len() > 0u64,
+    }
+}
+
+pub fn is_truthy_val(v: Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Int { value } => value != 0i64,
+        .Uint { value } => value != 0u64,
+        .Float { value } => value != 0.0,
+        .Str { value } => !value.is_empty(),
+        .Html { value } => !value.text.is_empty(),
+        .Attr { value } => !value.text.is_empty(),
+        .Css { value } => !value.text.is_empty(),
+        .Js { value } => !value.text.is_empty(),
+        .JsStr { value } => !value.text.is_empty(),
+        .Url { value } => !value.text.is_empty(),
+        .Srcset { value } => !value.text.is_empty(),
+        .Json { value } => is_truthy_json(value),
+        .List { items } => items.len() > 0u64,
+        .Map { entries } => entries.len() > 0u64,
+    }
+}
+
+priv fn truthy_at_depth_json(cur: std.json.Value, path: PathSlot, spill: [u32], d: u8) -> bool {
+    if d == path.depth { return is_truthy_json(cur) }
+    let idx: u64 = path_step(path, spill, d).to_u64()
+    match cur {
+        .List { items } => if idx < items.len() { truthy_at_depth_json(items.get(idx), path, spill, d + 1u8) } else { false },
+        .Object { keys: _, values } => if idx < values.len() { truthy_at_depth_json(values.get(idx), path, spill, d + 1u8) } else { false },
+        _ => false,
+    }
+}
+
+priv fn truthy_at_depth_val(cur: Value, path: PathSlot, spill: [u32], d: u8) -> bool {
+    if d == path.depth { return is_truthy_val(cur) }
+    let idx: u64 = path_step(path, spill, d).to_u64()
+    match cur {
+        .List { items } => if idx < items.len() { truthy_at_depth_val(items[idx], path, spill, d + 1u8) } else { false },
+        .Map { entries } => if idx < entries.len() { truthy_at_depth_val(entries[idx].1, path, spill, d + 1u8) } else { false },
+        .Json { value } => truthy_at_depth_json(value, path, spill, d),
+        _ => false,
+    }
+}
+
+priv fn range_info_at_depth_json(cur: std.json.Value, path: PathSlot, spill: [u32], d: u8) -> (u8, u64) {
+    if d == path.depth {
+        return match cur {
+            .List { items } => (1u8, items.len()),
+            .Object { keys, values: _ } => (2u8, keys.len()),
+            _ => (0u8, 0u64),
+        }
+    }
+    let idx: u64 = path_step(path, spill, d).to_u64()
+    match cur {
+        .List { items } => if idx < items.len() { range_info_at_depth_json(items.get(idx), path, spill, d + 1u8) } else { (0u8, 0u64) },
+        .Object { keys: _, values } => if idx < values.len() { range_info_at_depth_json(values.get(idx), path, spill, d + 1u8) } else { (0u8, 0u64) },
+        _ => (0u8, 0u64),
+    }
+}
+
+priv fn range_info_at_depth_val(cur: Value, path: PathSlot, spill: [u32], d: u8) -> (u8, u64) {
+    if d == path.depth {
+        return match cur {
+            .List { items } => (1u8, items.len()),
+            .Map { entries } => (2u8, entries.len()),
+            .Json { value } => range_info_at_depth_json(value, path, spill, d),
+            _ => (0u8, 0u64),
+        }
+    }
+    let idx: u64 = path_step(path, spill, d).to_u64()
+    match cur {
+        .List { items } => if idx < items.len() { range_info_at_depth_val(items[idx], path, spill, d + 1u8) } else { (0u8, 0u64) },
+        .Map { entries } => if idx < entries.len() { range_info_at_depth_val(entries[idx].1, path, spill, d + 1u8) } else { (0u8, 0u64) },
+        .Json { value } => range_info_at_depth_json(value, path, spill, d),
+        _ => (0u8, 0u64),
+    }
+}
+
+priv fn map_key_at_depth_json(cur: std.json.Value, path: PathSlot, spill: [u32], d: u8, kidx: u64) -> str {
+    if d == path.depth {
+        return match cur {
+            .Object { keys, values: _ } => if kidx < keys.len() { keys.get(kidx).clone() } else { "" },
+            _ => "",
+        }
+    }
+    let idx: u64 = path_step(path, spill, d).to_u64()
+    match cur {
+        .List { items } => if idx < items.len() { map_key_at_depth_json(items.get(idx), path, spill, d + 1u8, kidx) } else { "" },
+        .Object { keys: _, values } => if idx < values.len() { map_key_at_depth_json(values.get(idx), path, spill, d + 1u8, kidx) } else { "" },
+        _ => "",
+    }
+}
+
+priv fn map_key_at_depth_val(cur: Value, path: PathSlot, spill: [u32], d: u8, kidx: u64) -> str {
+    if d == path.depth {
+        return match cur {
+            .Map { entries } => if kidx < entries.len() { entries[kidx].0.clone() } else { "" },
+            .Json { value } => map_key_at_depth_json(value, path, spill, d, kidx),
+            _ => "",
+        }
+    }
+    let idx: u64 = path_step(path, spill, d).to_u64()
+    match cur {
+        .List { items } => if idx < items.len() { map_key_at_depth_val(items[idx], path, spill, d + 1u8, kidx) } else { "" },
+        .Map { entries } => if idx < entries.len() { map_key_at_depth_val(entries[idx].1, path, spill, d + 1u8, kidx) } else { "" },
+        .Json { value } => map_key_at_depth_json(value, path, spill, d, kidx),
+        _ => "",
+    }
+}
+
+priv fn materialize_at_depth_json(cur: std.json.Value, path: PathSlot, spill: [u32], d: u8) -> Value {
+    if d == path.depth {
+        return match cur {
+            .Null => .Null,
+            .Bool { value } => .Bool { value },
+            .Str { value } => .Str { value: value.clone() },
+            .Number { value } => {
+                let pi: Option<i64> = try std.num.parse_i64(value.text)
+                match pi {
+                    .Some(iv) => .Int { value: iv },
+                    .None => match (try std.num.parse_f64(value.text)) {
+                        .Ok(fv) => .Float { value: fv },
+                        .Err(_) => .Str { value: value.text.clone() },
+                    },
+                }
+            },
+            _ => .Json { value: cur.clone() },
+        }
+    }
+    let idx: u64 = path_step(path, spill, d).to_u64()
+    match cur {
+        .List { items } => if idx < items.len() { materialize_at_depth_json(items.get(idx), path, spill, d + 1u8) } else { .Null },
+        .Object { keys: _, values } => if idx < values.len() { materialize_at_depth_json(values.get(idx), path, spill, d + 1u8) } else { .Null },
+        _ => .Null,
+    }
+}
+
+priv fn materialize_at_depth_val(cur: Value, path: PathSlot, spill: [u32], d: u8) -> Value {
+    if d == path.depth { return cur.clone() }
+    let idx: u64 = path_step(path, spill, d).to_u64()
+    match cur {
+        .List { items } => if idx < items.len() { materialize_at_depth_val(items[idx], path, spill, d + 1u8) } else { .Null },
+        .Map { entries } => if idx < entries.len() { materialize_at_depth_val(entries[idx].1, path, spill, d + 1u8) } else { .Null },
+        .Json { value } => materialize_at_depth_json(value, path, spill, d),
+        _ => .Null,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Slot Dispatch Wrappers (handling Root Value, Root Json, and Scratch Temps)
+// ---------------------------------------------------------------------------
+
+priv fn slot_emit(
+    slot: Slot,
+    sealed: Sealed,
+    is_json: bool,
+    root_val: Value,
+    root_json: std.json.Value,
+    mut scratch: RenderScratch,
+    mut out: std.bytes.Bytes,
+    esc: EscPipeline,
+) {
+    let extra = sealed.extra_schemes.view_of()
+    match slot {
+        .Null => {
+            if esc.standalone_unquoted { out.push_str(SENTINEL_UNSAFE) }
+        },
+        .Bool { value } => {
+            let txt: str = if value { "true" } else { "false" }
+            if esc.s0 is .HtmlText || esc.s0 is .HtmlAttr || esc.s0 is .HtmlAttrUnquoted || esc.s0 is .Rcdata {
+                out.push_str(txt)
+            } else {
+                emit_str_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, txt, extra)
+            }
+        },
+        .Int { value } => {
+            if esc.s0 is .HtmlText || esc.s0 is .HtmlAttr || esc.s0 is .HtmlAttrUnquoted || esc.s0 is .Rcdata || esc.s0 is .CssValue || esc.s0 is .JsValue {
+                out.push_i64(value)
+            } else {
+                scratch.esc_scratch2.clear()
+                scratch.esc_scratch2.push_i64(value)
+                emit_value_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, .Int { value }, extra)
+            }
+        },
+        .Uint { value } => {
+            if esc.s0 is .HtmlText || esc.s0 is .HtmlAttr || esc.s0 is .HtmlAttrUnquoted || esc.s0 is .Rcdata || esc.s0 is .CssValue || esc.s0 is .JsValue {
+                out.push_u64(value)
+            } else {
+                emit_value_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, .Uint { value }, extra)
+            }
+        },
+        .Float { value } => {
+            let txt: str = std.text.show(value)
+            emit_str_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, txt, extra)
+        },
+        .ConstStr { idx } => {
+            emit_str_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, sealed.const_strs[idx.to_u64()], extra)
+        },
+        .Path { path } => {
+            if path.temp_idx != NO_TEMP {
+                emit_at_depth_val(scratch.temps[path.temp_idx.to_u64()], path, scratch.path_spill.view_of(), 0u8, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, extra)
+            } else if is_json {
+                emit_at_depth_json(root_json, path, scratch.path_spill.view_of(), 0u8, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, extra)
+            } else {
+                emit_at_depth_val(root_val, path, scratch.path_spill.view_of(), 0u8, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, extra)
+            }
+        },
+    }
+}
+
+priv fn slot_field1(
+    slot: Slot,
+    field: str,
+    pic_id: u16,
+    is_json: bool,
+    root_val: Value,
+    root_json: std.json.Value,
+    mut scratch: RenderScratch,
+) -> Slot {
+    match slot {
+        .Path { path } => {
+            let pic: u16 = scratch.pic_hints[pic_id.to_u64()]
+            let found: Option<u32> = if path.temp_idx != NO_TEMP {
+                find_field_at_depth_val(scratch.temps[path.temp_idx.to_u64()], path, scratch.path_spill.view_of(), 0u8, field, mut pic)
+            } else if is_json {
+                find_field_at_depth_json(root_json, path, scratch.path_spill.view_of(), 0u8, field, mut pic)
+            } else {
+                find_field_at_depth_val(root_val, path, scratch.path_spill.view_of(), 0u8, field, mut pic)
+            }
+            scratch.pic_hints[pic_id.to_u64()] = pic
+            match found {
+                .Some(child_idx) => .Path { path: path_push(path, mut scratch.path_spill, child_idx) },
+                .None => .Null,
+            }
+        },
+        _ => .Null,
+    }
+}
+
+priv fn slot_truthy(
+    slot: Slot,
+    sealed: Sealed,
+    is_json: bool,
+    root_val: Value,
+    root_json: std.json.Value,
+    scratch: RenderScratch,
+) -> bool {
+    match slot {
+        .Null => false,
+        .Bool { value } => value,
+        .Int { value } => value != 0i64,
+        .Uint { value } => value != 0u64,
+        .Float { value } => value != 0.0,
+        .ConstStr { idx } => !sealed.const_strs[idx.to_u64()].is_empty(),
+        .Path { path } => {
+            if path.temp_idx != NO_TEMP {
+                truthy_at_depth_val(scratch.temps[path.temp_idx.to_u64()], path, scratch.path_spill.view_of(), 0u8)
+            } else if is_json {
+                truthy_at_depth_json(root_json, path, scratch.path_spill.view_of(), 0u8)
+            } else {
+                truthy_at_depth_val(root_val, path, scratch.path_spill.view_of(), 0u8)
+            }
+        },
+    }
+}
+
+priv fn slot_materialize(
+    slot: Slot,
+    sealed: Sealed,
+    is_json: bool,
+    root_val: Value,
+    root_json: std.json.Value,
+    scratch: RenderScratch,
+) -> Value {
+    match slot {
+        .Null => .Null,
+        .Bool { value } => .Bool { value },
+        .Int { value } => .Int { value },
+        .Uint { value } => .Uint { value },
+        .Float { value } => .Float { value },
+        .ConstStr { idx } => .Str { value: sealed.const_strs[idx.to_u64()].clone() },
+        .Path { path } => {
+            if path.temp_idx != NO_TEMP {
+                materialize_at_depth_val(scratch.temps[path.temp_idx.to_u64()], path, scratch.path_spill.view_of(), 0u8)
+            } else if is_json {
+                materialize_at_depth_json(root_json, path, scratch.path_spill.view_of(), 0u8)
+            } else {
+                materialize_at_depth_val(root_val, path, scratch.path_spill.view_of(), 0u8)
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Builtin Implementations (Go `html/template` standard library)
+// ---------------------------------------------------------------------------
+
+pub fn value_to_plain_str(v: Value) -> str {
+    match v {
+        .Null => "",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Int { value } => std.text.show(value),
+        .Uint { value } => std.text.show(value),
+        .Float { value } => std.text.show(value),
+        .Str { value } => value.clone(),
+        .Html { value } => value.text.clone(),
+        .Attr { value } => value.text.clone(),
+        .Css { value } => value.text.clone(),
+        .Js { value } => value.text.clone(),
+        .JsStr { value } => value.text.clone(),
+        .Url { value } => value.text.clone(),
+        .Srcset { value } => value.text.clone(),
+        .Json { value } => {
+            let b = std.bytes.Bytes.new()
+            escape_js_json_into(mut b, value)
+            b.to_str() ?? ""
+        },
+        .List { .. } | .Map { .. } => {
+            let b = std.bytes.Bytes.new()
+            escape_js_val_into(mut b, v)
+            b.to_str() ?? ""
+        },
+    }
+}
+
+priv fn val_as_f64(v: Value) -> Option<f64> {
+    match v {
+        .Int { value } => .Some(value.to_f64()),
+        .Uint { value } => .Some(value.to_f64()),
+        .Float { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn val_eq(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool { value: x }, .Bool { value: y }) => x == y,
+        (.Int { value: x }, .Int { value: y }) => x == y,
+        (.Uint { value: x }, .Uint { value: y }) => x == y,
+        (.Int { value: x }, .Uint { value: y }) => x >= 0i64 && x.to_u64() == y,
+        (.Uint { value: x }, .Int { value: y }) => y >= 0i64 && x == y.to_u64(),
+        (.Str { value: x }, .Str { value: y }) => x == y,
+        _ => {
+            match (val_as_f64(a), val_as_f64(b)) {
+                (.Some(x), .Some(y)) => x == y,
+                _ => false,
+            }
+        },
+    }
+}
+
+priv fn val_cmp(a: Value, b: Value) -> Option<i32> {
+    match (a, b) {
+        (.Int { value: x }, .Int { value: y }) => .Some(if x < y { -1i32 } else if x > y { 1i32 } else { 0i32 }),
+        (.Uint { value: x }, .Uint { value: y }) => .Some(if x < y { -1i32 } else if x > y { 1i32 } else { 0i32 }),
+        (.Str { value: x }, .Str { value: y }) => {
+            if x == y { .Some(0i32) } else if x < y { .Some(-1i32) } else { .Some(1i32) }
+        },
+        _ => {
+            match (val_as_f64(a), val_as_f64(b)) {
+                (.Some(x), .Some(y)) => .Some(if x < y { -1i32 } else if x > y { 1i32 } else { 0i32 }),
+                _ => .None,
+            }
+        },
+    }
+}
+
+priv fn val_len(v: Value) -> i64 {
+    match v {
+        .Str { value } => value.len().to_i64(),
+        .List { items } => items.len().to_i64(),
+        .Map { entries } => entries.len().to_i64(),
+        .Json { value } => match value {
+            .Str { value: s } => s.len().to_i64(),
+            .List { items } => items.len().to_i64(),
+            .Object { keys, values: _ } => keys.len().to_i64(),
+            _ => 0i64,
+        },
+        _ => 0i64,
+    }
+}
+
+priv fn format_printf(fmt: str, args: [Value]) -> str {
+    let out = std.bytes.Bytes.with_capacity(fmt.len() + 32u64)
+    let sb: [u8] = fmt
+    let n: u64 = sb.len()
+    let i: u64 = 0u64
+    let arg_i: u64 = 0u64
+    while i < n {
+        if sb[i] != '%' {
+            out.push_byte(sb[i])
+            i += 1u64
+            continue
+        }
+        if i + 1u64 < n && sb[i + 1u64] == '%' {
+            out.push_byte('%')
+            i += 2u64
+            continue
+        }
+        i += 1u64
+        // Skip optional flags/width/precision (`-`, `+`, `0`, digits, `.digits`)
+        let zero_pad: bool = false
+        let width: u64 = 0u64
+        if i < n && sb[i] == '0' {
+            zero_pad = true
+            i += 1u64
+        }
+        while i < n && sb[i] >= '0' && sb[i] <= '9' {
+            width = width * 10u64 + (sb[i] - '0').to_u64()
+            i += 1u64
+        }
+        if i < n && sb[i] == '.' {
+            i += 1u64
+            while i < n && sb[i] >= '0' && sb[i] <= '9' { i += 1u64 }
+        }
+        if i >= n { break }
+        let verb: u8 = sb[i]
+        i += 1u64
+        if arg_i >= args.len() { continue }
+        let v: Value = args[arg_i].clone()
+        arg_i += 1u64
+        match verb {
+            'q' => {
+                out.push_byte('"')
+                escape_js_str_into(mut out, value_to_plain_str(v))
+                out.push_byte('"')
+            },
+            'x' | 'X' => {
+                let num: u64 = match v {
+                    .Int { value } => if value >= 0i64 { value.to_u64() } else { 0u64 },
+                    .Uint { value } => value,
+                    _ => 0u64,
+                }
+                let digs: Vec<u8> = []
+                let tbl = if verb == 'X' { HEX_UPPER } else { HEX_LOWER }
+                if num == 0u64 {
+                    digs.push('0')
+                } else {
+                    let cur: u64 = num
+                    while cur > 0u64 {
+                        digs.push(tbl[(cur & 15u64)])
+                        cur = cur >> 4u64
+                    }
+                }
+                while digs.len() < width { digs.push(if zero_pad { '0' } else { ' ' }) }
+                let k: u64 = digs.len()
+                while k > 0u64 {
+                    k -= 1u64
+                    out.push_byte(digs[k])
+                }
+            },
+            _ => {
+                let s: str = value_to_plain_str(v)
+                if width > s.len() {
+                    let pad: u8 = if zero_pad { '0' } else { ' ' }
+                    for _ in 0u64..(width - s.len()) { out.push_byte(pad) }
+                }
+                out.push_str(s)
+            },
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn eval_builtin_values(id: BuiltinId, args: [Value], tmpl_name: str) -> Value fails { Error } {
+    let n: u64 = args.len()
+    match id {
+        .Not => {
+            if n != 1u64 { fail make_err(.Runtime, tmpl_name, 0u32, 0u32, "`not` expects 1 argument") }
+            .Bool { value: !is_truthy_val(args[0u64]) }
+        },
+        .And => {
+            if n == 0u64 { fail make_err(.Runtime, tmpl_name, 0u32, 0u32, "`and` expects at least 1 argument") }
+            for i in 0u64..n {
+                if !is_truthy_val(args[i]) { return args[i].clone() }
+            }
+            args[n - 1u64].clone()
+        },
+        .Or => {
+            if n == 0u64 { fail make_err(.Runtime, tmpl_name, 0u32, 0u32, "`or` expects at least 1 argument") }
+            for i in 0u64..n {
+                if is_truthy_val(args[i]) { return args[i].clone() }
+            }
+            args[n - 1u64].clone()
+        },
+        .Len => {
+            if n != 1u64 { fail make_err(.Runtime, tmpl_name, 0u32, 0u32, "`len` expects 1 argument") }
+            .Int { value: val_len(args[0u64]) }
+        },
+        .Index => {
+            if n < 1u64 { fail make_err(.Runtime, tmpl_name, 0u32, 0u32, "`index` expects at least 1 argument") }
+            let cur: Value = args[0u64].clone()
+            for k in 1u64..n {
+                let next: Value = match cur {
+                    .List { items } => {
+                        let idx: i64 = match args[k] {
+                            .Int { value } => value,
+                            .Uint { value } => value.to_i64(),
+                            _ => fail make_err(.Runtime, tmpl_name, 0u32, 0u32, "`index` on list requires integer index"),
+                        }
+                        if idx < 0i64 || idx.to_u64() >= items.len() {
+                            fail make_err(.Runtime, tmpl_name, 0u32, 0u32, "`index` out of range")
+                        }
+                        items[idx.to_u64()].clone()
+                    },
+                    .Map { entries } => {
+                        let key: str = value_to_plain_str(args[k])
+                        let found: Value = .Null
+                        for j in 0u64..entries.len() {
+                            if entries[j].0 == key { found = entries[j].1.clone(); break }
+                        }
+                        found
+                    },
+                    .Json { value } => match value {
+                        .List { items } => {
+                            let idx: i64 = match args[k] {
+                                .Int { value: iv } => iv,
+                                .Uint { value: uv } => uv.to_i64(),
+                                _ => fail make_err(.Runtime, tmpl_name, 0u32, 0u32, "`index` on JSON array requires integer index"),
+                            }
+                            if idx < 0i64 || idx.to_u64() >= items.len() {
+                                fail make_err(.Runtime, tmpl_name, 0u32, 0u32, "`index` out of range")
+                            }
+                            .Json { value: items.get(idx.to_u64()).clone() }
+                        },
+                        .Object { keys, values } => {
+                            let key: str = value_to_plain_str(args[k])
+                            let found: Value = .Null
+                            for j in 0u64..keys.len() {
+                                if keys.get(j) == key { found = .Json { value: values.get(j).clone() }; break }
+                            }
+                            found
+                        },
+                        _ => .Null,
+                    },
+                    _ => .Null,
+                }
+                cur = next
+            }
+            cur
+        },
+        .Slice => {
+            if n < 1u64 || n > 3u64 { fail make_err(.Runtime, tmpl_name, 0u32, 0u32, "`slice` expects 1 to 3 arguments") }
+            let lo: u64 = if n >= 2u64 {
+                match args[1u64] {
+                    .Int { value } => if value < 0i64 { 0u64 } else { value.to_u64() },
+                    .Uint { value } => value,
+                    _ => 0u64,
+                }
+            } else { 0u64 }
+            match args[0u64] {
+                .Str { value } => {
+                    let hi: u64 = if n >= 3u64 {
+                        match args[2u64] {
+                            .Int { value: v } => if v < 0i64 { 0u64 } else { v.to_u64() },
+                            .Uint { value: v } => v,
+                            _ => value.len(),
+                        }
+                    } else { value.len() }
+                    let lo_c: u64 = if lo > value.len() { value.len() } else { lo }
+                    let hi_c: u64 = if hi > value.len() { value.len() } else if hi < lo_c { lo_c } else { hi }
+                    let b = std.bytes.Bytes.with_capacity(hi_c - lo_c)
+                    let sb: [u8] = value
+                    b.push_bytes(sb[lo_c..hi_c])
+                    .Str { value: b.to_str() ?? "" }
+                },
+                .List { items } => {
+                    let hi: u64 = if n >= 3u64 {
+                        match args[2u64] {
+                            .Int { value: v } => if v < 0i64 { 0u64 } else { v.to_u64() },
+                            .Uint { value: v } => v,
+                            _ => items.len(),
+                        }
+                    } else { items.len() }
+                    let lo_c: u64 = if lo > items.len() { items.len() } else { lo }
+                    let hi_c: u64 = if hi > items.len() { items.len() } else if hi < lo_c { lo_c } else { hi }
+                    let out: Vec<Value> = Vec.with_capacity<Value>(hi_c - lo_c)
+                    for i in lo_c..hi_c { out.push(items[i].clone()) }
+                    .List { items: out }
+                },
+                _ => .Null,
+            }
+        },
+        .Eq => {
+            if n < 2u64 { fail make_err(.Runtime, tmpl_name, 0u32, 0u32, "`eq` expects at least 2 arguments") }
+            for i in 1u64..n {
+                if val_eq(args[0u64], args[i]) { return .Bool { value: true } }
+            }
+            .Bool { value: false }
+        },
+        .Ne => {
+            if n != 2u64 { fail make_err(.Runtime, tmpl_name, 0u32, 0u32, "`ne` expects 2 arguments") }
+            .Bool { value: !val_eq(args[0u64], args[1u64]) }
+        },
+        .Lt => {
+            if n != 2u64 { fail make_err(.Runtime, tmpl_name, 0u32, 0u32, "`lt` expects 2 arguments") }
+            let c: i32 = val_cmp(args[0u64], args[1u64]) ?? 0i32
+            .Bool { value: c < 0i32 }
+        },
+        .Le => {
+            if n != 2u64 { fail make_err(.Runtime, tmpl_name, 0u32, 0u32, "`le` expects 2 arguments") }
+            let c: i32 = val_cmp(args[0u64], args[1u64]) ?? 1i32
+            .Bool { value: c <= 0i32 }
+        },
+        .Gt => {
+            if n != 2u64 { fail make_err(.Runtime, tmpl_name, 0u32, 0u32, "`gt` expects 2 arguments") }
+            let c: i32 = val_cmp(args[0u64], args[1u64]) ?? 0i32
+            .Bool { value: c > 0i32 }
+        },
+        .Ge => {
+            if n != 2u64 { fail make_err(.Runtime, tmpl_name, 0u32, 0u32, "`ge` expects 2 arguments") }
+            let c: i32 = val_cmp(args[0u64], args[1u64]) ?? -1i32
+            .Bool { value: c >= 0i32 }
+        },
+        .Print => {
+            let b = std.bytes.Bytes.new()
+            let prev_str: bool = true
+            for i in 0u64..n {
+                let is_s: bool = args[i] is .Str
+                if i > 0u64 && !is_s && !prev_str { b.push_byte(' ') }
+                b.push_str(value_to_plain_str(args[i]))
+                prev_str = is_s
+            }
+            .Str { value: b.to_str() ?? "" }
+        },
+        .Println => {
+            let b = std.bytes.Bytes.new()
+            for i in 0u64..n {
+                if i > 0u64 { b.push_byte(' ') }
+                b.push_str(value_to_plain_str(args[i]))
+            }
+            b.push_byte('\n')
+            .Str { value: b.to_str() ?? "" }
+        },
+        .Printf => {
+            if n < 1u64 { fail make_err(.Runtime, tmpl_name, 0u32, 0u32, "`printf` expects format string") }
+            let fmt: str = value_to_plain_str(args[0u64])
+            .Str { value: format_printf(fmt, args[1u64..n]) }
+        },
+        .Html => {
+            let b = std.bytes.Bytes.new()
+            for i in 0u64..n { escape_html_into(mut b, value_to_plain_str(args[i])) }
+            .Str { value: b.to_str() ?? "" }
+        },
+        .Js => {
+            let b = std.bytes.Bytes.new()
+            for i in 0u64..n { escape_js_str_into(mut b, value_to_plain_str(args[i])) }
+            .Str { value: b.to_str() ?? "" }
+        },
+        .UrlQuery => {
+            let b = std.bytes.Bytes.new()
+            for i in 0u64..n { escape_url_query_into(mut b, value_to_plain_str(args[i])) }
+            .Str { value: b.to_str() ?? "" }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Direct HTML Emitters & Borrowed-Row Fast Range Loop (Hill-Climb Round 2)
+// ---------------------------------------------------------------------------
+
+@inline(never)
+priv fn emit_val_html_cold(
+    mut out: std.bytes.Bytes,
+    mut s1: std.bytes.Bytes,
+    mut s2: std.bytes.Bytes,
+    v: Value,
+    allow_safe_html: bool,
+    extra: [str],
+) {
+    match v {
+        .Html { value } => {
+            if allow_safe_html {
+                out.push_str(value.text)
+            } else {
+                let sb: [u8] = value.text
+                escape_html_bytes(mut out, sb)
+            }
+        },
+        _ => {
+            let esc = esc_pipe1(if allow_safe_html { .HtmlText } else { .HtmlAttr })
+            emit_value_with_pipeline(mut out, mut s1, mut s2, esc, v, extra)
+        },
+    }
+}
+
+@inline
+priv fn emit_val_html_direct(
+    mut out: std.bytes.Bytes,
+    mut s1: std.bytes.Bytes,
+    mut s2: std.bytes.Bytes,
+    v: Value,
+    allow_safe_html: bool,
+    extra: [str],
+) {
+    match v {
+        .Str { value } => {
+            let sb: [u8] = value
+            escape_html_bytes(mut out, sb)
+        },
+        .Int { value } => out.push_i64(value),
+        .Uint { value } => out.push_u64(value),
+        .Bool { value } => out.push_str(if value { "true" } else { "false" }),
+        .Null => (),
+        _ => emit_val_html_cold(mut out, mut s1, mut s2, v, allow_safe_html, extra),
+    }
+}
+
+@inline(never)
+priv fn emit_json_html_cold(
+    mut out: std.bytes.Bytes,
+    mut s1: std.bytes.Bytes,
+    mut s2: std.bytes.Bytes,
+    v: std.json.Value,
+    extra: [str],
+) {
+    emit_json_with_pipeline(mut out, mut s1, mut s2, esc_pipe1(.HtmlText), v, extra)
+}
+
+@inline
+priv fn emit_json_html_direct(
+    mut out: std.bytes.Bytes,
+    mut s1: std.bytes.Bytes,
+    mut s2: std.bytes.Bytes,
+    v: std.json.Value,
+    extra: [str],
+) {
+    match v {
+        .Str { value } => {
+            let sb: [u8] = value
+            escape_html_bytes(mut out, sb)
+        },
+        .Number { value } => out.push_str(value.text),
+        .Bool { value } => out.push_str(if value { "true" } else { "false" }),
+        .Null => (),
+        _ => emit_json_html_cold(mut out, mut s1, mut s2, v, extra),
+    }
+}
+
+priv fn emit_field1_html_at_depth_json(
+    cur: std.json.Value,
+    path: PathSlot,
+    spill: [u32],
+    d: u8,
+    field: str,
+    mut pic: u16,
+    mut out: std.bytes.Bytes,
+    mut sb: std.bytes.Bytes,
+    mut sb2: std.bytes.Bytes,
+    extra: [str],
+) {
+    if d == path.depth {
+        match cur {
+            .Object { keys, values } => {
+                match find_json_field(keys, field, mut pic) {
+                    .Some(fi) => emit_json_html_direct(mut out, mut sb, mut sb2, values.get(fi.to_u64()), extra),
+                    .None => (),
+                }
+            },
+            _ => (),
+        }
+        return
+    }
+    let idx: u64 = path_step(path, spill, d).to_u64()
+    match cur {
+        .List { items } => if idx < items.len() { emit_field1_html_at_depth_json(items.get(idx), path, spill, d + 1u8, field, mut pic, mut out, mut sb, mut sb2, extra) },
+        .Object { keys: _, values } => if idx < values.len() { emit_field1_html_at_depth_json(values.get(idx), path, spill, d + 1u8, field, mut pic, mut out, mut sb, mut sb2, extra) },
+        _ => (),
+    }
+}
+
+priv fn emit_field1_html_at_depth_val(
+    cur: Value,
+    path: PathSlot,
+    spill: [u32],
+    d: u8,
+    field: str,
+    mut pic: u16,
+    allow_safe_html: bool,
+    mut out: std.bytes.Bytes,
+    mut sb: std.bytes.Bytes,
+    mut sb2: std.bytes.Bytes,
+    extra: [str],
+) {
+    if d == path.depth {
+        match cur {
+            .Map { entries } => {
+                match find_map_field(entries.view_of(), field, mut pic) {
+                    .Some(fi) => emit_val_html_direct(mut out, mut sb, mut sb2, entries[fi.to_u64()].1, allow_safe_html, extra),
+                    .None => (),
+                }
+            },
+            .Json { value } => emit_field1_html_at_depth_json(value, path, spill, d, field, mut pic, mut out, mut sb, mut sb2, extra),
+            _ => (),
+        }
+        return
+    }
+    let idx: u64 = path_step(path, spill, d).to_u64()
+    match cur {
+        .List { items } => if idx < items.len() { emit_field1_html_at_depth_val(items[idx], path, spill, d + 1u8, field, mut pic, allow_safe_html, mut out, mut sb, mut sb2, extra) },
+        .Map { entries } => if idx < entries.len() { emit_field1_html_at_depth_val(entries[idx].1, path, spill, d + 1u8, field, mut pic, allow_safe_html, mut out, mut sb, mut sb2, extra) },
+        .Json { value } => emit_field1_html_at_depth_json(value, path, spill, d, field, mut pic, mut out, mut sb, mut sb2, extra),
+        _ => (),
+    }
+}
+
+@inline(never)
+priv fn pic_miss_html_val(
+    ent: [(str, Value)],
+    fname: str,
+    pic_id: u16,
+    allow_safe_html: bool,
+    extra: [str],
+    mut scratch: RenderScratch,
+    mut out: std.bytes.Bytes,
+) {
+    let pic: u16 = scratch.pic_hints[pic_id.to_u64()]
+    match find_map_field(ent, fname, mut pic) {
+        .Some(fi) => {
+            scratch.pic_hints[pic_id.to_u64()] = pic
+            emit_val_html_direct(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, ent[fi.to_u64()].1, allow_safe_html, extra)
+        },
+        .None => (),
+    }
+}
+
+@inline(never)
+priv fn pic_miss_esc_val(
+    ent: [(str, Value)],
+    fname: str,
+    pic_id: u16,
+    esc: EscPipeline,
+    extra: [str],
+    mut scratch: RenderScratch,
+    mut out: std.bytes.Bytes,
+) {
+    let pic: u16 = scratch.pic_hints[pic_id.to_u64()]
+    match find_map_field(ent, fname, mut pic) {
+        .Some(fi) => {
+            scratch.pic_hints[pic_id.to_u64()] = pic
+            emit_value_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, ent[fi.to_u64()].1, extra)
+        },
+        .None => {
+            if esc.standalone_unquoted { out.push_str(SENTINEL_UNSAFE) }
+        },
+    }
+}
+
+@inline(never)
+priv fn exec_fast_nonmap_row_val(
+    row: Value,
+    body_code: [Instr],
+    slab: [u8],
+    extra: [str],
+    mut scratch: RenderScratch,
+    mut out: std.bytes.Bytes,
+) {
+    for ip in 0u64..body_code.len() {
+        match body_code[ip] {
+            .EmitLit { start, len } => {
+                let s64: u64 = start.to_u64()
+                out.push_bytes(slab[s64..(s64 + len.to_u64())])
+            },
+            .EmitLitField1Html { lit_start, lit_len, .. } => {
+                let s64: u64 = lit_start.to_u64()
+                out.push_bytes(slab[s64..(s64 + lit_len.to_u64())])
+            },
+            .EmitLitField1Esc { lit_start, lit_len, esc, .. } => {
+                let s64: u64 = lit_start.to_u64()
+                out.push_bytes(slab[s64..(s64 + lit_len.to_u64())])
+                if esc.standalone_unquoted { out.push_str(SENTINEL_UNSAFE) }
+            },
+            .EmitDotEsc { esc } => {
+                emit_value_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, row, extra)
+            },
+            _ => (),
+        }
+    }
+}
+
+/// Ultra-fast direct borrowed-row executor for straight-line `{{range .list}}...{{end}}` over `Value.List`.
+/// Borrows `items[r]` directly once per row (0 root-to-row path traversals, 1 `.Map` match per row,
+/// O(1) monomorphic row PIC probe per column with cold-outlined miss path, 0 clones, 0 heap allocations).
+@inline(never)
+priv fn exec_fast_list_rows_val(
+    items: [Value],
+    body_pc: u32,
+    body_end_pc: u32,
+    sealed: Sealed,
+    mut scratch: RenderScratch,
+    mut out: std.bytes.Bytes,
+) {
+    let body_code: [Instr] = sealed.code.view_of()[body_pc.to_u64()..body_end_pc.to_u64()]
+    let slab = sealed.lit_slab.view_of()
+    let fields = sealed.fields.view_of()
+    let extra = sealed.extra_schemes.view_of()
+
+    for r in 0u64..items.len() {
+        match items[r] {
+            .Map { entries } => {
+                let ent = entries.view_of()
+                let n_ent: u64 = ent.len()
+                for ip in 0u64..body_code.len() {
+                    match body_code[ip] {
+                        .EmitLit { start, len } => {
+                            let s64: u64 = start.to_u64()
+                            out.push_bytes(slab[s64..(s64 + len.to_u64())])
+                        },
+                        .EmitLitField1Html { lit_start, lit_len, field_id, pic_id, allow_safe_html } => {
+                            let s64: u64 = lit_start.to_u64()
+                            out.push_bytes(slab[s64..(s64 + lit_len.to_u64())])
+                            let fname = fields[field_id.to_u64()]
+                            let hint: u64 = scratch.pic_hints[pic_id.to_u64()].to_u64()
+                            if hint < n_ent && ent[hint].0 == fname {
+                                emit_val_html_direct(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, ent[hint].1, allow_safe_html, extra)
+                            } else {
+                                pic_miss_html_val(ent, fname, pic_id, allow_safe_html, extra, mut scratch, mut out)
+                            }
+                        },
+                        .EmitLitField1Esc { lit_start, lit_len, field_id, pic_id, esc } => {
+                            let s64: u64 = lit_start.to_u64()
+                            out.push_bytes(slab[s64..(s64 + lit_len.to_u64())])
+                            let fname = fields[field_id.to_u64()]
+                            let hint: u64 = scratch.pic_hints[pic_id.to_u64()].to_u64()
+                            if hint < n_ent && ent[hint].0 == fname {
+                                if (esc.s0 is .UrlFilter) && (esc.s1 is .HtmlAttr) && (esc.s2 is .None) {
+                                    match ent[hint].1 {
+                                        .Str { value } => {
+                                            let sb: [u8] = value
+                                            filter_url_html_attr_bytes(mut out, sb, extra)
+                                        },
+                                        _ => emit_value_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, ent[hint].1, extra),
+                                    }
+                                } else {
+                                    emit_value_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, ent[hint].1, extra)
+                                }
+                            } else {
+                                pic_miss_esc_val(ent, fname, pic_id, esc, extra, mut scratch, mut out)
+                            }
+                        },
+                        .EmitField1Html { field_id, pic_id, allow_safe_html } => {
+                            let fname = fields[field_id.to_u64()]
+                            let hint: u64 = scratch.pic_hints[pic_id.to_u64()].to_u64()
+                            if hint < n_ent && ent[hint].0 == fname {
+                                emit_val_html_direct(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, ent[hint].1, allow_safe_html, extra)
+                            } else {
+                                pic_miss_html_val(ent, fname, pic_id, allow_safe_html, extra, mut scratch, mut out)
+                            }
+                        },
+                        .EmitField1Esc { field_id, pic_id, esc } => {
+                            let fname = fields[field_id.to_u64()]
+                            let hint: u64 = scratch.pic_hints[pic_id.to_u64()].to_u64()
+                            if hint < n_ent && ent[hint].0 == fname {
+                                emit_value_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, ent[hint].1, extra)
+                            } else {
+                                pic_miss_esc_val(ent, fname, pic_id, esc, extra, mut scratch, mut out)
+                            }
+                        },
+                        .EmitDotEsc { esc } => {
+                            emit_value_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, items[r], extra)
+                        },
+                        _ => (),
+                    }
+                }
+            },
+            _ => exec_fast_nonmap_row_val(items[r], body_code, slab, extra, mut scratch, mut out),
+        }
+    }
+}
+
+@inline(never)
+priv fn pic_miss_html_json(
+    keys: buf<str>,
+    values: buf<std.json.Value>,
+    fname: str,
+    pic_id: u16,
+    extra: [str],
+    mut scratch: RenderScratch,
+    mut out: std.bytes.Bytes,
+) {
+    let pic: u16 = scratch.pic_hints[pic_id.to_u64()]
+    match find_json_field(keys, fname, mut pic) {
+        .Some(fi) => {
+            scratch.pic_hints[pic_id.to_u64()] = pic
+            emit_json_html_direct(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, values.get(fi.to_u64()), extra)
+        },
+        .None => (),
+    }
+}
+
+@inline(never)
+priv fn pic_miss_esc_json(
+    keys: buf<str>,
+    values: buf<std.json.Value>,
+    fname: str,
+    pic_id: u16,
+    esc: EscPipeline,
+    extra: [str],
+    mut scratch: RenderScratch,
+    mut out: std.bytes.Bytes,
+) {
+    let pic: u16 = scratch.pic_hints[pic_id.to_u64()]
+    match find_json_field(keys, fname, mut pic) {
+        .Some(fi) => {
+            scratch.pic_hints[pic_id.to_u64()] = pic
+            emit_json_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, values.get(fi.to_u64()), extra)
+        },
+        .None => {
+            if esc.standalone_unquoted { out.push_str(SENTINEL_UNSAFE) }
+        },
+    }
+}
+
+@inline(never)
+priv fn exec_fast_nonobj_row_json(
+    row: std.json.Value,
+    body_code: [Instr],
+    slab: [u8],
+    extra: [str],
+    mut scratch: RenderScratch,
+    mut out: std.bytes.Bytes,
+) {
+    for ip in 0u64..body_code.len() {
+        match body_code[ip] {
+            .EmitLit { start, len } => {
+                let s64: u64 = start.to_u64()
+                out.push_bytes(slab[s64..(s64 + len.to_u64())])
+            },
+            .EmitDotEsc { esc } => {
+                emit_json_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, row, extra)
+            },
+            _ => (),
+        }
+    }
+}
+
+/// Ultra-fast direct borrowed-row executor for straight-line `{{range .list}}...{{end}}` over `std.json.Value.List`.
+@inline(never)
+priv fn exec_fast_list_rows_json(
+    items: buf<std.json.Value>,
+    body_pc: u32,
+    body_end_pc: u32,
+    sealed: Sealed,
+    mut scratch: RenderScratch,
+    mut out: std.bytes.Bytes,
+) {
+    let body_code: [Instr] = sealed.code.view_of()[body_pc.to_u64()..body_end_pc.to_u64()]
+    let slab = sealed.lit_slab.view_of()
+    let fields = sealed.fields.view_of()
+    let extra = sealed.extra_schemes.view_of()
+
+    for r in 0u64..items.len() {
+        match items.get(r) {
+            .Object { keys, values } => {
+                let n_ent: u64 = keys.len()
+                for ip in 0u64..body_code.len() {
+                    match body_code[ip] {
+                        .EmitLit { start, len } => {
+                            let s64: u64 = start.to_u64()
+                            out.push_bytes(slab[s64..(s64 + len.to_u64())])
+                        },
+                        .EmitLitField1Html { lit_start, lit_len, field_id, pic_id, .. } => {
+                            let s64: u64 = lit_start.to_u64()
+                            out.push_bytes(slab[s64..(s64 + lit_len.to_u64())])
+                            let fname = fields[field_id.to_u64()]
+                            let hint: u64 = scratch.pic_hints[pic_id.to_u64()].to_u64()
+                            if hint < n_ent && keys.get(hint) == fname {
+                                emit_json_html_direct(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, values.get(hint), extra)
+                            } else {
+                                pic_miss_html_json(keys, values, fname, pic_id, extra, mut scratch, mut out)
+                            }
+                        },
+                        .EmitLitField1Esc { lit_start, lit_len, field_id, pic_id, esc } => {
+                            let s64: u64 = lit_start.to_u64()
+                            out.push_bytes(slab[s64..(s64 + lit_len.to_u64())])
+                            let fname = fields[field_id.to_u64()]
+                            let hint: u64 = scratch.pic_hints[pic_id.to_u64()].to_u64()
+                            if hint < n_ent && keys.get(hint) == fname {
+                                if (esc.s0 is .UrlFilter) && (esc.s1 is .HtmlAttr) && (esc.s2 is .None) {
+                                    match values.get(hint) {
+                                        .Str { value } => {
+                                            let sb: [u8] = value
+                                            filter_url_html_attr_bytes(mut out, sb, extra)
+                                        },
+                                        _ => emit_json_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, values.get(hint), extra),
+                                    }
+                                } else {
+                                    emit_json_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, values.get(hint), extra)
+                                }
+                            } else {
+                                pic_miss_esc_json(keys, values, fname, pic_id, esc, extra, mut scratch, mut out)
+                            }
+                        },
+                        .EmitField1Html { field_id, pic_id, .. } => {
+                            let fname = fields[field_id.to_u64()]
+                            let hint: u64 = scratch.pic_hints[pic_id.to_u64()].to_u64()
+                            if hint < n_ent && keys.get(hint) == fname {
+                                emit_json_html_direct(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, values.get(hint), extra)
+                            } else {
+                                pic_miss_html_json(keys, values, fname, pic_id, extra, mut scratch, mut out)
+                            }
+                        },
+                        .EmitField1Esc { field_id, pic_id, esc } => {
+                            let fname = fields[field_id.to_u64()]
+                            let hint: u64 = scratch.pic_hints[pic_id.to_u64()].to_u64()
+                            if hint < n_ent && keys.get(hint) == fname {
+                                emit_json_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, values.get(hint), extra)
+                            } else {
+                                pic_miss_esc_json(keys, values, fname, pic_id, esc, extra, mut scratch, mut out)
+                            }
+                        },
+                        .EmitDotEsc { esc } => {
+                            emit_json_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, items.get(r), extra)
+                        },
+                        _ => (),
+                    }
+                }
+            },
+            _ => exec_fast_nonobj_row_json(items.get(r), body_code, slab, extra, mut scratch, mut out),
+        }
+    }
+}
+
+/// Returns: `0` = empty list (jump to `else_target`), `1` = executed list (skip to `body_end_pc + 1`), `2` = not a list (use general range).
+priv fn try_fast_list_at_depth_json(
+    cur: std.json.Value,
+    path: PathSlot,
+    d: u8,
+    body_pc: u32,
+    body_end_pc: u32,
+    sealed: Sealed,
+    mut scratch: RenderScratch,
+    mut out: std.bytes.Bytes,
+) -> u8 {
+    if d == path.depth {
+        return match cur {
+            .List { items } => {
+                if items.len() == 0u64 {
+                    0u8
+                } else {
+                    exec_fast_list_rows_json(items, body_pc, body_end_pc, sealed, mut scratch, mut out)
+                    1u8
+                }
+            },
+            _ => 2u8,
+        }
+    }
+    let idx: u64 = path_step(path, scratch.path_spill.view_of(), d).to_u64()
+    match cur {
+        .List { items } => if idx < items.len() { try_fast_list_at_depth_json(items.get(idx), path, d + 1u8, body_pc, body_end_pc, sealed, mut scratch, mut out) } else { 0u8 },
+        .Object { keys: _, values } => if idx < values.len() { try_fast_list_at_depth_json(values.get(idx), path, d + 1u8, body_pc, body_end_pc, sealed, mut scratch, mut out) } else { 0u8 },
+        _ => 0u8,
+    }
+}
+
+priv fn try_fast_list_at_depth_val(
+    cur: Value,
+    path: PathSlot,
+    d: u8,
+    body_pc: u32,
+    body_end_pc: u32,
+    sealed: Sealed,
+    mut scratch: RenderScratch,
+    mut out: std.bytes.Bytes,
+) -> u8 {
+    if d == path.depth {
+        return match cur {
+            .List { items } => {
+                if items.len() == 0u64 {
+                    0u8
+                } else {
+                    exec_fast_list_rows_val(items.view_of(), body_pc, body_end_pc, sealed, mut scratch, mut out)
+                    1u8
+                }
+            },
+            .Json { value } => try_fast_list_at_depth_json(value, path, d, body_pc, body_end_pc, sealed, mut scratch, mut out),
+            _ => 2u8,
+        }
+    }
+    let idx: u64 = path_step(path, scratch.path_spill.view_of(), d).to_u64()
+    match cur {
+        .List { items } => if idx < items.len() { try_fast_list_at_depth_val(items[idx], path, d + 1u8, body_pc, body_end_pc, sealed, mut scratch, mut out) } else { 0u8 },
+        .Map { entries } => if idx < entries.len() { try_fast_list_at_depth_val(entries[idx].1, path, d + 1u8, body_pc, body_end_pc, sealed, mut scratch, mut out) } else { 0u8 },
+        .Json { value } => try_fast_list_at_depth_json(value, path, d, body_pc, body_end_pc, sealed, mut scratch, mut out),
+        _ => 0u8,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Outlined Cold Opcode Helpers (keeps `exec_vm` small & register-resident!)
+// ---------------------------------------------------------------------------
+
+@inline(never)
+priv fn vm_call_builtin(
+    id: BuiltinId,
+    argc: u16,
+    cur_tmpl_id: u32,
+    sealed: Sealed,
+    is_json: bool,
+    root_val: Value,
+    root_json: std.json.Value,
+    mut scratch: RenderScratch,
+) fails { Error } {
+    let a64: u64 = argc.to_u64()
+    let base_sp: u64 = scratch.stack.len() - a64
+    if id is .Not && a64 == 1u64 {
+        let t: bool = slot_truthy(scratch.stack[base_sp], sealed, is_json, root_val, root_json, scratch)
+        scratch.stack[base_sp] = .Bool { value: !t }
+        return
+    }
+    if id is .And && a64 >= 1u64 {
+        let res: Slot = scratch.stack[base_sp + a64 - 1u64]
+        for i in 0u64..a64 {
+            if !slot_truthy(scratch.stack[base_sp + i], sealed, is_json, root_val, root_json, scratch) {
+                res = scratch.stack[base_sp + i]
+                break
+            }
+        }
+        scratch.stack.truncate(base_sp)
+        scratch.stack.push(res)
+        return
+    }
+    if id is .Or && a64 >= 1u64 {
+        let res: Slot = scratch.stack[base_sp + a64 - 1u64]
+        for i in 0u64..a64 {
+            if slot_truthy(scratch.stack[base_sp + i], sealed, is_json, root_val, root_json, scratch) {
+                res = scratch.stack[base_sp + i]
+                break
+            }
+        }
+        scratch.stack.truncate(base_sp)
+        scratch.stack.push(res)
+        return
+    }
+    scratch.call_args.clear()
+    for i in 0u64..a64 {
+        scratch.call_args.push(slot_materialize(scratch.stack[base_sp + i], sealed, is_json, root_val, root_json, scratch))
+    }
+    scratch.stack.truncate(base_sp)
+    let tname: str = sealed.template_names[cur_tmpl_id.to_u64()].clone()
+    let rval: Value = eval_builtin_values(id, scratch.call_args.view_of(), tname)?
+    let rslot: Slot = match rval {
+        .Null => .Null,
+        .Bool { value } => .Bool { value },
+        .Int { value } => .Int { value },
+        .Uint { value } => .Uint { value },
+        .Float { value } => .Float { value },
+        _ => scratch.push_temp(move rval),
+    }
+    scratch.stack.push(rslot)
+}
+
+@inline(never)
+priv fn vm_call_user_func(
+    fn_id: u16,
+    argc: u16,
+    cur_tmpl_id: u32,
+    sealed: Sealed,
+    is_json: bool,
+    root_val: Value,
+    root_json: std.json.Value,
+    mut scratch: RenderScratch,
+) fails { Error } {
+    let a64: u64 = argc.to_u64()
+    let base_sp: u64 = scratch.stack.len() - a64
+    scratch.call_args.clear()
+    for i in 0u64..a64 {
+        scratch.call_args.push(slot_materialize(scratch.stack[base_sp + i], sealed, is_json, root_val, root_json, scratch))
+    }
+    scratch.stack.truncate(base_sp)
+    let func: Func = sealed.funcs[fn_id.to_u64()]
+    let rval: Value = match func {
+        .Pure { f } => {
+            let tmp: Value = f(scratch.call_args.view_of())
+            tmp.clone()
+        },
+        .Fallible { f } => {
+            let res: Result<Value, str> = f(scratch.call_args.view_of())
+            match res {
+                .Ok(v) => v.clone(),
+                .Err(msg) => fail make_err(.FuncError, sealed.template_names[cur_tmpl_id.to_u64()].clone(), 0u32, 0u32, msg.clone()),
+            }
+        },
+    }
+    let rslot: Slot = match rval {
+        .Null => .Null,
+        .Bool { value } => .Bool { value },
+        .Int { value } => .Int { value },
+        .Uint { value } => .Uint { value },
+        .Float { value } => .Float { value },
+        _ => scratch.push_temp(move rval),
+    }
+    scratch.stack.push(rslot)
+}
+
+// ---------------------------------------------------------------------------
+// Flat Bytecode VM Execution Loop
+// ---------------------------------------------------------------------------
+
+/// Execute compiled template `entry_tmpl_id` into `out` using reusable `scratch`.
+/// Supports either a `Value` root (`is_json == false`) or a `std.json.Value` root (`is_json == true`)
+/// with zero cloning of input data.
+pub fn exec_vm(
+    sealed: Sealed,
+    entry_tmpl_id: u32,
+    is_json: bool,
+    root_val: Value,
+    root_json: std.json.Value,
+    mut scratch: RenderScratch,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    scratch.reset(sealed.pic_count)
+
+    let tmpl0: CompiledTemplate = sealed.templates[entry_tmpl_id.to_u64()]
+    let pc: u32 = tmpl0.entry_pc
+    let cur_tmpl_id: u32 = entry_tmpl_id
+    let root_slot: Slot = .Path { path: path_root() }
+    let dot: Slot = root_slot
+    let var_base: u32 = 0u32
+    for _ in 0u16..tmpl0.var_count {
+        scratch.vars.push(.Null)
+    }
+
+    let code = sealed.code.view_of()
+    let slab = sealed.lit_slab.view_of()
+    let extra = sealed.extra_schemes.view_of()
+
+    loop {
+        let ins: Instr = code[pc.to_u64()]
+        pc += 1u32
+
+        match ins {
+            .EmitLit { start, len } => {
+                let s64: u64 = start.to_u64()
+                out.push_bytes(slab[s64..(s64 + len.to_u64())])
+            },
+            .EmitLitField1Html { lit_start, lit_len, field_id, pic_id, allow_safe_html } => {
+                let s64: u64 = lit_start.to_u64()
+                out.push_bytes(slab[s64..(s64 + lit_len.to_u64())])
+                match dot {
+                    .Path { path } => {
+                        let pic: u16 = scratch.pic_hints[pic_id.to_u64()]
+                        let fname = sealed.fields[field_id.to_u64()]
+                        if path.temp_idx != NO_TEMP {
+                            emit_field1_html_at_depth_val(scratch.temps[path.temp_idx.to_u64()], path, scratch.path_spill.view_of(), 0u8, fname, mut pic, allow_safe_html, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, extra)
+                        } else if is_json {
+                            emit_field1_html_at_depth_json(root_json, path, scratch.path_spill.view_of(), 0u8, fname, mut pic, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, extra)
+                        } else {
+                            emit_field1_html_at_depth_val(root_val, path, scratch.path_spill.view_of(), 0u8, fname, mut pic, allow_safe_html, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, extra)
+                        }
+                        scratch.pic_hints[pic_id.to_u64()] = pic
+                    },
+                    _ => (),
+                }
+            },
+            .EmitLitField1Esc { lit_start, lit_len, field_id, pic_id, esc } => {
+                let s64: u64 = lit_start.to_u64()
+                out.push_bytes(slab[s64..(s64 + lit_len.to_u64())])
+                match dot {
+                    .Path { path } => {
+                        let pic: u16 = scratch.pic_hints[pic_id.to_u64()]
+                        let fname = sealed.fields[field_id.to_u64()]
+                        if path.temp_idx != NO_TEMP {
+                            emit_field1_at_depth_val(scratch.temps[path.temp_idx.to_u64()], path, scratch.path_spill.view_of(), 0u8, fname, mut pic, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, extra)
+                        } else if is_json {
+                            emit_field1_at_depth_json(root_json, path, scratch.path_spill.view_of(), 0u8, fname, mut pic, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, extra)
+                        } else {
+                            emit_field1_at_depth_val(root_val, path, scratch.path_spill.view_of(), 0u8, fname, mut pic, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, extra)
+                        }
+                        scratch.pic_hints[pic_id.to_u64()] = pic
+                    },
+                    _ => {
+                        if esc.standalone_unquoted { out.push_str(SENTINEL_UNSAFE) }
+                    },
+                }
+            },
+            .EmitDotEsc { esc } => {
+                slot_emit(dot, sealed, is_json, root_val, root_json, mut scratch, mut out, esc)
+            },
+            .EmitField1Html { field_id, pic_id, allow_safe_html } => {
+                match dot {
+                    .Path { path } => {
+                        let pic: u16 = scratch.pic_hints[pic_id.to_u64()]
+                        let fname = sealed.fields[field_id.to_u64()]
+                        if path.temp_idx != NO_TEMP {
+                            emit_field1_html_at_depth_val(scratch.temps[path.temp_idx.to_u64()], path, scratch.path_spill.view_of(), 0u8, fname, mut pic, allow_safe_html, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, extra)
+                        } else if is_json {
+                            emit_field1_html_at_depth_json(root_json, path, scratch.path_spill.view_of(), 0u8, fname, mut pic, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, extra)
+                        } else {
+                            emit_field1_html_at_depth_val(root_val, path, scratch.path_spill.view_of(), 0u8, fname, mut pic, allow_safe_html, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, extra)
+                        }
+                        scratch.pic_hints[pic_id.to_u64()] = pic
+                    },
+                    _ => (),
+                }
+            },
+            .EmitField1Esc { field_id, pic_id, esc } => {
+                match dot {
+                    .Path { path } => {
+                        let pic: u16 = scratch.pic_hints[pic_id.to_u64()]
+                        let fname = sealed.fields[field_id.to_u64()]
+                        if path.temp_idx != NO_TEMP {
+                            emit_field1_at_depth_val(scratch.temps[path.temp_idx.to_u64()], path, scratch.path_spill.view_of(), 0u8, fname, mut pic, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, extra)
+                        } else if is_json {
+                            emit_field1_at_depth_json(root_json, path, scratch.path_spill.view_of(), 0u8, fname, mut pic, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, extra)
+                        } else {
+                            emit_field1_at_depth_val(root_val, path, scratch.path_spill.view_of(), 0u8, fname, mut pic, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, extra)
+                        }
+                        scratch.pic_hints[pic_id.to_u64()] = pic
+                    },
+                    _ => {
+                        if esc.standalone_unquoted { out.push_str(SENTINEL_UNSAFE) }
+                    },
+                }
+            },
+            .EmitFieldChainEsc { seg_start, seg_len, pic_base, esc } => {
+                let cur_s: Slot = dot
+                for k in 0u16..seg_len {
+                    let fid: u16 = sealed.field_chains[(seg_start + k.to_u32()).to_u64()]
+                    cur_s = slot_field1(cur_s, sealed.fields[fid.to_u64()], pic_base + k, is_json, root_val, root_json, mut scratch)
+                    if cur_s is .Null { break }
+                }
+                slot_emit(cur_s, sealed, is_json, root_val, root_json, mut scratch, mut out, esc)
+            },
+            .EmitVarEsc { var_slot, esc } => {
+                let s: Slot = scratch.vars[(var_base + var_slot.to_u32()).to_u64()]
+                slot_emit(s, sealed, is_json, root_val, root_json, mut scratch, mut out, esc)
+            },
+            .EmitTopEsc { esc } => {
+                let top: Slot = match (try scratch.stack.pop()) {
+                    .Ok(v) => v,
+                    .Err(_) => .Null,
+                }
+                slot_emit(top, sealed, is_json, root_val, root_json, mut scratch, mut out, esc)
+            },
+            .PushDot => scratch.stack.push(dot),
+            .PushRoot => scratch.stack.push(root_slot),
+            .PushNull => scratch.stack.push(.Null),
+            .PushBool { value } => scratch.stack.push(.Bool { value }),
+            .PushInt { idx } => scratch.stack.push(.Int { value: sealed.const_ints[idx.to_u64()] }),
+            .PushFloat { idx } => scratch.stack.push(.Float { value: sealed.const_floats[idx.to_u64()] }),
+            .PushStr { idx } => scratch.stack.push(.ConstStr { idx }),
+            .PushVar { var_slot } => {
+                scratch.stack.push(scratch.vars[(var_base + var_slot.to_u32()).to_u64()])
+            },
+            .PushDotField1 { field_id, pic_id } => {
+                let res: Slot = slot_field1(dot, sealed.fields[field_id.to_u64()], pic_id, is_json, root_val, root_json, mut scratch)
+                scratch.stack.push(res)
+            },
+            .GetField1 { field_id, pic_id } => {
+                let base: Slot = match (try scratch.stack.pop()) {
+                    .Ok(v) => v,
+                    .Err(_) => .Null,
+                }
+                let res: Slot = slot_field1(base, sealed.fields[field_id.to_u64()], pic_id, is_json, root_val, root_json, mut scratch)
+                scratch.stack.push(res)
+            },
+            .GetFieldChain { seg_start, seg_len, pic_base } => {
+                let cur_s: Slot = match (try scratch.stack.pop()) {
+                    .Ok(v) => v,
+                    .Err(_) => .Null,
+                }
+                for k in 0u16..seg_len {
+                    let fid: u16 = sealed.field_chains[(seg_start + k.to_u32()).to_u64()]
+                    cur_s = slot_field1(cur_s, sealed.fields[fid.to_u64()], pic_base + k, is_json, root_val, root_json, mut scratch)
+                    if cur_s is .Null { break }
+                }
+                scratch.stack.push(cur_s)
+            },
+            .StoreVar { var_slot } => {
+                let n: u64 = scratch.stack.len()
+                let v: Slot = if n > 0u64 { scratch.stack[n - 1u64] } else { .Null }
+                scratch.vars[(var_base + var_slot.to_u32()).to_u64()] = v
+            },
+            .PopStoreVar { var_slot } => {
+                let v: Slot = match (try scratch.stack.pop()) {
+                    .Ok(s) => s,
+                    .Err(_) => .Null,
+                }
+                scratch.vars[(var_base + var_slot.to_u32()).to_u64()] = v
+            },
+            .Pop => {
+                if scratch.stack.len() > 0u64 {
+                    scratch.stack.truncate(scratch.stack.len() - 1u64)
+                }
+            },
+            .CallBuiltin { id, argc } => {
+                vm_call_builtin(id, argc, cur_tmpl_id, sealed, is_json, root_val, root_json, mut scratch)?
+            },
+            .CallUserFunc { fn_id, argc } => {
+                vm_call_user_func(fn_id, argc, cur_tmpl_id, sealed, is_json, root_val, root_json, mut scratch)?
+            },
+            .Jump { target } => {
+                pc = target
+            },
+            .JumpIfFalse { target } => {
+                let cond: Slot = match (try scratch.stack.pop()) {
+                    .Ok(s) => s,
+                    .Err(_) => .Null,
+                }
+                if !slot_truthy(cond, sealed, is_json, root_val, root_json, scratch) {
+                    pc = target
+                }
+            },
+            .WithEnter { else_target } => {
+                let v: Slot = match (try scratch.stack.pop()) {
+                    .Ok(s) => s,
+                    .Err(_) => .Null,
+                }
+                if !slot_truthy(v, sealed, is_json, root_val, root_json, scratch) {
+                    pc = else_target
+                } else {
+                    scratch.dot_stack.push(dot)
+                    dot = v
+                }
+            },
+            .WithExit => {
+                dot = match (try scratch.dot_stack.pop()) {
+                    .Ok(s) => s,
+                    .Err(_) => root_slot,
+                }
+            },
+            .RangeEnter { else_target, body_end_pc, key_var, val_var, is_fast_list } => {
+                let iter_s: Slot = match (try scratch.stack.pop()) {
+                    .Ok(s) => s,
+                    .Err(_) => .Null,
+                }
+                match iter_s {
+                    .Path { path } => {
+                        // Direct borrowed-row fast path for straight-line list loops!
+                        if is_fast_list && path.temp_idx == NO_TEMP {
+                            let status: u8 = if is_json {
+                                try_fast_list_at_depth_json(root_json, path, 0u8, pc, body_end_pc, sealed, mut scratch, mut out)
+                            } else {
+                                try_fast_list_at_depth_val(root_val, path, 0u8, pc, body_end_pc, sealed, mut scratch, mut out)
+                            }
+                            if status == 0u8 {
+                                pc = else_target
+                                continue
+                            } else if status == 1u8 {
+                                pc = body_end_pc + 1u32
+                                continue
+                            }
+                        }
+                        let (kind, len) = if path.temp_idx != NO_TEMP {
+                            range_info_at_depth_val(scratch.temps[path.temp_idx.to_u64()], path, scratch.path_spill.view_of(), 0u8)
+                        } else if is_json {
+                            range_info_at_depth_json(root_json, path, scratch.path_spill.view_of(), 0u8)
+                        } else {
+                            range_info_at_depth_val(root_val, path, scratch.path_spill.view_of(), 0u8)
+                        }
+                        if kind == 0u8 || len == 0u64 {
+                            pc = else_target
+                        } else {
+                            let elem_p: PathSlot = path_push(path, mut scratch.path_spill, 0u32)
+                            scratch.ranges.push(RangeFrame {
+                                elem_path: elem_p,
+                                container_path: path,
+                                kind,
+                                idx: 0u64,
+                                len,
+                                key_var,
+                                val_var,
+                            })
+                            scratch.dot_stack.push(dot)
+                            dot = .Path { path: elem_p }
+                            if val_var != NO_VAR {
+                                scratch.vars[(var_base + val_var.to_u32()).to_u64()] = dot
+                            }
+                            if key_var != NO_VAR {
+                                let kslot: Slot = if kind == 1u8 {
+                                    .Int { value: 0i64 }
+                                } else {
+                                    let kstr: str = if path.temp_idx != NO_TEMP {
+                                        map_key_at_depth_val(scratch.temps[path.temp_idx.to_u64()], path, scratch.path_spill.view_of(), 0u8, 0u64)
+                                    } else if is_json {
+                                        map_key_at_depth_json(root_json, path, scratch.path_spill.view_of(), 0u8, 0u64)
+                                    } else {
+                                        map_key_at_depth_val(root_val, path, scratch.path_spill.view_of(), 0u8, 0u64)
+                                    }
+                                    scratch.push_temp(.Str { value: kstr })
+                                }
+                                scratch.vars[(var_base + key_var.to_u32()).to_u64()] = kslot
+                            }
+                        }
+                    },
+                    _ => {
+                        pc = else_target
+                    },
+                }
+            },
+            .RangeNext { body_pc } => {
+                let top_i: u64 = scratch.ranges.len() - 1u64
+                let next_idx: u64 = scratch.ranges[top_i].idx + 1u64
+                if next_idx < scratch.ranges[top_i].len {
+                    scratch.ranges[top_i].idx = next_idx
+                    let ep: PathSlot = scratch.ranges[top_i].elem_path
+                    path_set_last(mut ep, mut scratch.path_spill, next_idx.to_u32())
+                    scratch.ranges[top_i].elem_path = ep
+                    dot = .Path { path: ep }
+                    let vv: u16 = scratch.ranges[top_i].val_var
+                    let kv: u16 = scratch.ranges[top_i].key_var
+                    if vv != NO_VAR {
+                        scratch.vars[(var_base + vv.to_u32()).to_u64()] = dot
+                    }
+                    if kv != NO_VAR {
+                        let rk: u8 = scratch.ranges[top_i].kind
+                        let kslot: Slot = if rk == 1u8 {
+                            .Int { value: next_idx.to_i64() }
+                        } else {
+                            let cp: PathSlot = scratch.ranges[top_i].container_path
+                            let kstr: str = if cp.temp_idx != NO_TEMP {
+                                map_key_at_depth_val(scratch.temps[cp.temp_idx.to_u64()], cp, scratch.path_spill.view_of(), 0u8, next_idx)
+                            } else if is_json {
+                                map_key_at_depth_json(root_json, cp, scratch.path_spill.view_of(), 0u8, next_idx)
+                            } else {
+                                map_key_at_depth_val(root_val, cp, scratch.path_spill.view_of(), 0u8, next_idx)
+                            }
+                            scratch.push_temp(.Str { value: kstr })
+                        }
+                        scratch.vars[(var_base + kv.to_u32()).to_u64()] = kslot
+                    }
+                    pc = body_pc
+                } else {
+                    if scratch.ranges.len() > 0u64 {
+                        scratch.ranges.truncate(scratch.ranges.len() - 1u64)
+                    }
+                    dot = match (try scratch.dot_stack.pop()) {
+                        .Ok(s) => s,
+                        .Err(_) => root_slot,
+                    }
+                }
+            },
+            .RangeBreak { exit_pc } => {
+                if scratch.ranges.len() > 0u64 {
+                    scratch.ranges.truncate(scratch.ranges.len() - 1u64)
+                }
+                dot = match (try scratch.dot_stack.pop()) {
+                    .Ok(s) => s,
+                    .Err(_) => root_slot,
+                }
+                pc = exit_pc
+            },
+            .CallTemplate { tmpl_id, has_arg } => {
+                if scratch.calls.len() >= MAX_CALL_DEPTH {
+                    fail make_err(.RecursionLimit, sealed.template_names[cur_tmpl_id.to_u64()].clone(), 0u32, 0u32, "template call depth limit exceeded")
+                }
+                let arg_slot: Slot = if has_arg {
+                    match (try scratch.stack.pop()) {
+                        .Ok(s) => s,
+                        .Err(_) => .Null,
+                    }
+                } else {
+                    .Null
+                }
+                scratch.calls.push(CallFrame {
+                    return_pc: pc,
+                    saved_dot: dot,
+                    saved_var_base: var_base,
+                    saved_var_len: scratch.vars.len().to_u32(),
+                    saved_range_base: scratch.ranges.len().to_u32(),
+                    saved_dot_stack_base: scratch.dot_stack.len().to_u32(),
+                    tmpl_id: cur_tmpl_id,
+                })
+                let callee: CompiledTemplate = sealed.templates[tmpl_id.to_u64()]
+                var_base = scratch.vars.len().to_u32()
+                for _ in 0u16..callee.var_count {
+                    scratch.vars.push(.Null)
+                }
+                cur_tmpl_id = tmpl_id
+                dot = arg_slot
+                pc = callee.entry_pc
+            },
+            .Ret => {
+                if scratch.calls.len() == 0u64 {
+                    return
+                }
+                let frame: CallFrame = match (try scratch.calls.pop()) {
+                    .Ok(f) => f,
+                    .Err(_) => return,
+                }
+                scratch.vars.truncate(frame.saved_var_len.to_u64())
+                scratch.ranges.truncate(frame.saved_range_base.to_u64())
+                scratch.dot_stack.truncate(frame.saved_dot_stack_base.to_u64())
+                var_base = frame.saved_var_base
+                dot = frame.saved_dot
+                cur_tmpl_id = frame.tmpl_id
+                pc = frame.return_pc
+            },
+        }
+    }
+}

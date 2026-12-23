@@ -1,0 +1,320 @@
+/// Race 1 & Race 3 A/B Benchmark Baseline:
+/// Flat Arena AST Recursive Walker (`AstEngine`) executing the exact same
+/// `SpecializedSet` + `ParsedArena` as the bytecode VM, using a cloning `Value`
+/// evaluation model (no bytecode lowering, no fused opcodes, no PathSlot, no PIC).
+///
+/// Kept isolated for apples-to-apples A/B benchmarking against the bytecode VM.
+namespace html.template
+
+pub struct AstEngine {
+    pub arena: ParsedArena
+    pub spec: SpecializedSet
+    pub func_map: Map<str, u16>
+    pub funcs: Vec<Func>
+    pub extra_schemes: Vec<str>
+}
+
+pub fn build_ast_engine(text: str) -> AstEngine fails { Error } {
+    let arena = ParsedArena.new()
+    parse_into_arena(mut arena, "main", text)?
+    let spec: SpecializedSet = analyze_and_specialize(arena)?
+    AstEngine {
+        arena,
+        spec,
+        func_map: Map.new(),
+        funcs: [],
+        extra_schemes: [],
+    }
+}
+
+priv struct AstState {
+    pub root: Value
+    pub vars: Vec<(str, Value)>
+    pub esc_s1: std.bytes.Bytes
+    pub esc_s2: std.bytes.Bytes
+    pub hit_break: bool
+    pub hit_continue: bool
+}
+
+priv fn ast_lookup_field(v: Value, field: str) -> Value {
+    match v {
+        .Map { entries } => {
+            for i in 0u64..entries.len() {
+                if entries[i].0 == field { return entries[i].1.clone() }
+            }
+            .Null
+        },
+        .Json { value } => match value {
+            .Object { keys, values } => {
+                for i in 0u64..keys.len() {
+                    if keys.get(i) == field { return .Json { value: values.get(i).clone() } }
+                }
+                .Null
+            },
+            _ => .Null,
+        },
+        _ => .Null,
+    }
+}
+
+priv fn ast_eval_arg(eng: AstEngine, mut st: AstState, dot: Value, arg: Arg) -> Value fails { Error } {
+    match arg.kind {
+        .Dot => dot.clone(),
+        .Nil => .Null,
+        .Bool { value } => .Bool { value },
+        .Int { value } => .Int { value },
+        .Float { value } => .Float { value },
+        .String { str_idx } => .Str { value: eng.arena.strings[str_idx.to_u64()].clone() },
+        .FieldChain { start, len } => {
+            let cur: Value = dot.clone()
+            for i in 0u16..len {
+                let si: u32 = eng.arena.field_segs[(start + i.to_u32()).to_u64()]
+                cur = ast_lookup_field(cur, eng.arena.strings[si.to_u64()])
+            }
+            cur
+        },
+        .VarChain { var_idx, start, len } => {
+            let vname: str = eng.arena.strings[var_idx.to_u64()].clone()
+            let cur: Value = if vname.is_empty() {
+                st.root.clone()
+            } else {
+                let found: Value = .Null
+                let k: u64 = st.vars.len()
+                while k > 0u64 {
+                    k -= 1u64
+                    if st.vars[k].0 == vname { found = st.vars[k].1.clone(); break }
+                }
+                found
+            }
+            for i in 0u16..len {
+                let si: u32 = eng.arena.field_segs[(start + i.to_u32()).to_u64()]
+                cur = ast_lookup_field(cur, eng.arena.strings[si.to_u64()])
+            }
+            cur
+        },
+        .SubPipe { pipe_idx } => ast_eval_pipe(eng, mut st, dot, pipe_idx)?,
+        .Chain { base_arg, start, len } => {
+            let cur: Value = ast_eval_arg(eng, mut st, dot, eng.arena.args[base_arg.to_u64()])?
+            for i in 0u16..len {
+                let si: u32 = eng.arena.field_segs[(start + i.to_u32()).to_u64()]
+                cur = ast_lookup_field(cur, eng.arena.strings[si.to_u64()])
+            }
+            cur
+        },
+        .Ident { str_idx } => {
+            let fname: str = eng.arena.strings[str_idx.to_u64()].clone()
+            let empty: [Value; 0] = []
+            match resolve_builtin(fname) {
+                .Some(id) => eval_builtin_values(id, empty, "main")?,
+                .None => .Null,
+            }
+        },
+    }
+}
+
+priv fn ast_eval_pipe(eng: AstEngine, mut st: AstState, dot: Value, pipe_idx: u32) -> Value fails { Error } {
+    let pipe: Pipe = eng.arena.pipes[pipe_idx.to_u64()]
+    let cur: Value = .Null
+    for ci in 0u16..pipe.cmd_len {
+        let cmd: Cmd = eng.arena.cmds[(pipe.cmd_start + ci.to_u32()).to_u64()]
+        let first: Arg = eng.arena.args[cmd.arg_start.to_u64()]
+        if first.kind is .Ident {
+            let si: u32 = match first.kind {
+                .Ident { str_idx } => str_idx,
+                _ => 0u32,
+            }
+            let fname: str = eng.arena.strings[si.to_u64()].clone()
+            let args: Vec<Value> = Vec.with_capacity<Value>(cmd.arg_len.to_u64())
+            for ai in 1u16..cmd.arg_len {
+                args.push(ast_eval_arg(eng, mut st, dot, eng.arena.args[(cmd.arg_start + ai.to_u32()).to_u64()])?)
+            }
+            if ci > 0u16 { args.push(cur.clone()) }
+            cur = match resolve_builtin(fname) {
+                .Some(id) => eval_builtin_values(id, args.view_of(), "main")?,
+                .None => .Null,
+            }
+        } else {
+            cur = ast_eval_arg(eng, mut st, dot, first)?
+        }
+    }
+    cur
+}
+
+priv fn ast_exec_list(
+    eng: AstEngine,
+    mut st: AstState,
+    dot: Value,
+    list_start: u32,
+    list_len: u32,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    let lit = eng.spec.lit_bytes.view_of()
+    let extra = eng.extra_schemes.view_of()
+    for idx in 0u32..list_len {
+        if st.hit_break || st.hit_continue { return }
+        let nid: u32 = eng.spec.child_lists[(list_start + idx).to_u64()]
+        let node: SpecNode = eng.spec.nodes[nid.to_u64()]
+        match node.kind {
+            .Lit { start, len } => {
+                let s64: u64 = start.to_u64()
+                out.push_bytes(lit[s64..(s64 + len.to_u64())])
+            },
+            .Action { pipe_idx, esc, is_var_only } => {
+                let v: Value = ast_eval_pipe(eng, mut st, dot, pipe_idx)?
+                if is_var_only {
+                    let pipe: Pipe = eng.arena.pipes[pipe_idx.to_u64()]
+                    let vn: str = eng.arena.strings[pipe.var1_idx.to_u64()].clone()
+                    st.vars.push((vn, v))
+                } else {
+                    emit_value_with_pipeline(mut out, mut st.esc_s1, mut st.esc_s2, esc, v, extra)
+                }
+            },
+            .If { pipe_idx, then_start, then_len, else_start, else_len } => {
+                let v: Value = ast_eval_pipe(eng, mut st, dot, pipe_idx)?
+                if is_truthy_val(v) {
+                    ast_exec_list(eng, mut st, dot, then_start, then_len, mut out)?
+                } else if else_len > 0u32 {
+                    ast_exec_list(eng, mut st, dot, else_start, else_len, mut out)?
+                }
+            },
+            .With { pipe_idx, body_start, body_len, else_start, else_len } => {
+                let v: Value = ast_eval_pipe(eng, mut st, dot, pipe_idx)?
+                if is_truthy_val(v) {
+                    ast_exec_list(eng, mut st, v, body_start, body_len, mut out)?
+                } else if else_len > 0u32 {
+                    ast_exec_list(eng, mut st, dot, else_start, else_len, mut out)?
+                }
+            },
+            .Range { pipe_idx, body_start, body_len, else_start, else_len } => {
+                let iter: Value = ast_eval_pipe(eng, mut st, dot, pipe_idx)?
+                match iter {
+                    .List { items } => {
+                        if items.len() == 0u64 {
+                            if else_len > 0u32 { ast_exec_list(eng, mut st, dot, else_start, else_len, mut out)? }
+                        } else {
+                            for i in 0u64..items.len() {
+                                ast_exec_list(eng, mut st, items[i], body_start, body_len, mut out)?
+                                if st.hit_break { st.hit_break = false; break }
+                                if st.hit_continue { st.hit_continue = false }
+                            }
+                        }
+                    },
+                    .Map { entries } => {
+                        if entries.len() == 0u64 {
+                            if else_len > 0u32 { ast_exec_list(eng, mut st, dot, else_start, else_len, mut out)? }
+                        } else {
+                            for i in 0u64..entries.len() {
+                                ast_exec_list(eng, mut st, entries[i].1, body_start, body_len, mut out)?
+                                if st.hit_break { st.hit_break = false; break }
+                                if st.hit_continue { st.hit_continue = false }
+                            }
+                        }
+                    },
+                    _ => {
+                        if else_len > 0u32 { ast_exec_list(eng, mut st, dot, else_start, else_len, mut out)? }
+                    },
+                }
+            },
+            .CallTemplate { spec_id, pipe_idx } => {
+                let arg: Value = if pipe_idx != NO_NODE { ast_eval_pipe(eng, mut st, dot, pipe_idx)? } else { .Null }
+                let t = eng.spec.templates[spec_id.to_u64()]
+                ast_exec_list(eng, mut st, arg, t.root_start, t.root_len, mut out)?
+            },
+            .Break => { st.hit_break = true },
+            .Continue => { st.hit_continue = true },
+        }
+    }
+}
+
+/// Race 4 A/B Baseline: Exact same borrowed-row bytecode loop as `exec_fast_list_rows_val`,
+/// EXCEPT using linear field scan instead of the per-PC Monomorphic Row PIC (`pic_hints`).
+pub fn render_table_no_pic_into(s: Sealed, data: Value, mut scratch: RenderScratch, mut out: std.bytes.Bytes) {
+    let code = s.code.view_of()
+    let slab = s.lit_slab.view_of()
+    let fields = s.fields.view_of()
+    let extra = s.extra_schemes.view_of()
+    // Locate the range body in template 0 (`RangeEnter` .. `body_end_pc`)
+    let mut_b_start: u64 = 0u64
+    let mut_b_end: u64 = 0u64
+    for i in 0u64..code.len() {
+        match code[i] {
+            .RangeEnter { body_end_pc, .. } => {
+                mut_b_start = i + 1u64
+                mut_b_end = body_end_pc.to_u64()
+                break
+            },
+            _ => (),
+        }
+    }
+    let body_code: [Instr] = code[mut_b_start..mut_b_end]
+    match data {
+        .Map { entries: root_ent } => {
+            for ri in 0u64..root_ent.len() {
+                if root_ent[ri].0 == "rows" {
+                    match root_ent[ri].1 {
+                        .List { items } => {
+                            for r in 0u64..items.len() {
+                                match items[r] {
+                                    .Map { entries } => {
+                                        let ent = entries.view_of()
+                                        let n_ent: u64 = ent.len()
+                                        for ip in 0u64..body_code.len() {
+                                            match body_code[ip] {
+                                                .EmitLit { start, len } => {
+                                                    let s64: u64 = start.to_u64()
+                                                    out.push_bytes(slab[s64..(s64 + len.to_u64())])
+                                                },
+                                                .EmitLitField1Html { lit_start, lit_len, field_id, allow_safe_html, .. } => {
+                                                    let s64: u64 = lit_start.to_u64()
+                                                    out.push_bytes(slab[s64..(s64 + lit_len.to_u64())])
+                                                    let fname = fields[field_id.to_u64()]
+                                                    for k in 0u64..n_ent {
+                                                        if ent[k].0 == fname {
+                                                            emit_value_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc_pipe1(if allow_safe_html { .HtmlText } else { .HtmlAttr }), ent[k].1, extra)
+                                                            break
+                                                        }
+                                                    }
+                                                },
+                                                .EmitLitField1Esc { lit_start, lit_len, field_id, esc, .. } => {
+                                                    let s64: u64 = lit_start.to_u64()
+                                                    out.push_bytes(slab[s64..(s64 + lit_len.to_u64())])
+                                                    let fname = fields[field_id.to_u64()]
+                                                    for k in 0u64..n_ent {
+                                                        if ent[k].0 == fname {
+                                                            emit_value_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, ent[k].1, extra)
+                                                            break
+                                                        }
+                                                    }
+                                                },
+                                                _ => (),
+                                            }
+                                        }
+                                    },
+                                    _ => (),
+                                }
+                            }
+                        },
+                        _ => (),
+                    }
+                    break
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+pub fn AstEngine.render_into(eng: AstEngine, data: Value, mut out: std.bytes.Bytes) fails { Error } {
+    let sid: u32 = eng.spec.entry_by_name.lookup("main") ?? 0u32
+    let st = AstState {
+        root: data.clone(),
+        vars: [],
+        esc_s1: std.bytes.Bytes.with_capacity(256u64),
+        esc_s2: std.bytes.Bytes.with_capacity(256u64),
+        hit_break: false,
+        hit_continue: false,
+    }
+    let rs: u32 = eng.spec.templates[sid.to_u64()].root_start
+    let rl: u32 = eng.spec.templates[sid.to_u64()].root_len
+    ast_exec_list(eng, mut st, data, rs, rl, mut out)?
+}

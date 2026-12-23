@@ -1,0 +1,494 @@
+/// Lexer for Go `html/template` syntax (`{{ ... }}`, `{{- ... -}}`, `{{/* ... */}}`,
+/// pipelines, variables `$x`, dot chains `.A.B`, strings, raw strings, numbers, keywords).
+namespace html.template
+
+@derive(Copy, Eq, Show)
+pub enum TokKind {
+    Text
+    LeftDelim
+    RightDelim
+    Pipe
+    Comma
+    LParen
+    RParen
+    Declare     // :=
+    Assign      // =
+    Dot         // .
+    Field       // .Ident (text holds "Ident" without leading dot)
+    Var         // $ or $ident (text holds "" or "ident" without leading $)
+    Ident       // bare identifier or builtin/func name
+    String      // decoded string literal
+    Int         // integer literal
+    Float       // float literal
+    BoolTrue
+    BoolFalse
+    Nil
+    KwIf
+    KwElse
+    KwEnd
+    KwRange
+    KwWith
+    KwDefine
+    KwTemplate
+    KwBlock
+    KwBreak
+    KwContinue
+    Eof
+}
+
+pub struct Token {
+    pub kind: TokKind
+    pub text: str
+    pub int_val: i64
+    pub float_val: f64
+    pub line: u32
+    pub col: u32
+    pub start: u32
+    pub end: u32
+    pub spaced: bool = false
+}
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 128u8
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn trim_right_ascii_spaces(s: str) -> str {
+    let sb: [u8] = s
+    let n: u64 = sb.len()
+    let end: u64 = n
+    while end > 0u64 && is_ascii_space(sb[end - 1u64]) {
+        end -= 1u64
+    }
+    if end == n { return s.clone() }
+    let v: view str = s[0..end]
+    v.to_owned()
+}
+
+priv fn trim_left_ascii_spaces(s: str) -> str {
+    let sb: [u8] = s
+    let n: u64 = sb.len()
+    let start: u64 = 0u64
+    while start < n && is_ascii_space(sb[start]) {
+        start += 1u64
+    }
+    if start == 0u64 { return s.clone() }
+    let v: view str = s[start..n]
+    v.to_owned()
+}
+
+priv fn classify_ident(word: str) -> TokKind {
+    if word == "if" { .KwIf }
+    else if word == "else" { .KwElse }
+    else if word == "end" { .KwEnd }
+    else if word == "range" { .KwRange }
+    else if word == "with" { .KwWith }
+    else if word == "define" { .KwDefine }
+    else if word == "template" { .KwTemplate }
+    else if word == "block" { .KwBlock }
+    else if word == "break" { .KwBreak }
+    else if word == "continue" { .KwContinue }
+    else if word == "true" { .BoolTrue }
+    else if word == "false" { .BoolFalse }
+    else if word == "nil" { .Nil }
+    else { .Ident }
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10u8) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10u8) }
+    else { .None }
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn make_tok(kind: TokKind, text: str, line: u32, col: u32, start: u64, end: u64) -> Token {
+    Token { kind, text: text.clone(), int_val: 0i64, float_val: 0.0, line, col, start: start.to_u32(), end: end.to_u32(), spaced: false }
+}
+
+/// Lex `src` (named `tmpl_name`) into a flat stream of `Token`s ending with `TokKind.Eof`.
+pub fn lex_template(tmpl_name: str, src: str) -> Vec<Token> fails { Error } {
+    let sb: [u8] = src
+    let n: u64 = sb.len()
+    let toks: Vec<Token> = Vec.with_capacity<Token>(64u64)
+    let pos: u64 = 0u64
+    let line: u32 = 1u32
+    let col: u32 = 1u32
+    let trim_next_text: bool = false
+
+    while pos < n {
+        // Scan literal text until `{{`
+        let text_start: u64 = pos
+        let text_line: u32 = line
+        let text_col: u32 = col
+        while pos < n {
+            if pos + 1u64 < n && sb[pos] == '{' && sb[pos + 1u64] == '{' {
+                break
+            }
+            if sb[pos] == '\n' {
+                line += 1u32
+                col = 1u32
+            } else {
+                col += 1u32
+            }
+            pos += 1u64
+        }
+
+        // Check if upcoming `{{` has left trim marker `{{- ` (requires space after `-`)
+        let trim_prev_text: bool = false
+        if pos + 3u64 < n && sb[pos] == '{' && sb[pos + 1u64] == '{' && sb[pos + 2u64] == '-' && is_ascii_space(sb[pos + 3u64]) {
+            trim_prev_text = true
+        }
+
+        if pos > text_start {
+            let raw_v: view str = src[text_start..pos]
+            let s: str = raw_v.to_owned()
+            if trim_next_text { s = trim_left_ascii_spaces(s) }
+            if trim_prev_text { s = trim_right_ascii_spaces(s) }
+            if !s.is_empty() {
+                toks.push(make_tok(.Text, s, text_line, text_col, text_start, pos))
+            }
+        }
+        trim_next_text = false
+
+        if pos >= n { break }
+
+        // Enter action `{{` or `{{- `
+        let act_start: u64 = pos
+        let act_line: u32 = line
+        let act_col: u32 = col
+        pos += 2u64
+        col += 2u32
+        if trim_prev_text {
+            pos += 1u64
+            col += 1u32
+        }
+
+        // Skip leading space inside `{{ ...` (note: check comment `/*` after trim space)
+        while pos < n && is_ascii_space(sb[pos]) {
+            if sb[pos] == '\n' { line += 1u32; col = 1u32 } else { col += 1u32 }
+            pos += 1u64
+        }
+
+        // Comment `{{/* ... */}}` or `{{- /* ... */ -}}`
+        if pos + 1u64 < n && sb[pos] == '/' && sb[pos + 1u64] == '*' {
+            pos += 2u64
+            col += 2u32
+            let closed: bool = false
+            while pos + 1u64 < n {
+                if sb[pos] == '*' && sb[pos + 1u64] == '/' {
+                    pos += 2u64
+                    col += 2u32
+                    closed = true
+                    break
+                }
+                if sb[pos] == '\n' { line += 1u32; col = 1u32 } else { col += 1u32 }
+                pos += 1u64
+            }
+            if !closed {
+                fail make_err(.Syntax, tmpl_name, act_line, act_col, "unclosed comment")
+            }
+            let saw_space: bool = false
+            while pos < n && is_ascii_space(sb[pos]) {
+                saw_space = true
+                if sb[pos] == '\n' { line += 1u32; col = 1u32 } else { col += 1u32 }
+                pos += 1u64
+            }
+            if saw_space && pos + 2u64 < n && sb[pos] == '-' && sb[pos + 1u64] == '}' && sb[pos + 2u64] == '}' {
+                trim_next_text = true
+                pos += 3u64
+                col += 3u32
+            } else if pos + 1u64 < n && sb[pos] == '}' && sb[pos + 1u64] == '}' {
+                pos += 2u64
+                col += 2u32
+            } else {
+                fail make_err(.Syntax, tmpl_name, line, col, "comment ends before closing delimiter")
+            }
+            continue
+        }
+
+        toks.push(make_tok(.LeftDelim, "{{", act_line, act_col, act_start, pos))
+
+        // Tokenize inside action until `}}` or ` -}}`
+        let paren_depth: i32 = 0i32
+        let closed_action: bool = false
+        while pos < n {
+            let had_space: bool = false
+            while pos < n && is_ascii_space(sb[pos]) {
+                had_space = true
+                if sb[pos] == '\n' { line += 1u32; col = 1u32 } else { col += 1u32 }
+                pos += 1u64
+            }
+            if pos >= n { break }
+
+            // Right trim delimiter ` -}}` (requires preceding whitespace)
+            if had_space && pos + 2u64 < n && sb[pos] == '-' && sb[pos + 1u64] == '}' && sb[pos + 2u64] == '}' {
+                if paren_depth != 0i32 {
+                    fail make_err(.Syntax, tmpl_name, line, col, "unclosed left paren")
+                }
+                toks.push(make_tok(.RightDelim, "-}}", line, col, pos, pos + 3u64))
+                pos += 3u64
+                col += 3u32
+                trim_next_text = true
+                closed_action = true
+                break
+            }
+
+            // Standard right delimiter `}}`
+            if pos + 1u64 < n && sb[pos] == '}' && sb[pos + 1u64] == '}' {
+                if paren_depth != 0i32 {
+                    fail make_err(.Syntax, tmpl_name, line, col, "unclosed left paren")
+                }
+                toks.push(make_tok(.RightDelim, "}}", line, col, pos, pos + 2u64))
+                pos += 2u64
+                col += 2u32
+                closed_action = true
+                break
+            }
+
+            let t_start: u64 = pos
+            let t_line: u32 = line
+            let t_col: u32 = col
+            let c: u8 = sb[pos]
+
+            if c == '|' {
+                pos += 1u64; col += 1u32
+                toks.push(make_tok(.Pipe, "|", t_line, t_col, t_start, pos))
+            } else if c == ',' {
+                pos += 1u64; col += 1u32
+                toks.push(make_tok(.Comma, ",", t_line, t_col, t_start, pos))
+            } else if c == '(' {
+                paren_depth += 1i32
+                pos += 1u64; col += 1u32
+                toks.push(make_tok(.LParen, "(", t_line, t_col, t_start, pos))
+            } else if c == ')' {
+                paren_depth -= 1i32
+                if paren_depth < 0i32 {
+                    fail make_err(.Syntax, tmpl_name, t_line, t_col, "unexpected right paren")
+                }
+                pos += 1u64; col += 1u32
+                toks.push(make_tok(.RParen, ")", t_line, t_col, t_start, pos))
+            } else if c == ':' && pos + 1u64 < n && sb[pos + 1u64] == '=' {
+                pos += 2u64; col += 2u32
+                toks.push(make_tok(.Declare, ":=", t_line, t_col, t_start, pos))
+            } else if c == '=' {
+                pos += 1u64; col += 1u32
+                toks.push(make_tok(.Assign, "=", t_line, t_col, t_start, pos))
+            } else if c == '$' {
+                pos += 1u64; col += 1u32
+                let name_start: u64 = pos
+                while pos < n && is_ident_cont(sb[pos]) {
+                    pos += 1u64; col += 1u32
+                }
+                let vname: str = { let vv: view str = src[name_start..pos]; vv.to_owned() }
+                toks.push(make_tok(.Var, vname, t_line, t_col, t_start, pos))
+            } else if c == '.' {
+                if pos + 1u64 < n && is_ident_start(sb[pos + 1u64]) {
+                    pos += 1u64; col += 1u32
+                    let fstart: u64 = pos
+                    while pos < n && is_ident_cont(sb[pos]) {
+                        pos += 1u64; col += 1u32
+                    }
+                    let fname: str = { let fv: view str = src[fstart..pos]; fv.to_owned() }
+                    let ftok = make_tok(.Field, fname, t_line, t_col, t_start, pos)
+                    ftok.spaced = had_space
+                    toks.push(ftok)
+                } else {
+                    pos += 1u64; col += 1u32
+                    toks.push(make_tok(.Dot, ".", t_line, t_col, t_start, pos))
+                }
+            } else if c == '"' {
+                pos += 1u64; col += 1u32
+                let buf = std.bytes.Bytes.new()
+                let done_str: bool = false
+                while pos < n {
+                    let ch: u8 = sb[pos]
+                    if ch == '"' {
+                        pos += 1u64; col += 1u32
+                        done_str = true
+                        break
+                    }
+                    if ch == '\n' {
+                        fail make_err(.Syntax, tmpl_name, t_line, t_col, "unterminated quoted string")
+                    }
+                    if ch == '\\' {
+                        pos += 1u64; col += 1u32
+                        if pos >= n { fail make_err(.Syntax, tmpl_name, t_line, t_col, "unterminated escape in string") }
+                        let esc: u8 = sb[pos]
+                        pos += 1u64; col += 1u32
+                        match esc {
+                            'n' => buf.push_byte('\n'),
+                            'r' => buf.push_byte('\r'),
+                            't' => buf.push_byte('\t'),
+                            '\\' => buf.push_byte('\\'),
+                            '"' => buf.push_byte('"'),
+                            'a' => buf.push_byte(7u8),
+                            'b' => buf.push_byte(8u8),
+                            'f' => buf.push_byte(12u8),
+                            'v' => buf.push_byte(11u8),
+                            'x' => {
+                                if pos + 1u64 >= n { fail make_err(.Syntax, tmpl_name, line, col, "short \\x escape") }
+                                let h0 = hex_val(sb[pos])
+                                let h1 = hex_val(sb[pos + 1u64])
+                                match (h0, h1) {
+                                    (.Some(a), .Some(b)) => {
+                                        buf.push_byte((a << 4u8) | b)
+                                        pos += 2u64; col += 2u32
+                                    },
+                                    _ => fail make_err(.Syntax, tmpl_name, line, col, "invalid \\x escape"),
+                                }
+                            },
+                            'u' => {
+                                if pos + 3u64 >= n { fail make_err(.Syntax, tmpl_name, line, col, "short \\u escape") }
+                                let cp: u32 = 0u32
+                                for k in 0u64..4u64 {
+                                    let hv = hex_val(sb[pos + k])
+                                    match hv {
+                                        .Some(d) => { cp = (cp << 4u32) | d.to_u32() },
+                                        .None => fail make_err(.Syntax, tmpl_name, line, col, "invalid \\u escape"),
+                                    }
+                                }
+                                push_utf8_scalar(mut buf, cp)
+                                pos += 4u64; col += 4u32
+                            },
+                            _ => fail make_err(.Syntax, tmpl_name, line, col, "unknown string escape"),
+                        }
+                    } else {
+                        buf.push_byte(ch)
+                        pos += 1u64; col += 1u32
+                    }
+                }
+                if !done_str {
+                    fail make_err(.Syntax, tmpl_name, t_line, t_col, "unterminated quoted string")
+                }
+                let decoded: str = buf.to_str() catch {
+                    std.Malformed => fail make_err(.Syntax, tmpl_name, t_line, t_col, "invalid UTF-8 in string")
+                }
+                toks.push(make_tok(.String, decoded, t_line, t_col, t_start, pos))
+            } else if c == '`' {
+                pos += 1u64; col += 1u32
+                let rstart: u64 = pos
+                let done_raw: bool = false
+                while pos < n {
+                    if sb[pos] == '`' {
+                        let raw_s: str = { let rv: view str = src[rstart..pos]; rv.to_owned() }
+                        pos += 1u64; col += 1u32
+                        toks.push(make_tok(.String, raw_s, t_line, t_col, t_start, pos))
+                        done_raw = true
+                        break
+                    }
+                    if sb[pos] == '\n' { line += 1u32; col = 1u32 } else { col += 1u32 }
+                    pos += 1u64
+                }
+                if !done_raw {
+                    fail make_err(.Syntax, tmpl_name, t_line, t_col, "unterminated raw string")
+                }
+            } else if c == '\'' {
+                pos += 1u64; col += 1u32
+                if pos >= n { fail make_err(.Syntax, tmpl_name, t_line, t_col, "unterminated char literal") }
+                let ch_val: i64 = if sb[pos] == '\\' {
+                    pos += 1u64; col += 1u32
+                    if pos >= n { fail make_err(.Syntax, tmpl_name, t_line, t_col, "unterminated char escape") }
+                    let e: u8 = sb[pos]
+                    pos += 1u64; col += 1u32
+                    match e {
+                        'n' => 10i64,
+                        'r' => 13i64,
+                        't' => 9i64,
+                        '\\' => 92i64,
+                        '\'' => 39i64,
+                        _ => e.to_i64(),
+                    }
+                } else {
+                    let dec = std.text.decode_char(src, pos)
+                    pos += dec.len
+                    col += 1u32
+                    dec.c.to_i64()
+                }
+                if pos >= n || sb[pos] != '\'' {
+                    fail make_err(.Syntax, tmpl_name, t_line, t_col, "unterminated char literal")
+                }
+                pos += 1u64; col += 1u32
+                let t = Token { kind: .Int, text: "$ch_val", int_val: ch_val, float_val: 0.0, line: t_line, col: t_col, start: t_start.to_u32(), end: pos.to_u32() }
+                toks.push(t)
+            } else if is_digit(c) || ((c == '-' || c == '+') && pos + 1u64 < n && is_digit(sb[pos + 1u64])) {
+                let is_float: bool = false
+                if c == '-' || c == '+' { pos += 1u64; col += 1u32 }
+                while pos < n && (is_digit(sb[pos]) || sb[pos] == '_' || sb[pos] == 'x' || sb[pos] == 'X'
+                    || (sb[pos] >= 'a' && sb[pos] <= 'f') || (sb[pos] >= 'A' && sb[pos] <= 'F')) {
+                    pos += 1u64; col += 1u32
+                }
+                if pos < n && sb[pos] == '.' && pos + 1u64 < n && is_digit(sb[pos + 1u64]) {
+                    is_float = true
+                    pos += 1u64; col += 1u32
+                    while pos < n && (is_digit(sb[pos]) || sb[pos] == '_') {
+                        pos += 1u64; col += 1u32
+                    }
+                }
+                if pos < n && (sb[pos] == 'e' || sb[pos] == 'E') {
+                    is_float = true
+                    pos += 1u64; col += 1u32
+                    if pos < n && (sb[pos] == '+' || sb[pos] == '-') { pos += 1u64; col += 1u32 }
+                    while pos < n && is_digit(sb[pos]) { pos += 1u64; col += 1u32 }
+                }
+                let raw_num: str = { let nv: view str = src[t_start..pos]; nv.to_owned() }
+                if is_float {
+                    let fv_opt: Option<f64> = try std.num.parse_f64(raw_num)
+                    match fv_opt {
+                        .Some(fv) => toks.push(Token { kind: .Float, text: raw_num, int_val: 0i64, float_val: fv, line: t_line, col: t_col, start: t_start.to_u32(), end: pos.to_u32() }),
+                        .None => fail make_err(.Syntax, tmpl_name, t_line, t_col, "bad float literal: $raw_num"),
+                    }
+                } else {
+                    let iv_opt: Option<i64> = try std.num.parse_i64(raw_num)
+                    match iv_opt {
+                        .Some(iv) => toks.push(Token { kind: .Int, text: raw_num, int_val: iv, float_val: 0.0, line: t_line, col: t_col, start: t_start.to_u32(), end: pos.to_u32() }),
+                        .None => fail make_err(.Syntax, tmpl_name, t_line, t_col, "bad integer literal: $raw_num"),
+                    }
+                }
+            } else if is_ident_start(c) {
+                while pos < n && is_ident_cont(sb[pos]) {
+                    pos += 1u64; col += 1u32
+                }
+                let word: str = { let wv: view str = src[t_start..pos]; wv.to_owned() }
+                let k = classify_ident(word)
+                toks.push(make_tok(k, word, t_line, t_col, t_start, pos))
+            } else {
+                fail make_err(.Syntax, tmpl_name, t_line, t_col, "unexpected character in action")
+            }
+        }
+        if !closed_action {
+            fail make_err(.Syntax, tmpl_name, act_line, act_col, "unclosed action")
+        }
+    }
+
+    toks.push(make_tok(.Eof, "", line, col, pos, pos))
+    toks
+}

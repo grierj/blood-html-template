@@ -1,0 +1,1509 @@
+/// Compile-time HTML/JS/CSS/URL/RCDATA/Srcset context-aware auto-escaping analyzer.
+///
+/// Walks the parsed AST at `seal()` time, tracks the exact browser parser state
+/// across static text, branches (`if`/`else`, `with`, `range`), and `{{template}}`
+/// calls (specializing `(template_id, entry_context)` pairs with cycle detection),
+/// strips HTML comments, enforces fail-closed security invariants, and produces a
+/// `SpecializedSet` consumed by both the bytecode compiler (`compile.blood`) and
+/// Race 1's AST walker baseline (`ast_eval.blood`).
+namespace html.template
+
+pub const MAX_SPECIALIZATIONS: u32 = 1024u32
+
+// ---------------------------------------------------------------------------
+// Context State Machine Types
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+pub enum State {
+    Text
+    TagStart
+    TagName
+    Tag
+    AttrName
+    AfterName
+    BeforeValue
+    HtmlCmt
+    Rcdata
+    Attr
+    Url
+    Srcset
+    Js
+    JsDquot
+    JsSquot
+    JsTmplLit
+    JsRegexp
+    JsBlockCmt
+    JsLineCmt
+    Css
+    CssDquot
+    CssSquot
+    CssDqUrl
+    CssSqUrl
+    CssUrl
+    CssBlockCmt
+    CssLineCmt
+    Dead
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Delim {
+    None
+    DoubleQuote
+    SingleQuote
+    SpaceOrTagEnd
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum UrlPart {
+    None
+    PreQuery
+    QueryOrFrag
+    Unknown
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum JsCtx {
+    Regexp
+    DivOp
+    Unknown
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AttrKind {
+    None
+    Script
+    Style
+    Url
+    Srcset
+    Srcdoc
+    MetaRefresh
+    ScriptType
+    MetaHttpEquiv
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ElemKind {
+    None
+    Script
+    Style
+    Textarea
+    Title
+    Meta
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Context {
+    pub state: State = .Text
+    pub delim: Delim = .None
+    pub url_part: UrlPart = .None
+    pub js_ctx: JsCtx = .Regexp
+    pub attr: AttrKind = .None
+    pub elem: ElemKind = .None
+    pub attr_nonempty: bool = false
+    pub just_saw_attr_action: bool = false
+    pub js_in_charclass: bool = false
+    pub js_tmpl_has_dollar: bool = false
+    pub js_tmpl_expr_open: bool = false
+    pub meta_is_refresh: bool = false
+    pub is_end_tag: bool = false
+}
+
+pub fn Context.initial() -> Context {
+    Context {
+        state: .Text,
+        delim: .None,
+        url_part: .None,
+        js_ctx: .Regexp,
+        attr: .None,
+        elem: .None,
+        attr_nonempty: false,
+        just_saw_attr_action: false,
+        js_in_charclass: false,
+        js_tmpl_has_dollar: false,
+        js_tmpl_expr_open: false,
+        meta_is_refresh: false,
+        is_end_tag: false,
+    }
+}
+
+priv fn Context.dead() -> Context {
+    let c = Context.initial()
+    c.state = .Dead
+    c
+}
+
+// ---------------------------------------------------------------------------
+// Specialized IR (shared by bytecode compiler & Race 1 AST walker)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum SpecNodeKind {
+    Lit { start: u32, len: u32 }
+    Action { pipe_idx: u32, esc: EscPipeline, is_var_only: bool }
+    If { pipe_idx: u32, then_start: u32, then_len: u32, else_start: u32, else_len: u32 }
+    Range { pipe_idx: u32, body_start: u32, body_len: u32, else_start: u32, else_len: u32 }
+    With { pipe_idx: u32, body_start: u32, body_len: u32, else_start: u32, else_len: u32 }
+    CallTemplate { spec_id: u32, pipe_idx: u32 }
+    Break
+    Continue
+}
+
+@derive(Copy, Eq, Show)
+pub struct SpecNode {
+    pub kind: SpecNodeKind
+    pub line: u32
+    pub col: u32
+}
+
+pub struct SpecTemplate {
+    pub name: str
+    pub orig_tmpl_id: u32
+    pub entry_ctx: Context
+    pub exit_ctx: Context
+    pub root_start: u32
+    pub root_len: u32
+}
+
+pub struct SpecializedSet {
+    pub templates: Vec<SpecTemplate>
+    pub entry_by_name: Map<str, u32>    // top-level template name -> spec_id at Context.initial()
+    pub nodes: Vec<SpecNode>
+    pub child_lists: Vec<u32>
+    pub lit_bytes: Vec<u8>
+}
+
+// ---------------------------------------------------------------------------
+// Character & HTML/JS/CSS Keyword Helpers
+// ---------------------------------------------------------------------------
+
+priv fn is_html_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12u8
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_tag_name_byte(b: u8) -> bool {
+    is_ascii_alpha(b) || (b >= '0' && b <= '9') || b == '-' || b == ':'
+}
+
+priv fn is_attr_name_byte(b: u8) -> bool {
+    b > 32u8 && b != '"' && b != '\'' && b != '>' && b != '/' && b != '='
+}
+
+priv fn is_js_ident_part(b: u8) -> bool {
+    is_ascii_alpha(b) || (b >= '0' && b <= '9') || b == '_' || b == '$'
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn eq_ci(buf: [u8], s: u64, e: u64, lit: str) -> bool {
+    std.bytes.eq_ignore_ascii_case(buf, s, e, lit)
+}
+
+priv fn starts_with_ci(buf: [u8], pos: u64, lit: str) -> bool {
+    let n: u64 = lit.len()
+    if pos + n > buf.len() { return false }
+    std.bytes.eq_ignore_ascii_case(buf, pos, pos + n, lit)
+}
+
+priv fn classify_elem(buf: [u8], s: u64, e: u64) -> ElemKind {
+    if eq_ci(buf, s, e, "script") { return .Script }
+    if eq_ci(buf, s, e, "style") { return .Style }
+    if eq_ci(buf, s, e, "textarea") { return .Textarea }
+    if eq_ci(buf, s, e, "title") { return .Title }
+    if eq_ci(buf, s, e, "meta") { return .Meta }
+    .None
+}
+
+priv fn classify_attr(elem: ElemKind, buf: [u8], s: u64, e: u64, meta_is_refresh: bool) -> AttrKind {
+    let len: u64 = e - s
+    if len == 0u64 { return .None }
+    if eq_ci(buf, s, e, "srcdoc") { return .Srcdoc }
+    if elem is .Script && eq_ci(buf, s, e, "type") { return .ScriptType }
+    if elem is .Meta && eq_ci(buf, s, e, "http-equiv") { return .MetaHttpEquiv }
+    if elem is .Meta && meta_is_refresh && eq_ci(buf, s, e, "content") { return .MetaRefresh }
+    if eq_ci(buf, s, e, "style") { return .Style }
+    if eq_ci(buf, s, e, "srcset") || eq_ci(buf, s, e, "imagesrcset") { return .Srcset }
+    // `on*` event handler attributes
+    if len > 2u64 && ascii_lower(buf[s]) == 'o' && ascii_lower(buf[s + 1u64]) == 'n' {
+        return .Script
+    }
+    // URL attributes (exact Go html/template set)
+    if eq_ci(buf, s, e, "href")
+        || eq_ci(buf, s, e, "src")
+        || eq_ci(buf, s, e, "action")
+        || eq_ci(buf, s, e, "formaction")
+        || eq_ci(buf, s, e, "poster")
+        || eq_ci(buf, s, e, "cite")
+        || eq_ci(buf, s, e, "data")
+        || eq_ci(buf, s, e, "background")
+        || eq_ci(buf, s, e, "icon")
+        || eq_ci(buf, s, e, "manifest")
+        || eq_ci(buf, s, e, "ping")
+        || eq_ci(buf, s, e, "codebase")
+        || eq_ci(buf, s, e, "xlink:href")
+        || eq_ci(buf, s, e, "archive")
+        || eq_ci(buf, s, e, "classid")
+        || eq_ci(buf, s, e, "longdesc")
+        || eq_ci(buf, s, e, "profile")
+        || eq_ci(buf, s, e, "usemap")
+    {
+        return .Url
+    }
+    .None
+}
+
+priv fn is_js_regexp_keyword(buf: [u8], s: u64, e: u64) -> bool {
+    eq_ci(buf, s, e, "return")
+        || eq_ci(buf, s, e, "throw")
+        || eq_ci(buf, s, e, "case")
+        || eq_ci(buf, s, e, "delete")
+        || eq_ci(buf, s, e, "in")
+        || eq_ci(buf, s, e, "instanceof")
+        || eq_ci(buf, s, e, "new")
+        || eq_ci(buf, s, e, "typeof")
+        || eq_ci(buf, s, e, "void")
+        || eq_ci(buf, s, e, "yield")
+        || eq_ci(buf, s, e, "await")
+        || eq_ci(buf, s, e, "else")
+        || eq_ci(buf, s, e, "do")
+        || eq_ci(buf, s, e, "of")
+}
+
+priv fn is_close_tag_at(buf: [u8], pos: u64, tag: str) -> bool {
+    let n: u64 = tag.len()
+    if pos + 2u64 + n > buf.len() { return false }
+    if buf[pos] != '<' || buf[pos + 1u64] != '/' { return false }
+    if !std.bytes.eq_ignore_ascii_case(buf, pos + 2u64, pos + 2u64 + n, tag) { return false }
+    let after: u64 = pos + 2u64 + n
+    if after == buf.len() { return true }
+    let b: u8 = buf[after]
+    b == '>' || b == '/' || is_html_space(b)
+}
+
+priv fn attr_delim_ended(delim: Delim, b: u8) -> bool {
+    match delim {
+        .DoubleQuote => b == '"',
+        .SingleQuote => b == '\'',
+        .SpaceOrTagEnd => is_html_space(b) || b == '>',
+        .None => false,
+    }
+}
+
+priv fn enter_attr_value_state(mut ctx: Context) {
+    ctx.attr_nonempty = false
+    ctx.just_saw_attr_action = false
+    ctx.js_in_charclass = false
+    ctx.js_tmpl_has_dollar = false
+    ctx.js_tmpl_expr_open = false
+    match ctx.attr {
+        .Url => {
+            ctx.state = .Url
+            ctx.url_part = .PreQuery
+        },
+        .Srcset => {
+            ctx.state = .Srcset
+            ctx.url_part = .PreQuery
+        },
+        .Script => {
+            ctx.state = .Js
+            ctx.js_ctx = .Regexp
+        },
+        .Style => {
+            ctx.state = .Css
+        },
+        _ => {
+            ctx.state = .Attr
+        },
+    }
+}
+
+priv fn leave_attr_to_tag(mut ctx: Context, ended_by_gt: bool) {
+    ctx.delim = .None
+    ctx.url_part = .None
+    ctx.attr = .None
+    ctx.attr_nonempty = false
+    ctx.just_saw_attr_action = false
+    ctx.js_in_charclass = false
+    ctx.js_tmpl_has_dollar = false
+    ctx.js_tmpl_expr_open = false
+    if ended_by_gt {
+        enter_after_tag_close(mut ctx)
+    } else {
+        ctx.state = .Tag
+    }
+}
+
+priv fn enter_after_tag_close(mut ctx: Context) {
+    let el: ElemKind = ctx.elem
+    let is_end: bool = ctx.is_end_tag
+    ctx.delim = .None
+    ctx.url_part = .None
+    ctx.attr = .None
+    ctx.attr_nonempty = false
+    ctx.just_saw_attr_action = false
+    ctx.js_in_charclass = false
+    ctx.js_tmpl_has_dollar = false
+    ctx.js_tmpl_expr_open = false
+    ctx.meta_is_refresh = false
+    ctx.is_end_tag = false
+    if is_end {
+        ctx.elem = .None
+        ctx.state = .Text
+        return
+    }
+    match el {
+        .Script => {
+            ctx.state = .Js
+            ctx.js_ctx = .Regexp
+        },
+        .Style => {
+            ctx.state = .Css
+        },
+        .Textarea | .Title => {
+            ctx.state = .Rcdata
+        },
+        _ => {
+            ctx.elem = .None
+            ctx.state = .Text
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Static Text Transition + Comment Stripping
+// ---------------------------------------------------------------------------
+
+/// Advance `ctx` across static template text `text`, appending sanitized bytes
+/// (with HTML comments `<!-- ... -->` stripped) into `out_lit`.
+priv fn transition_static_text(
+    ctx_in: Context,
+    text: str,
+    tmpl_name: str,
+    line: u32,
+    col: u32,
+    mut out_lit: Vec<u8>,
+) -> Context fails { Error } {
+    let ctx: Context = ctx_in
+    let sb: [u8] = text
+    let n: u64 = sb.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        let b: u8 = sb[i]
+
+        // 1. Inside attribute value? Check delimiter termination first!
+        if !(ctx.delim is .None) {
+            if attr_delim_ended(ctx.delim, b) {
+                if ctx.state is .JsDquot | .JsSquot | .JsTmplLit | .JsRegexp | .JsBlockCmt {
+                    fail make_err(.UnclosedJsToken, tmpl_name, line, col, "unclosed JS token at end of event handler attribute")
+                }
+                if ctx.state is .CssDquot | .CssSquot | .CssBlockCmt {
+                    fail make_err(.UnsafeContext, tmpl_name, line, col, "unclosed CSS token at end of style attribute")
+                }
+                out_lit.push(b)
+                let ended_gt: bool = (ctx.delim is .SpaceOrTagEnd) && b == '>'
+                leave_attr_to_tag(mut ctx, ended_gt)
+                i += 1u64
+                continue
+            }
+            ctx.attr_nonempty = true
+        }
+
+        // 2. Check raw element close tags (`</script`, `</style`, `</textarea`, `</title`)
+        if ctx.delim is .None {
+            if ctx.elem is .Script && b == '<' && is_close_tag_at(sb, i, "script") {
+                if ctx.state is .JsDquot | .JsSquot | .JsTmplLit | .JsRegexp | .JsBlockCmt {
+                    fail make_err(.UnclosedJsToken, tmpl_name, line, col, "`</script>` inside unclosed JS string, regexp, or comment")
+                }
+                out_lit.push(b)
+                ctx.state = .TagStart
+                ctx.elem = .None
+                ctx.is_end_tag = true
+                i += 1u64
+                continue
+            }
+            if ctx.elem is .Style && b == '<' && is_close_tag_at(sb, i, "style") {
+                if ctx.state is .CssDquot | .CssSquot | .CssBlockCmt {
+                    fail make_err(.UnsafeContext, tmpl_name, line, col, "`</style>` inside unclosed CSS string or comment")
+                }
+                out_lit.push(b)
+                ctx.state = .TagStart
+                ctx.elem = .None
+                ctx.is_end_tag = true
+                i += 1u64
+                continue
+            }
+            if ctx.elem is .Textarea && b == '<' && is_close_tag_at(sb, i, "textarea") {
+                out_lit.push(b)
+                ctx.state = .TagStart
+                ctx.elem = .None
+                ctx.is_end_tag = true
+                i += 1u64
+                continue
+            }
+            if ctx.elem is .Title && b == '<' && is_close_tag_at(sb, i, "title") {
+                out_lit.push(b)
+                ctx.state = .TagStart
+                ctx.elem = .None
+                ctx.is_end_tag = true
+                i += 1u64
+                continue
+            }
+        }
+
+        match ctx.state {
+            .Text => {
+                if b == '<' {
+                    if i + 3u64 < n && sb[i + 1u64] == '!' && sb[i + 2u64] == '-' && sb[i + 3u64] == '-' {
+                        // Strip HTML comment `<!--`
+                        ctx.state = .HtmlCmt
+                        i += 4u64
+                        continue
+                    }
+                    if i + 1u64 < n && sb[i + 1u64] == '!' {
+                        // `<!DOCTYPE ...>` — pass through verbatim until `>`
+                        let start: u64 = i
+                        while i < n && sb[i] != '>' { i += 1u64 }
+                        if i < n { i += 1u64 }
+                        for k in start..i { out_lit.push(sb[k]) }
+                        continue
+                    }
+                    if i + 1u64 < n && sb[i + 1u64] == '/' {
+                        out_lit.push('<')
+                        out_lit.push('/')
+                        ctx.state = .TagStart
+                        ctx.is_end_tag = true
+                        ctx.elem = .None
+                        i += 2u64
+                        continue
+                    }
+                    if i + 1u64 < n && is_ascii_alpha(sb[i + 1u64]) {
+                        out_lit.push('<')
+                        ctx.state = .TagStart
+                        ctx.is_end_tag = false
+                        ctx.elem = .None
+                        ctx.meta_is_refresh = false
+                        i += 1u64
+                        continue
+                    }
+                    // Lone `<` at end of static text chunk before an action (e.g. `<{{.}}>`)
+                    if i + 1u64 == n {
+                        out_lit.push('<')
+                        ctx.state = .TagStart
+                        ctx.is_end_tag = false
+                        ctx.elem = .None
+                        i += 1u64
+                        continue
+                    }
+                }
+                out_lit.push(b)
+                i += 1u64
+            },
+            .HtmlCmt => {
+                // Consume and strip until `-->`
+                if b == '-' && i + 2u64 < n && sb[i + 1u64] == '-' && sb[i + 2u64] == '>' {
+                    ctx.state = .Text
+                    i += 3u64
+                    continue
+                }
+                i += 1u64
+            },
+            .Rcdata => {
+                out_lit.push(b)
+                i += 1u64
+            },
+            .TagStart => {
+                let start: u64 = i
+                if b == '/' && ctx.is_end_tag {
+                    out_lit.push(b)
+                    i += 1u64
+                    continue
+                }
+                while i < n && is_tag_name_byte(sb[i]) {
+                    out_lit.push(sb[i])
+                    i += 1u64
+                }
+                if i > start {
+                    if !ctx.is_end_tag {
+                        ctx.elem = classify_elem(sb, start, i)
+                    }
+                    ctx.state = .TagName
+                }
+                if i < n {
+                    if sb[i] == '>' {
+                        out_lit.push('>')
+                        enter_after_tag_close(mut ctx)
+                        i += 1u64
+                    } else if is_html_space(sb[i]) || sb[i] == '/' {
+                        out_lit.push(sb[i])
+                        ctx.state = .Tag
+                        i += 1u64
+                    } else {
+                        // Not a real tag (e.g. `< 5`)
+                        out_lit.push(sb[i])
+                        ctx.state = .Text
+                        ctx.elem = .None
+                        i += 1u64
+                    }
+                }
+            },
+            .TagName => {
+                while i < n && is_tag_name_byte(sb[i]) {
+                    out_lit.push(sb[i])
+                    i += 1u64
+                }
+                if i < n {
+                    if sb[i] == '>' {
+                        out_lit.push('>')
+                        enter_after_tag_close(mut ctx)
+                        i += 1u64
+                    } else if is_html_space(sb[i]) || sb[i] == '/' {
+                        out_lit.push(sb[i])
+                        ctx.state = .Tag
+                        i += 1u64
+                    } else {
+                        out_lit.push(sb[i])
+                        ctx.state = .Text
+                        ctx.elem = .None
+                        i += 1u64
+                    }
+                }
+            },
+            .Tag => {
+                if b == '>' {
+                    out_lit.push('>')
+                    enter_after_tag_close(mut ctx)
+                    i += 1u64
+                } else if b == '/' {
+                    out_lit.push('/')
+                    // Self-closing `<script .../>` or `<meta .../>`
+                    if i + 1u64 < n && sb[i + 1u64] == '>' {
+                        out_lit.push('>')
+                        ctx.elem = .None
+                        ctx.is_end_tag = false
+                        ctx.meta_is_refresh = false
+                        ctx.just_saw_attr_action = false
+                        ctx.state = .Text
+                        i += 2u64
+                    } else {
+                        i += 1u64
+                    }
+                } else if is_html_space(b) {
+                    out_lit.push(b)
+                    i += 1u64
+                } else if b == '=' {
+                    if ctx.just_saw_attr_action {
+                        fail make_err(.DynamicTagOrAttr, tmpl_name, line, col, "dynamic HTML attribute name before `=` is not allowed")
+                    }
+                    out_lit.push(b)
+                    ctx.state = .BeforeValue
+                    i += 1u64
+                } else if is_attr_name_byte(b) {
+                    ctx.just_saw_attr_action = false
+                    let start: u64 = i
+                    while i < n && is_attr_name_byte(sb[i]) {
+                        out_lit.push(sb[i])
+                        i += 1u64
+                    }
+                    ctx.attr = classify_attr(ctx.elem, sb, start, i, ctx.meta_is_refresh)
+                    if i < n {
+                        if sb[i] == '=' {
+                            out_lit.push('=')
+                            ctx.state = .BeforeValue
+                            i += 1u64
+                        } else if is_html_space(sb[i]) {
+                            out_lit.push(sb[i])
+                            ctx.state = .AfterName
+                            i += 1u64
+                        } else if sb[i] == '>' {
+                            out_lit.push('>')
+                            enter_after_tag_close(mut ctx)
+                            i += 1u64
+                        } else {
+                            out_lit.push(sb[i])
+                            ctx.state = .Tag
+                            i += 1u64
+                        }
+                    } else {
+                        // Chunk ended right after attribute name (e.g. `<div data-{{.}}>`)
+                        ctx.state = .AttrName
+                    }
+                } else {
+                    out_lit.push(b)
+                    i += 1u64
+                }
+            },
+            .AttrName => {
+                if is_attr_name_byte(b) {
+                    out_lit.push(b)
+                    i += 1u64
+                } else if b == '=' {
+                    out_lit.push('=')
+                    ctx.state = .BeforeValue
+                    i += 1u64
+                } else if is_html_space(b) {
+                    out_lit.push(b)
+                    ctx.state = .AfterName
+                    i += 1u64
+                } else if b == '>' {
+                    out_lit.push('>')
+                    enter_after_tag_close(mut ctx)
+                    i += 1u64
+                } else {
+                    out_lit.push(b)
+                    ctx.state = .Tag
+                    i += 1u64
+                }
+            },
+            .AfterName => {
+                if is_html_space(b) {
+                    out_lit.push(b)
+                    i += 1u64
+                } else if b == '=' {
+                    if ctx.just_saw_attr_action {
+                        fail make_err(.DynamicTagOrAttr, tmpl_name, line, col, "dynamic HTML attribute name before `=` is not allowed")
+                    }
+                    out_lit.push('=')
+                    ctx.state = .BeforeValue
+                    i += 1u64
+                } else {
+                    ctx.attr = .None
+                    ctx.state = .Tag
+                }
+            },
+            .BeforeValue => {
+                if is_html_space(b) {
+                    out_lit.push(b)
+                    i += 1u64
+                } else if b == '"' {
+                    out_lit.push('"')
+                    ctx.delim = .DoubleQuote
+                    enter_attr_value_state(mut ctx)
+                    i += 1u64
+                } else if b == '\'' {
+                    out_lit.push('\'')
+                    ctx.delim = .SingleQuote
+                    enter_attr_value_state(mut ctx)
+                    i += 1u64
+                } else if b == '>' {
+                    out_lit.push('>')
+                    enter_after_tag_close(mut ctx)
+                    i += 1u64
+                } else {
+                    ctx.delim = .SpaceOrTagEnd
+                    enter_attr_value_state(mut ctx)
+                    // Do not advance `i`; process `b` inside the new attribute value state
+                }
+            },
+            .Attr => {
+                // Track `<meta http-equiv="refresh">` and `<meta http-equiv="refresh" content="0;url=...">`
+                if ctx.attr is .MetaHttpEquiv {
+                    if starts_with_ci(sb, i, "refresh") {
+                        ctx.meta_is_refresh = true
+                    }
+                } else if ctx.attr is .MetaRefresh {
+                    if starts_with_ci(sb, i, "url=") {
+                        for k in 0u64..4u64 { out_lit.push(sb[i + k]) }
+                        ctx.state = .Url
+                        ctx.url_part = .PreQuery
+                        i += 4u64
+                        continue
+                    }
+                }
+                out_lit.push(b)
+                i += 1u64
+            },
+            .Url => {
+                if b == '?' || b == '#' {
+                    ctx.url_part = .QueryOrFrag
+                } else if b == '/' && (ctx.url_part is .PreQuery) {
+                    // Relative path starting with `/` cannot inject a scheme
+                    ctx.url_part = .Unknown
+                } else if b == ':' && (ctx.url_part is .PreQuery) {
+                    ctx.url_part = .Unknown
+                }
+                out_lit.push(b)
+                i += 1u64
+            },
+            .Srcset => {
+                if b == ',' {
+                    ctx.url_part = .PreQuery
+                }
+                out_lit.push(b)
+                i += 1u64
+            },
+            .Js => {
+                if b == '"' {
+                    out_lit.push(b)
+                    ctx.state = .JsDquot
+                    i += 1u64
+                } else if b == '\'' {
+                    out_lit.push(b)
+                    ctx.state = .JsSquot
+                    i += 1u64
+                } else if b == '`' {
+                    out_lit.push(b)
+                    ctx.state = .JsTmplLit
+                    ctx.js_tmpl_has_dollar = false
+                    ctx.js_tmpl_expr_open = false
+                    i += 1u64
+                } else if b == '/' && i + 1u64 < n && sb[i + 1u64] == '/' {
+                    out_lit.push('/')
+                    out_lit.push('/')
+                    ctx.state = .JsLineCmt
+                    i += 2u64
+                } else if b == '/' && i + 1u64 < n && sb[i + 1u64] == '*' {
+                    out_lit.push('/')
+                    out_lit.push('*')
+                    ctx.state = .JsBlockCmt
+                    i += 2u64
+                } else if b == '/' {
+                    out_lit.push('/')
+                    if ctx.js_ctx is .Regexp {
+                        ctx.state = .JsRegexp
+                        ctx.js_in_charclass = false
+                    } else if ctx.js_ctx is .DivOp {
+                        ctx.js_ctx = .Regexp
+                    } else {
+                        fail make_err(.AmbiguousContext, tmpl_name, line, col, "ambiguous `/` in JS context (division vs regexp)")
+                    }
+                    i += 1u64
+                } else if is_ascii_alpha(b) || b == '_' || b == '$' {
+                    let start: u64 = i
+                    while i < n && is_js_ident_part(sb[i]) {
+                        out_lit.push(sb[i])
+                        i += 1u64
+                    }
+                    if is_js_regexp_keyword(sb, start, i) {
+                        ctx.js_ctx = .Regexp
+                    } else {
+                        ctx.js_ctx = .DivOp
+                    }
+                } else if b >= '0' && b <= '9' {
+                    while i < n && ((sb[i] >= '0' && sb[i] <= '9') || sb[i] == '.' || is_ascii_alpha(sb[i])) {
+                        out_lit.push(sb[i])
+                        i += 1u64
+                    }
+                    ctx.js_ctx = .DivOp
+                } else if is_html_space(b) {
+                    out_lit.push(b)
+                    i += 1u64
+                } else if b == ')' || b == ']' {
+                    out_lit.push(b)
+                    ctx.js_ctx = .DivOp
+                    i += 1u64
+                } else if (b == '+' || b == '-') && i + 1u64 < n && sb[i + 1u64] == b {
+                    // `++` / `--` could be postfix or prefix
+                    out_lit.push(b)
+                    out_lit.push(b)
+                    ctx.js_ctx = .Unknown
+                    i += 2u64
+                } else {
+                    // Punctuation/operators `(`, `[`, `{`, `}`, `;`, `,`, `=`, `:`, `?`, `!`, `&`, `|`, `^`, `~`, `*`, `%`, `<`, `>`, `+`, `-`
+                    out_lit.push(b)
+                    ctx.js_ctx = .Regexp
+                    i += 1u64
+                }
+            },
+            .JsDquot => {
+                out_lit.push(b)
+                if b == '\\' && i + 1u64 < n {
+                    out_lit.push(sb[i + 1u64])
+                    i += 2u64
+                } else if b == '"' {
+                    ctx.state = .Js
+                    ctx.js_ctx = .DivOp
+                    i += 1u64
+                } else {
+                    i += 1u64
+                }
+            },
+            .JsSquot => {
+                out_lit.push(b)
+                if b == '\\' && i + 1u64 < n {
+                    out_lit.push(sb[i + 1u64])
+                    i += 2u64
+                } else if b == '\'' {
+                    ctx.state = .Js
+                    ctx.js_ctx = .DivOp
+                    i += 1u64
+                } else {
+                    i += 1u64
+                }
+            },
+            .JsTmplLit => {
+                out_lit.push(b)
+                if b == '\\' && i + 1u64 < n {
+                    out_lit.push(sb[i + 1u64])
+                    ctx.js_tmpl_has_dollar = false
+                    i += 2u64
+                } else if b == '`' && !ctx.js_tmpl_expr_open {
+                    ctx.state = .Js
+                    ctx.js_ctx = .DivOp
+                    ctx.js_tmpl_has_dollar = false
+                    i += 1u64
+                } else if b == '$' {
+                    ctx.js_tmpl_has_dollar = true
+                    i += 1u64
+                } else if b == '{' && ctx.js_tmpl_has_dollar {
+                    ctx.js_tmpl_has_dollar = false
+                    ctx.js_tmpl_expr_open = true
+                    i += 1u64
+                } else if b == '}' && ctx.js_tmpl_expr_open {
+                    ctx.js_tmpl_expr_open = false
+                    ctx.js_tmpl_has_dollar = false
+                    i += 1u64
+                } else {
+                    ctx.js_tmpl_has_dollar = false
+                    i += 1u64
+                }
+            },
+            .JsRegexp => {
+                out_lit.push(b)
+                if b == '\\' && i + 1u64 < n {
+                    out_lit.push(sb[i + 1u64])
+                    i += 2u64
+                } else if b == '[' {
+                    ctx.js_in_charclass = true
+                    i += 1u64
+                } else if b == ']' && ctx.js_in_charclass {
+                    ctx.js_in_charclass = false
+                    i += 1u64
+                } else if b == '/' && !ctx.js_in_charclass {
+                    ctx.state = .Js
+                    ctx.js_ctx = .DivOp
+                    i += 1u64
+                } else {
+                    i += 1u64
+                }
+            },
+            .JsBlockCmt => {
+                out_lit.push(b)
+                if b == '*' && i + 1u64 < n && sb[i + 1u64] == '/' {
+                    out_lit.push('/')
+                    ctx.state = .Js
+                    i += 2u64
+                } else {
+                    i += 1u64
+                }
+            },
+            .JsLineCmt => {
+                out_lit.push(b)
+                if b == '\n' || b == '\r' {
+                    ctx.state = .Js
+                }
+                i += 1u64
+            },
+            .Css => {
+                if b == '"' {
+                    out_lit.push(b)
+                    ctx.state = .CssDquot
+                    i += 1u64
+                } else if b == '\'' {
+                    out_lit.push(b)
+                    ctx.state = .CssSquot
+                    i += 1u64
+                } else if b == '/' && i + 1u64 < n && sb[i + 1u64] == '*' {
+                    out_lit.push('/')
+                    out_lit.push('*')
+                    ctx.state = .CssBlockCmt
+                    i += 2u64
+                } else if b == '/' && i + 1u64 < n && sb[i + 1u64] == '/' {
+                    out_lit.push('/')
+                    out_lit.push('/')
+                    ctx.state = .CssLineCmt
+                    i += 2u64
+                } else if (b == 'u' || b == 'U') && starts_with_ci(sb, i, "url(") {
+                    for k in 0u64..4u64 { out_lit.push(sb[i + k]) }
+                    i += 4u64
+                    while i < n && is_html_space(sb[i]) {
+                        out_lit.push(sb[i])
+                        i += 1u64
+                    }
+                    ctx.url_part = .PreQuery
+                    if i < n && sb[i] == '"' {
+                        out_lit.push('"')
+                        ctx.state = .CssDqUrl
+                        i += 1u64
+                    } else if i < n && sb[i] == '\'' {
+                        out_lit.push('\'')
+                        ctx.state = .CssSqUrl
+                        i += 1u64
+                    } else {
+                        ctx.state = .CssUrl
+                    }
+                } else {
+                    out_lit.push(b)
+                    i += 1u64
+                }
+            },
+            .CssDquot => {
+                out_lit.push(b)
+                if b == '\\' && i + 1u64 < n {
+                    out_lit.push(sb[i + 1u64])
+                    i += 2u64
+                } else if b == '"' {
+                    ctx.state = .Css
+                    i += 1u64
+                } else {
+                    i += 1u64
+                }
+            },
+            .CssSquot => {
+                out_lit.push(b)
+                if b == '\\' && i + 1u64 < n {
+                    out_lit.push(sb[i + 1u64])
+                    i += 2u64
+                } else if b == '\'' {
+                    ctx.state = .Css
+                    i += 1u64
+                } else {
+                    i += 1u64
+                }
+            },
+            .CssDqUrl => {
+                out_lit.push(b)
+                if b == '\\' && i + 1u64 < n {
+                    out_lit.push(sb[i + 1u64])
+                    i += 2u64
+                } else if b == '"' {
+                    ctx.state = .Css
+                    ctx.url_part = .None
+                    i += 1u64
+                } else if b == '?' || b == '#' {
+                    ctx.url_part = .QueryOrFrag
+                    i += 1u64
+                } else if (b == '/' || b == ':') && (ctx.url_part is .PreQuery) {
+                    ctx.url_part = .Unknown
+                    i += 1u64
+                } else {
+                    i += 1u64
+                }
+            },
+            .CssSqUrl => {
+                out_lit.push(b)
+                if b == '\\' && i + 1u64 < n {
+                    out_lit.push(sb[i + 1u64])
+                    i += 2u64
+                } else if b == '\'' {
+                    ctx.state = .Css
+                    ctx.url_part = .None
+                    i += 1u64
+                } else if b == '?' || b == '#' {
+                    ctx.url_part = .QueryOrFrag
+                    i += 1u64
+                } else if (b == '/' || b == ':') && (ctx.url_part is .PreQuery) {
+                    ctx.url_part = .Unknown
+                    i += 1u64
+                } else {
+                    i += 1u64
+                }
+            },
+            .CssUrl => {
+                out_lit.push(b)
+                if b == ')' {
+                    ctx.state = .Css
+                    ctx.url_part = .None
+                    i += 1u64
+                } else if b == '?' || b == '#' {
+                    ctx.url_part = .QueryOrFrag
+                    i += 1u64
+                } else if (b == '/' || b == ':') && (ctx.url_part is .PreQuery) {
+                    ctx.url_part = .Unknown
+                    i += 1u64
+                } else {
+                    i += 1u64
+                }
+            },
+            .CssBlockCmt => {
+                out_lit.push(b)
+                if b == '*' && i + 1u64 < n && sb[i + 1u64] == '/' {
+                    out_lit.push('/')
+                    ctx.state = .Css
+                    i += 2u64
+                } else {
+                    i += 1u64
+                }
+            },
+            .CssLineCmt => {
+                out_lit.push(b)
+                if b == '\n' || b == '\r' {
+                    ctx.state = .Css
+                }
+                i += 1u64
+            },
+            .Dead => {
+                i += 1u64
+            },
+        }
+    }
+    ctx
+}
+
+// ---------------------------------------------------------------------------
+// Action Pipeline Computation & Context Transition
+// ---------------------------------------------------------------------------
+
+priv fn outer_attr_step(delim: Delim) -> EscStep {
+    match delim {
+        .DoubleQuote | .SingleQuote => .HtmlAttr,
+        .SpaceOrTagEnd => .HtmlAttrUnquoted,
+        .None => .None,
+    }
+}
+
+priv fn compose_with_delim(inner1: EscStep, inner2: EscStep, delim: Delim, standalone_unquoted: bool) -> EscPipeline {
+    let outer: EscStep = outer_attr_step(delim)
+    let p: EscPipeline = if inner2 is .None {
+        if outer is .None {
+            esc_pipe1(inner1)
+        } else {
+            esc_pipe2(inner1, outer)
+        }
+    } else {
+        if outer is .None {
+            esc_pipe2(inner1, inner2)
+        } else {
+            esc_pipe3(inner1, inner2, outer)
+        }
+    }
+    p.standalone_unquoted = standalone_unquoted
+    p
+}
+
+/// Compute the escaping pipeline for an interpolated action at `ctx_in`,
+/// and return `(pipeline, next_ctx)`. Fails closed on unsafe/dynamic contexts.
+priv fn escape_action_ctx(ctx_in: Context, tmpl_name: str, line: u32, col: u32) -> (EscPipeline, Context) fails { Error } {
+    let ctx: Context = ctx_in
+
+    // Handle `BeforeValue` (unquoted attribute starting immediately with `{{.}}`)
+    if ctx.state is .BeforeValue {
+        ctx.delim = .SpaceOrTagEnd
+        enter_attr_value_state(mut ctx)
+    }
+
+    let standalone_unq: bool = (ctx.delim is .SpaceOrTagEnd) && !ctx.attr_nonempty
+
+    // Fail-closed special attributes
+    if ctx.attr is .Srcdoc {
+        fail make_err(.UnsupportedSrcdoc, tmpl_name, line, col, "action inside `srcdoc` attribute is not supported")
+    }
+    if ctx.attr is .ScriptType {
+        fail make_err(.UnsafeContext, tmpl_name, line, col, "dynamic `<script type=...>` attribute is not allowed")
+    }
+    if ctx.attr is .MetaHttpEquiv {
+        fail make_err(.UnsafeContext, tmpl_name, line, col, "dynamic `<meta http-equiv=...>` attribute is not allowed")
+    }
+    if ctx.attr is .MetaRefresh && (ctx.state is .Attr) {
+        fail make_err(.UnsafeContext, tmpl_name, line, col, "action inside `<meta http-equiv=\"refresh\" content=...>` before `url=` is not allowed")
+    }
+
+    let pipe: EscPipeline = match ctx.state {
+        .Text => esc_pipe1(.HtmlText),
+        .Rcdata => esc_pipe1(.Rcdata),
+        .HtmlCmt | .JsBlockCmt | .JsLineCmt | .CssBlockCmt | .CssLineCmt => esc_pipe1(.Drop),
+        .TagStart | .TagName => fail make_err(.DynamicTagOrAttr, tmpl_name, line, col, "action inside HTML tag name is not allowed"),
+        .AttrName => fail make_err(.DynamicTagOrAttr, tmpl_name, line, col, "action inside HTML attribute name is not allowed"),
+        .Tag | .AfterName => {
+            ctx.state = .Tag
+            ctx.attr = .None
+            ctx.just_saw_attr_action = true
+            esc_pipe1(.HtmlAttrFragment)
+        },
+        .Attr => {
+            let step: EscStep = outer_attr_step(ctx.delim)
+            let p = esc_pipe1(if step is .None { .HtmlAttr } else { step })
+            p.standalone_unquoted = standalone_unq
+            p
+        },
+        .Url => {
+            let ustep: EscStep = match ctx.url_part {
+                .PreQuery => .UrlFilter,
+                .QueryOrFrag => .UrlQuery,
+                .Unknown | .None => .UrlNorm,
+            }
+            compose_with_delim(ustep, .None, ctx.delim, standalone_unq)
+        },
+        .Srcset => compose_with_delim(.Srcset, .None, ctx.delim, standalone_unq),
+        .Js => {
+            ctx.js_ctx = .DivOp
+            compose_with_delim(.JsValue, .None, ctx.delim, standalone_unq)
+        },
+        .JsDquot | .JsSquot => compose_with_delim(.JsText, .None, ctx.delim, standalone_unq),
+        .JsTmplLit => {
+            if ctx.js_tmpl_expr_open || ctx.js_tmpl_has_dollar {
+                fail make_err(.UnsafeContext, tmpl_name, line, col, "action inside `$${...}` in JS template literal is not allowed")
+            }
+            compose_with_delim(.JsText, .None, ctx.delim, standalone_unq)
+        },
+        .JsRegexp => compose_with_delim(.JsRegexp, .None, ctx.delim, standalone_unq),
+        .Css => compose_with_delim(.CssValue, .None, ctx.delim, standalone_unq),
+        .CssDquot | .CssSquot => compose_with_delim(.CssText, .None, ctx.delim, standalone_unq),
+        .CssDqUrl | .CssSqUrl | .CssUrl => {
+            let ustep: EscStep = match ctx.url_part {
+                .PreQuery => .UrlFilter,
+                .QueryOrFrag => .UrlQuery,
+                .Unknown | .None => .UrlNorm,
+            }
+            compose_with_delim(ustep, .CssText, ctx.delim, standalone_unq)
+        },
+        .BeforeValue | .Dead => esc_pipe1(.Drop),
+    }
+
+    if !(ctx.delim is .None) {
+        ctx.attr_nonempty = true
+    }
+    (pipe, ctx)
+}
+
+// ---------------------------------------------------------------------------
+// Branch Context Join Lattice
+// ---------------------------------------------------------------------------
+
+priv fn join_contexts(a: Context, b: Context, tmpl_name: str, line: u32, col: u32) -> Context fails { Error } {
+    if a.state is .Dead { return b }
+    if b.state is .Dead { return a }
+    if a == b { return a }
+
+    // Normalize tag-space states: `Tag` / `AfterName` / `AttrName` / `TagName` join safely
+    // (boolean attributes like `<button{{if .Disabled}} disabled{{end}}>` and `<p{{if .X}} class="a"{{end}}>`).
+    let a_is_tag: bool = (a.state is .Tag) || (a.state is .AfterName) || (a.state is .AttrName) || (a.state is .TagName)
+    let b_is_tag: bool = (b.state is .Tag) || (b.state is .AfterName) || (b.state is .AttrName) || (b.state is .TagName)
+    let joined_state: State = if a_is_tag && b_is_tag {
+        if (a.state is .TagName) || (b.state is .TagName) {
+            .TagName
+        } else if (a.state is .AttrName) || (b.state is .AttrName) {
+            .AttrName
+        } else {
+            .Tag
+        }
+    } else if a.state == b.state {
+        a.state
+    } else {
+        fail make_err(.AmbiguousContext, tmpl_name, line, col, "template branches end in different contexts")
+    }
+
+    let joined_attr: AttrKind = if a_is_tag && b_is_tag { .None } else if a.attr == b.attr { a.attr } else {
+        fail make_err(.AmbiguousContext, tmpl_name, line, col, "template branches end in different attribute contexts")
+    }
+
+    if a.delim != b.delim || a.elem != b.elem
+        || a.js_in_charclass != b.js_in_charclass
+        || a.js_tmpl_expr_open != b.js_tmpl_expr_open
+        || a.meta_is_refresh != b.meta_is_refresh
+        || a.is_end_tag != b.is_end_tag
+    {
+        fail make_err(.AmbiguousContext, tmpl_name, line, col, "template branches end in different contexts")
+    }
+
+    let up: UrlPart = if a.url_part == b.url_part {
+        a.url_part
+    } else if (a.url_part is .PreQuery) || (b.url_part is .PreQuery) {
+        fail make_err(.AmbiguousContext, tmpl_name, line, col, "template branches disagree on URL start vs query/path")
+    } else {
+        .Unknown
+    }
+
+    let jc: JsCtx = if a.js_ctx == b.js_ctx { a.js_ctx } else { .Unknown }
+
+    Context {
+        state: joined_state,
+        delim: a.delim,
+        url_part: up,
+        js_ctx: jc,
+        attr: joined_attr,
+        elem: a.elem,
+        attr_nonempty: a.attr_nonempty && b.attr_nonempty,
+        just_saw_attr_action: a.just_saw_attr_action || b.just_saw_attr_action,
+        js_in_charclass: a.js_in_charclass,
+        js_tmpl_has_dollar: a.js_tmpl_has_dollar || b.js_tmpl_has_dollar,
+        js_tmpl_expr_open: a.js_tmpl_expr_open,
+        meta_is_refresh: a.meta_is_refresh,
+        is_end_tag: a.is_end_tag,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Whole-Set Context Specialization Driver
+// ---------------------------------------------------------------------------
+
+priv struct Escaper {
+    pub spec: SpecializedSet
+    pub memo: Map<(u32, Context), u32>
+    pub in_progress: Vec<(u32, Context, u32, bool)>
+    pub cur_tmpl_name: str
+}
+
+priv fn Escaper.add_spec_node(mut e: Escaper, n: SpecNode) -> u32 {
+    let idx: u32 = e.spec.nodes.len().to_u32()
+    e.spec.nodes.push(n)
+    idx
+}
+
+priv fn Escaper.add_spec_list(mut e: Escaper, items: [u32]) -> (u32, u32) {
+    let start: u32 = e.spec.child_lists.len().to_u32()
+    for i in 0u64..items.len() { e.spec.child_lists.push(items[i]) }
+    (start, items.len().to_u32())
+}
+
+priv fn Escaper.push_lit(mut e: Escaper, bytes: [u8]) -> (u32, u32) {
+    let start: u32 = e.spec.lit_bytes.len().to_u32()
+    for i in 0u64..bytes.len() { e.spec.lit_bytes.push(bytes[i]) }
+    (start, bytes.len().to_u32())
+}
+
+priv fn escape_list(
+    mut e: Escaper,
+    arena: ParsedArena,
+    list_start: u32,
+    list_len: u32,
+    ctx_in: Context,
+    mut break_ctx: Option<Context>,
+    mut cont_ctx: Option<Context>,
+) -> (Vec<u32>, Context) fails { Error } {
+    let ctx: Context = ctx_in
+    let out: Vec<u32> = []
+    let tmp_lit: Vec<u8> = []
+
+    for idx in 0u32..list_len {
+        let node_id: u32 = arena.child_lists[(list_start + idx).to_u64()]
+        let node: Node = arena.nodes[node_id.to_u64()]
+
+        if ctx.state is .Dead {
+            // Unreachable code after unconditional break/continue
+            continue
+        }
+
+        match node.kind {
+            .Text { str_idx } => {
+                tmp_lit.clear()
+                let s: str = arena.strings[str_idx.to_u64()].clone()
+                ctx = transition_static_text(ctx, s, e.cur_tmpl_name, node.line, node.col, mut tmp_lit)?
+                if tmp_lit.len() > 0u64 {
+                    let (ls, ll) = e.push_lit(tmp_lit.view_of())
+                    out.push(e.add_spec_node(SpecNode { kind: .Lit { start: ls, len: ll }, line: node.line, col: node.col }))
+                }
+            },
+            .Action { pipe_idx } => {
+                let pipe: Pipe = arena.pipes[pipe_idx.to_u64()]
+                if pipe.var1_idx != NO_NODE {
+                    // Variable declaration/assignment (`{{$x := ...}}`) emits no output and does not alter HTML context
+                    out.push(e.add_spec_node(SpecNode {
+                        kind: .Action { pipe_idx, esc: esc_pipe1(.Drop), is_var_only: true },
+                        line: node.line,
+                        col: node.col,
+                    }))
+                } else {
+                    let (ep, next_ctx) = escape_action_ctx(ctx, e.cur_tmpl_name, node.line, node.col)?
+                    ctx = next_ctx
+                    out.push(e.add_spec_node(SpecNode {
+                        kind: .Action { pipe_idx, esc: ep, is_var_only: false },
+                        line: node.line,
+                        col: node.col,
+                    }))
+                }
+            },
+            .If { pipe_idx, then_start, then_len, else_start, else_len } => {
+                let (then_nodes, then_ctx) = escape_list(mut e, arena, then_start, then_len, ctx, mut break_ctx, mut cont_ctx)?
+                let (else_nodes, else_ctx) = escape_list(mut e, arena, else_start, else_len, ctx, mut break_ctx, mut cont_ctx)?
+                ctx = join_contexts(then_ctx, else_ctx, e.cur_tmpl_name, node.line, node.col)?
+                let (ts, tl) = e.add_spec_list(then_nodes.view_of())
+                let (es, el) = e.add_spec_list(else_nodes.view_of())
+                out.push(e.add_spec_node(SpecNode {
+                    kind: .If { pipe_idx, then_start: ts, then_len: tl, else_start: es, else_len: el },
+                    line: node.line,
+                    col: node.col,
+                }))
+            },
+            .With { pipe_idx, body_start, body_len, else_start, else_len } => {
+                let (body_nodes, body_ctx) = escape_list(mut e, arena, body_start, body_len, ctx, mut break_ctx, mut cont_ctx)?
+                let (else_nodes, else_ctx) = escape_list(mut e, arena, else_start, else_len, ctx, mut break_ctx, mut cont_ctx)?
+                ctx = join_contexts(body_ctx, else_ctx, e.cur_tmpl_name, node.line, node.col)?
+                let (bs, bl) = e.add_spec_list(body_nodes.view_of())
+                let (es, el) = e.add_spec_list(else_nodes.view_of())
+                out.push(e.add_spec_node(SpecNode {
+                    kind: .With { pipe_idx, body_start: bs, body_len: bl, else_start: es, else_len: el },
+                    line: node.line,
+                    col: node.col,
+                }))
+            },
+            .Range { pipe_idx, body_start, body_len, else_start, else_len } => {
+                // Two-pass fixpoint check to catch quote/state-toggling loops (e.g. `{{range .}}"{{end}}`)
+                let loop_entry: Context = ctx
+                let inner_break: Option<Context> = .None
+                let inner_cont: Option<Context> = .None
+                let (body1, body_end1) = escape_list(mut e, arena, body_start, body_len, loop_entry, mut inner_break, mut inner_cont)?
+                let iter_next1: Context = match inner_cont {
+                    .Some(cc) => join_contexts(body_end1, cc, e.cur_tmpl_name, node.line, node.col)?,
+                    .None => body_end1,
+                }
+                let joined_loop: Context = join_contexts(loop_entry, iter_next1, e.cur_tmpl_name, node.line, node.col)?
+                let final_body: Vec<u32> = if joined_loop == loop_entry {
+                    body1
+                } else {
+                    // Second pass with widened entry context
+                    let ib2: Option<Context> = .None
+                    let ic2: Option<Context> = .None
+                    let (body2, body_end2) = escape_list(mut e, arena, body_start, body_len, joined_loop, mut ib2, mut ic2)?
+                    let iter_next2: Context = match ic2 {
+                        .Some(cc) => join_contexts(body_end2, cc, e.cur_tmpl_name, node.line, node.col)?,
+                        .None => body_end2,
+                    }
+                    let check: Context = join_contexts(joined_loop, iter_next2, e.cur_tmpl_name, node.line, node.col)?
+                    if check != joined_loop {
+                        fail make_err(.AmbiguousContext, e.cur_tmpl_name, node.line, node.col, "`range` body does not converge to a stable context")
+                    }
+                    inner_break = ib2
+                    body2
+                }
+                let after_body: Context = match inner_break {
+                    .Some(bc) => join_contexts(joined_loop, bc, e.cur_tmpl_name, node.line, node.col)?,
+                    .None => joined_loop,
+                }
+                let (else_nodes, else_ctx) = escape_list(mut e, arena, else_start, else_len, ctx, mut break_ctx, mut cont_ctx)?
+                ctx = join_contexts(after_body, else_ctx, e.cur_tmpl_name, node.line, node.col)?
+                let (bs, bl) = e.add_spec_list(final_body.view_of())
+                let (es, el) = e.add_spec_list(else_nodes.view_of())
+                out.push(e.add_spec_node(SpecNode {
+                    kind: .Range { pipe_idx, body_start: bs, body_len: bl, else_start: es, else_len: el },
+                    line: node.line,
+                    col: node.col,
+                }))
+            },
+            .Break => {
+                break_ctx = match break_ctx {
+                    .Some(prev) => .Some(join_contexts(prev, ctx, e.cur_tmpl_name, node.line, node.col)?),
+                    .None => .Some(ctx),
+                }
+                ctx = Context.dead()
+                out.push(e.add_spec_node(SpecNode { kind: .Break, line: node.line, col: node.col }))
+            },
+            .Continue => {
+                cont_ctx = match cont_ctx {
+                    .Some(prev) => .Some(join_contexts(prev, ctx, e.cur_tmpl_name, node.line, node.col)?),
+                    .None => .Some(ctx),
+                }
+                ctx = Context.dead()
+                out.push(e.add_spec_node(SpecNode { kind: .Continue, line: node.line, col: node.col }))
+            },
+            .Template { name_idx, pipe_idx } => {
+                let target_name: str = arena.strings[name_idx.to_u64()].clone()
+                let target_id: u32 = match (try arena.by_name.get(target_name)) {
+                    .Ok(tid) => tid,
+                    .Err(_) => fail make_err(.UnknownTemplate, e.cur_tmpl_name, node.line, node.col, "unknown template \"$target_name\""),
+                }
+                let (spec_id, exit_ctx) = specialize_template(mut e, arena, target_id, ctx, node.line, node.col)?
+                ctx = exit_ctx
+                out.push(e.add_spec_node(SpecNode { kind: .CallTemplate { spec_id, pipe_idx }, line: node.line, col: node.col }))
+            },
+        }
+    }
+
+    (out, ctx)
+}
+
+priv fn specialize_template(
+    mut e: Escaper,
+    arena: ParsedArena,
+    orig_tmpl_id: u32,
+    entry_ctx: Context,
+    call_line: u32,
+    call_col: u32,
+) -> (u32, Context) fails { Error } {
+    let key: (u32, Context) = (orig_tmpl_id, entry_ctx)
+    match (try e.memo.get(key)) {
+        .Ok(sid) => {
+            return (sid, e.spec.templates[sid.to_u64()].exit_ctx)
+        },
+        .Err(_) => (),
+    }
+
+    // Cycle check: allow safe self-recursive templates if they preserve `entry_ctx`
+    for i in 0u64..e.in_progress.len() {
+        if e.in_progress[i].0 == orig_tmpl_id && e.in_progress[i].1 == entry_ctx {
+            e.in_progress[i].3 = true
+            return (e.in_progress[i].2, entry_ctx)
+        }
+    }
+
+    if e.spec.templates.len() >= MAX_SPECIALIZATIONS.to_u64() {
+        fail make_err(.RecursionLimit, e.cur_tmpl_name, call_line, call_col, "template context specialization limit exceeded")
+    }
+
+    // Reserve provisional slot so recursive self-calls in the same context can link to `sid`
+    let saved_name: str = e.cur_tmpl_name.clone()
+    let pt_name: str = arena.templates[orig_tmpl_id.to_u64()].name.clone()
+    let pt_rs: u32 = arena.templates[orig_tmpl_id.to_u64()].root_start
+    let pt_rl: u32 = arena.templates[orig_tmpl_id.to_u64()].root_len
+    let sid: u32 = e.spec.templates.len().to_u32()
+    e.spec.templates.push(SpecTemplate {
+        name: pt_name.clone(),
+        orig_tmpl_id,
+        entry_ctx,
+        exit_ctx: entry_ctx,
+        root_start: 0u32,
+        root_len: 0u32,
+    })
+    e.in_progress.push((orig_tmpl_id, entry_ctx, sid, false))
+    e.cur_tmpl_name = pt_name.clone()
+
+    let b_ctx: Option<Context> = .None
+    let c_ctx: Option<Context> = .None
+    let (nodes, exit_ctx) = escape_list(mut e, arena, pt_rs, pt_rl, entry_ctx, mut b_ctx, mut c_ctx)?
+
+    e.cur_tmpl_name = saved_name
+    let was_recursive: bool = match (try e.in_progress.pop()) {
+        .Ok(entry) => entry.3,
+        .Err(_) => false,
+    }
+    if was_recursive && exit_ctx != entry_ctx {
+        fail make_err(.AmbiguousContext, pt_name, call_line, call_col, "recursive template \"$pt_name\" changes HTML/JS/CSS context")
+    }
+
+    let (rs, rl) = e.add_spec_list(nodes.view_of())
+    e.spec.templates[sid.to_u64()] = SpecTemplate {
+        name: pt_name,
+        orig_tmpl_id,
+        entry_ctx,
+        exit_ctx,
+        root_start: rs,
+        root_len: rl,
+    }
+    e.memo.insert(key, sid)
+    (sid, exit_ctx)
+}
+
+/// Analyze and specialize every registered template in `arena` starting from `Context.initial()`.
+pub fn analyze_and_specialize(arena: ParsedArena) -> SpecializedSet fails { Error } {
+    let e = Escaper {
+        spec: SpecializedSet {
+            templates: [],
+            entry_by_name: Map.new(),
+            nodes: [],
+            child_lists: [],
+            lit_bytes: [],
+        },
+        memo: Map.new(),
+        in_progress: [],
+        cur_tmpl_name: "",
+    }
+    let init_ctx: Context = Context.initial()
+    for i in 0u64..arena.templates.len() {
+        let tid: u32 = i.to_u32()
+        let name: str = arena.templates[i].name.clone()
+        e.cur_tmpl_name = name.clone()
+        let (sid, exit_ctx) = specialize_template(mut e, arena, tid, init_ctx, 1u32, 1u32)?
+        // Top-level template must not end inside an unclosed JS/CSS string/regexp/comment
+        if exit_ctx.state is .JsDquot | .JsSquot | .JsTmplLit | .JsRegexp | .JsBlockCmt | .CssDquot | .CssSquot | .CssBlockCmt {
+            fail make_err(.UnclosedJsToken, name, 1u32, 1u32, "template ends inside an unclosed JS or CSS token")
+        }
+        e.spec.entry_by_name.insert(name, sid)
+    }
+    e.spec
+}

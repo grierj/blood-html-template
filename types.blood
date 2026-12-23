@@ -1,0 +1,212 @@
+/// Core public types for `html.template`: context-sealed `Safe*` wrappers,
+/// zero-clone `Value` data model (with native `std.json.Value` bridge),
+/// custom function descriptors, and structured compile/render `Error`.
+namespace html.template
+
+// ---------------------------------------------------------------------------
+// Trusted context wrappers (exact `http.SafeHtml` companion API for easy merge)
+// ---------------------------------------------------------------------------
+
+/// HTML markup trusted to be emitted verbatim in HTML text / RCDATA contexts.
+/// Matches `http.SafeHtml` companion signatures (`as_str`, `into_str`, `raw_trusted`).
+@derive(Eq, Show)
+pub struct SafeHtml {
+    priv text: str
+}
+
+pub fn SafeHtml.as_str(v: SafeHtml) -> view str { v.text }
+pub fn SafeHtml.into_str(move v: SafeHtml) -> str { let SafeHtml { text } = v; text }
+pub fn SafeHtml.raw_trusted(move s: str) -> SafeHtml { SafeHtml { text: s } }
+
+/// Trusted HTML attribute fragment (e.g. `data-x="1"`), allowed in tag-space actions.
+@derive(Eq, Show)
+pub struct SafeAttr {
+    priv text: str
+}
+
+pub fn SafeAttr.as_str(v: SafeAttr) -> view str { v.text }
+pub fn SafeAttr.into_str(move v: SafeAttr) -> str { let SafeAttr { text } = v; text }
+pub fn SafeAttr.raw_trusted(move s: str) -> SafeAttr { SafeAttr { text: s } }
+
+/// Trusted CSS value or declaration fragment.
+@derive(Eq, Show)
+pub struct SafeCss {
+    priv text: str
+}
+
+pub fn SafeCss.as_str(v: SafeCss) -> view str { v.text }
+pub fn SafeCss.into_str(move v: SafeCss) -> str { let SafeCss { text } = v; text }
+pub fn SafeCss.raw_trusted(move s: str) -> SafeCss { SafeCss { text: s } }
+
+/// Trusted JavaScript expression fragment.
+@derive(Eq, Show)
+pub struct SafeJs {
+    priv text: str
+}
+
+pub fn SafeJs.as_str(v: SafeJs) -> view str { v.text }
+pub fn SafeJs.into_str(move v: SafeJs) -> str { let SafeJs { text } = v; text }
+pub fn SafeJs.raw_trusted(move s: str) -> SafeJs { SafeJs { text: s } }
+
+/// Trusted content inside a JavaScript string literal.
+@derive(Eq, Show)
+pub struct SafeJsStr {
+    priv text: str
+}
+
+pub fn SafeJsStr.as_str(v: SafeJsStr) -> view str { v.text }
+pub fn SafeJsStr.into_str(move v: SafeJsStr) -> str { let SafeJsStr { text } = v; text }
+pub fn SafeJsStr.raw_trusted(move s: str) -> SafeJsStr { SafeJsStr { text: s } }
+
+/// Trusted URL (bypasses URL scheme filtering in `PreQuery` positions).
+@derive(Eq, Show)
+pub struct SafeUrl {
+    priv text: str
+}
+
+pub fn SafeUrl.as_str(v: SafeUrl) -> view str { v.text }
+pub fn SafeUrl.into_str(move v: SafeUrl) -> str { let SafeUrl { text } = v; text }
+pub fn SafeUrl.raw_trusted(move s: str) -> SafeUrl { SafeUrl { text: s } }
+
+/// Trusted `srcset` / `imagesrcset` candidate list.
+@derive(Eq, Show)
+pub struct SafeSrcset {
+    priv text: str
+}
+
+pub fn SafeSrcset.as_str(v: SafeSrcset) -> view str { v.text }
+pub fn SafeSrcset.into_str(move v: SafeSrcset) -> str { let SafeSrcset { text } = v; text }
+pub fn SafeSrcset.raw_trusted(move s: str) -> SafeSrcset { SafeSrcset { text: s } }
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    Syntax
+    UnknownTemplate
+    UnknownFunc
+    UnknownVar
+    AmbiguousContext
+    UnsafeContext
+    UnclosedJsToken
+    UnsupportedSrcdoc
+    DynamicTagOrAttr
+    RecursionLimit
+    FuncError
+    Runtime
+}
+
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: ErrorKind
+    pub template: str
+    pub line: u32
+    pub col: u32
+    pub message: str
+}
+
+priv fn make_err(kind: ErrorKind, template: str, line: u32, col: u32, message: str) -> Error {
+    Error {
+        kind,
+        template: template.clone(),
+        line,
+        col,
+        message: message.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Data Model (`Value` + zero-copy `std.json.Value` bridge)
+// ---------------------------------------------------------------------------
+
+/// Template data value. Supports typed scalars, trusted `Safe*` wrappers,
+/// compact flat `Map` (ideal for typical view models), and zero-copy `Json(std.json.Value)`.
+pub enum Value {
+    Null
+    Bool { value: bool }
+    Int { value: i64 }
+    Uint { value: u64 }
+    Float { value: f64 }
+    Str { value: str }
+    Html { value: SafeHtml }
+    Attr { value: SafeAttr }
+    Css { value: SafeCss }
+    Js { value: SafeJs }
+    JsStr { value: SafeJsStr }
+    Url { value: SafeUrl }
+    Srcset { value: SafeSrcset }
+    Json { value: std.json.Value }
+    List { items: Vec<Value> }
+    Map { entries: Vec<(str, Value)> }
+}
+
+pub fn Value.null() -> Value { .Null }
+pub fn Value.bool(v: bool) -> Value { .Bool { value: v } }
+pub fn Value.int(v: i64) -> Value { .Int { value: v } }
+pub fn Value.uint(v: u64) -> Value { .Uint { value: v } }
+pub fn Value.float(v: f64) -> Value { .Float { value: v } }
+pub fn Value.str(move s: str) -> Value { .Str { value: s } }
+pub fn Value.html(move h: SafeHtml) -> Value { .Html { value: h } }
+pub fn Value.attr(move a: SafeAttr) -> Value { .Attr { value: a } }
+pub fn Value.css(move c: SafeCss) -> Value { .Css { value: c } }
+pub fn Value.js(move j: SafeJs) -> Value { .Js { value: j } }
+pub fn Value.js_str(move j: SafeJsStr) -> Value { .JsStr { value: j } }
+pub fn Value.url(move u: SafeUrl) -> Value { .Url { value: u } }
+pub fn Value.srcset(move s: SafeSrcset) -> Value { .Srcset { value: s } }
+pub fn Value.json(move j: std.json.Value) -> Value { .Json { value: j } }
+pub fn Value.list(move items: Vec<Value>) -> Value { .List { items } }
+pub fn Value.map(move entries: Vec<(str, Value)>) -> Value { .Map { entries } }
+
+/// Custom template function pointer (resolved to a `u16` index at `seal()`).
+@derive(Copy)
+pub enum Func {
+    Pure { f: fn([Value]) -> Value }
+    Fallible { f: fn([Value]) -> Result<Value, str> }
+}
+
+// ---------------------------------------------------------------------------
+// Escaping pipeline steps (determined statically at `seal()` time)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum EscStep {
+    None
+    HtmlText
+    HtmlAttr
+    HtmlAttrUnquoted
+    HtmlAttrFragment
+    Rcdata
+    UrlFilter
+    UrlNorm
+    UrlQuery
+    Srcset
+    JsValue
+    JsText
+    JsRegexp
+    CssValue
+    CssText
+    Drop
+}
+
+/// Up to 3 composed escaping passes per interpolated action (e.g., `[UrlFilter, CssText, HtmlAttr]`).
+@derive(Copy, Eq, Show)
+pub struct EscPipeline {
+    pub s0: EscStep = .None
+    pub s1: EscStep = .None
+    pub s2: EscStep = .None
+    pub standalone_unquoted: bool = false
+}
+
+priv fn esc_pipe1(a: EscStep) -> EscPipeline {
+    EscPipeline { s0: a, s1: .None, s2: .None, standalone_unquoted: false }
+}
+
+priv fn esc_pipe2(a: EscStep, b: EscStep) -> EscPipeline {
+    EscPipeline { s0: a, s1: b, s2: .None, standalone_unquoted: false }
+}
+
+priv fn esc_pipe3(a: EscStep, b: EscStep, c: EscStep) -> EscPipeline {
+    EscPipeline { s0: a, s1: b, s2: c, standalone_unquoted: false }
+}
