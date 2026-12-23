@@ -99,6 +99,8 @@ pub struct Context {
     pub state: State = .Text
     pub delim: Delim = .None
     pub url_part: UrlPart = .None
+    pub url_has_prefix: bool = false
+    pub url_after_action: bool = false
     pub js_ctx: JsCtx = .Regexp
     pub attr: AttrKind = .None
     pub elem: ElemKind = .None
@@ -114,29 +116,11 @@ pub struct Context {
 }
 
 pub fn Context.initial() -> Context {
-    Context {
-        state: .Text,
-        delim: .None,
-        url_part: .None,
-        js_ctx: .Regexp,
-        attr: .None,
-        elem: .None,
-        attr_nonempty: false,
-        just_saw_attr_action: false,
-        js_in_charclass: false,
-        js_tmpl_has_dollar: false,
-        js_tmpl_expr_open: false,
-        meta_is_refresh: false,
-        meta_is_content_type: false,
-        script_is_disallowed: false,
-        is_end_tag: false,
-    }
+    Context {}
 }
 
 priv fn Context.dead() -> Context {
-    let c = Context.initial()
-    c.state = .Dead
-    c
+    Context { state: .Dead }
 }
 
 // ---------------------------------------------------------------------------
@@ -234,7 +218,9 @@ priv fn classify_attr(elem: ElemKind, buf: [u8], s: u64, e: u64, meta_is_refresh
     if elem is .Meta && eq_ci(buf, s, e, "charset") { return .MetaCharset }
     if elem is .Meta && eq_ci(buf, s, e, "http-equiv") { return .MetaHttpEquiv }
     if elem is .Meta && meta_is_refresh && eq_ci(buf, s, e, "content") { return .MetaRefresh }
-    if elem is .Meta && meta_is_ct && eq_ci(buf, s, e, "content") { return .MetaContentType }
+    // Until the entire tag is known, `content` may become a refresh URL or a
+    // content-type directive regardless of attribute order or entity spelling.
+    if elem is .Meta && eq_ci(buf, s, e, "content") { return .MetaContentType }
     if eq_ci(buf, s, e, "style") { return .Style }
     if eq_ci(buf, s, e, "srcset") || eq_ci(buf, s, e, "imagesrcset") { return .Srcset }
     // `on*` event handler attributes
@@ -306,8 +292,16 @@ priv fn attr_delim_ended(delim: Delim, b: u8) -> bool {
     }
 }
 
+// Prefix and action history belong to one URL, even within a single CSS declaration.
+priv fn reset_url(mut ctx: Context, part: UrlPart) {
+    ctx.url_part = part
+    ctx.url_has_prefix = false
+    ctx.url_after_action = false
+}
+
 priv fn enter_attr_value_state(mut ctx: Context) {
     ctx.attr_nonempty = false
+    reset_url(mut ctx, .None)
     ctx.just_saw_attr_action = false
     ctx.js_in_charclass = false
     ctx.js_tmpl_has_dollar = false
@@ -336,7 +330,7 @@ priv fn enter_attr_value_state(mut ctx: Context) {
 
 priv fn leave_attr_to_tag(mut ctx: Context, ended_by_gt: bool) {
     ctx.delim = .None
-    ctx.url_part = .None
+    reset_url(mut ctx, .None)
     ctx.attr = .None
     ctx.attr_nonempty = false
     ctx.just_saw_attr_action = false
@@ -354,7 +348,7 @@ priv fn enter_after_tag_close(mut ctx: Context) {
     let el: ElemKind = ctx.elem
     let is_end: bool = ctx.is_end_tag
     ctx.delim = .None
-    ctx.url_part = .None
+    reset_url(mut ctx, .None)
     ctx.attr = .None
     ctx.attr_nonempty = false
     ctx.just_saw_attr_action = false
@@ -411,7 +405,7 @@ priv fn transition_static_text(
     let i: u64 = 0u64
 
     while i < n {
-        let b: u8 = sb[i]
+        let b = sb[i]
         if b == 0u8 {
             fail make_err(.UnsafeContext, tmpl_name, line, col, "literal NUL byte in template source is not allowed")
         }
@@ -480,6 +474,22 @@ priv fn transition_static_text(
             }
         }
 
+        // A JS or CSS escape cannot consume an HTML delimiter or the first
+        // character of a following interpolation.
+        if b == '\\' && (i + 1 == n || attr_delim_ended(ctx.delim, sb[i + 1])
+            || (ctx.elem is .Script && is_close_tag_at(sb, i + 1, "script"))
+            || (ctx.elem is .Style && is_close_tag_at(sb, i + 1, "style"))) {
+            match ctx.state {
+                .JsDquot | .JsSquot | .JsTmplLit | .JsRegexp => {
+                    fail make_err(.UnclosedJsToken, tmpl_name, line, col, "incomplete JavaScript escape")
+                },
+                .CssDquot | .CssSquot | .CssDqUrl | .CssSqUrl => {
+                    fail make_err(.UnsafeContext, tmpl_name, line, col, "incomplete CSS escape")
+                },
+                _ => (),
+            }
+        }
+
         match ctx.state {
             .Text => {
                 if b == '<' {
@@ -494,7 +504,7 @@ priv fn transition_static_text(
                         let start: u64 = i
                         while i < n && sb[i] != '>' { i += 1u64 }
                         if i < n { i += 1u64 }
-                        for k in start..i { out_lit.push(sb[k]) }
+                        out_lit.push_bytes(sb[start..i])
                         continue
                     }
                     if i + 1u64 < n && sb[i + 1u64] == '/' {
@@ -579,9 +589,8 @@ priv fn transition_static_text(
                 }
             },
             .TagName => {
-                while i < n && is_tag_name_byte(sb[i]) {
-                    out_lit.push(sb[i])
-                    i += 1u64
+                if is_tag_name_byte(b) {
+                    fail make_err(.UnsafeContext, tmpl_name, line, col, "HTML tag name split across template text chunks is not supported")
                 }
                 if i < n {
                     if sb[i] == '>' {
@@ -607,18 +616,8 @@ priv fn transition_static_text(
                     i += 1u64
                 } else if b == '/' {
                     out_lit.push('/')
-                    // Self-closing `<script .../>` or `<meta .../>`
-                    if i + 1u64 < n && sb[i + 1u64] == '>' {
-                        out_lit.push('>')
-                        ctx.elem = .None
-                        ctx.is_end_tag = false
-                        ctx.meta_is_refresh = false
-                        ctx.just_saw_attr_action = false
-                        ctx.state = .Text
-                        i += 2u64
-                    } else {
-                        i += 1u64
-                    }
+                    // In HTML a trailing slash does not close script, style or RCDATA elements.
+                    i += 1
                 } else if is_html_space(b) {
                     out_lit.push(b)
                     i += 1u64
@@ -666,8 +665,7 @@ priv fn transition_static_text(
             },
             .AttrName => {
                 if is_attr_name_byte(b) {
-                    out_lit.push(b)
-                    i += 1u64
+                    fail make_err(.UnsafeContext, tmpl_name, line, col, "HTML attribute name split across template text chunks is not supported")
                 } else if b == '=' {
                     out_lit.push('=')
                     ctx.state = .BeforeValue
@@ -751,6 +749,10 @@ priv fn transition_static_text(
                 i += 1u64
             },
             .Url => {
+                if ctx.url_part is .PreQuery && ctx.url_after_action && (b == ':' || b == '&') {
+                    fail make_err(.UnsafeContext, tmpl_name, line, col, "URL scheme may be completed after an action")
+                }
+                if ctx.url_part is .PreQuery && !is_html_space(b) { ctx.url_has_prefix = true }
                 if b == '?' || b == '#' {
                     ctx.url_part = .QueryOrFrag
                 } else if b == '/' && (ctx.url_part is .PreQuery) {
@@ -764,7 +766,14 @@ priv fn transition_static_text(
             },
             .Srcset => {
                 if b == ',' {
-                    ctx.url_part = .PreQuery
+                    reset_url(mut ctx, .PreQuery)
+                } else if ctx.url_part is .PreQuery {
+                    if ctx.url_after_action && (b == ':' || b == '&') {
+                        fail make_err(.UnsafeContext, tmpl_name, line, col, "srcset URL scheme may be completed after an action")
+                    }
+                    if !is_html_space(b) { ctx.url_has_prefix = true }
+                    if b == '/' { ctx.url_part = .Unknown }
+                    if b == '?' || b == '#' { ctx.url_part = .QueryOrFrag }
                 }
                 out_lit.push(b)
                 i += 1u64
@@ -883,9 +892,10 @@ priv fn transition_static_text(
                     ctx.js_tmpl_has_dollar = true
                     i += 1u64
                 } else if b == '{' && ctx.js_tmpl_has_dollar {
-                    ctx.js_tmpl_has_dollar = false
-                    ctx.js_tmpl_expr_open = true
-                    i += 1u64
+                    // JavaScript expressions can nest objects, braces, strings and
+                    // template literals. Treating the first `}` as their end can
+                    // select JsText for code and allow expression injection.
+                    fail make_err(.UnsafeContext, tmpl_name, line, col, "JavaScript template expressions are not supported")
                 } else if b == '}' && ctx.js_tmpl_expr_open {
                     ctx.js_tmpl_expr_open = false
                     ctx.js_tmpl_has_dollar = false
@@ -999,13 +1009,17 @@ priv fn transition_static_text(
                 }
             },
             .CssDqUrl => {
+                if ctx.url_part is .PreQuery && ctx.url_after_action && (b == ':' || b == '&' || b == '\\') {
+                    fail make_err(.UnsafeContext, tmpl_name, line, col, "CSS URL scheme may be completed after an action")
+                }
+                if ctx.url_part is .PreQuery && !is_html_space(b) && b != '"' { ctx.url_has_prefix = true }
                 out_lit.push(b)
                 if b == '\\' && i + 1u64 < n {
                     out_lit.push(sb[i + 1u64])
                     i += 2u64
                 } else if b == '"' {
                     ctx.state = .Css
-                    ctx.url_part = .None
+                    reset_url(mut ctx, .None)
                     i += 1u64
                 } else if b == '?' || b == '#' {
                     ctx.url_part = .QueryOrFrag
@@ -1018,13 +1032,17 @@ priv fn transition_static_text(
                 }
             },
             .CssSqUrl => {
+                if ctx.url_part is .PreQuery && ctx.url_after_action && (b == ':' || b == '&' || b == '\\') {
+                    fail make_err(.UnsafeContext, tmpl_name, line, col, "CSS URL scheme may be completed after an action")
+                }
+                if ctx.url_part is .PreQuery && !is_html_space(b) && b != '\'' { ctx.url_has_prefix = true }
                 out_lit.push(b)
                 if b == '\\' && i + 1u64 < n {
                     out_lit.push(sb[i + 1u64])
                     i += 2u64
                 } else if b == '\'' {
                     ctx.state = .Css
-                    ctx.url_part = .None
+                    reset_url(mut ctx, .None)
                     i += 1u64
                 } else if b == '?' || b == '#' {
                     ctx.url_part = .QueryOrFrag
@@ -1037,10 +1055,14 @@ priv fn transition_static_text(
                 }
             },
             .CssUrl => {
+                if ctx.url_part is .PreQuery && ctx.url_after_action && (b == ':' || b == '&' || b == '\\') {
+                    fail make_err(.UnsafeContext, tmpl_name, line, col, "CSS URL scheme may be completed after an action")
+                }
+                if ctx.url_part is .PreQuery && !is_html_space(b) && b != ')' { ctx.url_has_prefix = true }
                 out_lit.push(b)
                 if b == ')' {
                     ctx.state = .Css
-                    ctx.url_part = .None
+                    reset_url(mut ctx, .None)
                     i += 1u64
                 } else if b == '?' || b == '#' {
                     ctx.url_part = .QueryOrFrag
@@ -1135,7 +1157,7 @@ priv fn escape_action_ctx(ctx_in: Context, tmpl_name: str, line: u32, col: u32) 
         fail make_err(.UnsafeContext, tmpl_name, line, col, "dynamic `<meta http-equiv=...>` attribute is not allowed")
     }
     if ctx.attr is .MetaContentType {
-        fail make_err(.UnsafeContext, tmpl_name, line, col, "dynamic `<meta http-equiv=\"content-type\" content=...>` is not allowed")
+        fail make_err(.UnsafeContext, tmpl_name, line, col, "dynamic meta content requires a preceding http-equiv=\"refresh\" and a literal url= prefix")
     }
     if ctx.attr is .MetaRefresh && (ctx.state is .Attr) {
         fail make_err(.UnsafeContext, tmpl_name, line, col, "action inside `<meta http-equiv=\"refresh\" content=...>` before `url=` is not allowed")
@@ -1163,14 +1185,30 @@ priv fn escape_action_ctx(ctx_in: Context, tmpl_name: str, line: u32, col: u32) 
             p
         },
         .Url => {
+            if ctx.url_part is .PreQuery && ctx.url_has_prefix {
+                fail make_err(.UnsafeContext, tmpl_name, line, col, "action inside a partial URL scheme is not allowed")
+            }
             let ustep: EscStep = match ctx.url_part {
                 .PreQuery => .UrlFilter,
                 .QueryOrFrag => .UrlQuery,
                 .Unknown | .None => .UrlNorm,
             }
+            if ctx.url_part is .PreQuery {
+                ctx.url_has_prefix = true
+                ctx.url_after_action = true
+            }
             compose_with_delim(ustep, .None, ctx.delim, standalone_unq)
         },
-        .Srcset => compose_with_delim(.Srcset, .None, ctx.delim, standalone_unq),
+        .Srcset => {
+            if ctx.url_part is .PreQuery && ctx.url_has_prefix {
+                fail make_err(.UnsafeContext, tmpl_name, line, col, "action inside a partial srcset URL scheme is not allowed")
+            }
+            if ctx.url_part is .PreQuery {
+                ctx.url_has_prefix = true
+                ctx.url_after_action = true
+            }
+            compose_with_delim(.Srcset, .None, ctx.delim, standalone_unq)
+        },
         .Js => {
             ctx.js_ctx = .DivOp
             compose_with_delim(.JsValue, .None, ctx.delim, standalone_unq)
@@ -1186,10 +1224,17 @@ priv fn escape_action_ctx(ctx_in: Context, tmpl_name: str, line: u32, col: u32) 
         .Css => compose_with_delim(.CssValue, .None, ctx.delim, standalone_unq),
         .CssDquot | .CssSquot => compose_with_delim(.CssText, .None, ctx.delim, standalone_unq),
         .CssDqUrl | .CssSqUrl | .CssUrl => {
+            if ctx.url_part is .PreQuery && ctx.url_has_prefix {
+                fail make_err(.UnsafeContext, tmpl_name, line, col, "action inside a partial CSS URL scheme is not allowed")
+            }
             let ustep: EscStep = match ctx.url_part {
                 .PreQuery => .UrlFilter,
                 .QueryOrFrag => .UrlQuery,
                 .Unknown | .None => .UrlNorm,
+            }
+            if ctx.url_part is .PreQuery {
+                ctx.url_has_prefix = true
+                ctx.url_after_action = true
             }
             compose_with_delim(ustep, .CssText, ctx.delim, standalone_unq)
         },
@@ -1258,6 +1303,8 @@ priv fn join_contexts(a: Context, b: Context, tmpl_name: str, line: u32, col: u3
         state: joined_state,
         delim: a.delim,
         url_part: up,
+        url_has_prefix: a.url_has_prefix || b.url_has_prefix,
+        url_after_action: a.url_after_action || b.url_after_action,
         js_ctx: jc,
         attr: joined_attr,
         elem: a.elem,
@@ -1296,12 +1343,6 @@ priv fn Escaper.add_spec_list(mut e: Escaper, items: [u32]) -> (u32, u32) {
     (start, items.len().to_u32())
 }
 
-priv fn Escaper.push_lit(mut e: Escaper, bytes: [u8]) -> (u32, u32) {
-    let start: u32 = e.spec.lit_bytes.len().to_u32()
-    for i in 0u64..bytes.len() { e.spec.lit_bytes.push(bytes[i]) }
-    (start, bytes.len().to_u32())
-}
-
 priv fn escape_list(
     mut e: Escaper,
     arena: ParsedArena,
@@ -1313,7 +1354,6 @@ priv fn escape_list(
 ) -> (Vec<u32>, Context) fails { Error } {
     let ctx: Context = ctx_in
     let out: Vec<u32> = []
-    let tmp_lit: Vec<u8> = []
 
     for idx in 0u32..list_len {
         let node_id: u32 = arena.child_lists[(list_start + idx).to_u64()]
@@ -1326,12 +1366,12 @@ priv fn escape_list(
 
         match node.kind {
             .Text { str_idx } => {
-                tmp_lit.clear()
-                let s: str = arena.strings[str_idx.to_u64()].clone()
-                ctx = transition_static_text(ctx, s, e.cur_tmpl_name, node.line, node.col, mut tmp_lit)?
-                if tmp_lit.len() > 0u64 {
-                    let (ls, ll) = e.push_lit(tmp_lit.view_of())
-                    out.push(e.add_spec_node(SpecNode { kind: .Lit { start: ls, len: ll }, line: node.line, col: node.col }))
+                let start = e.spec.lit_bytes.len()
+                ctx = transition_static_text(ctx, arena.strings[str_idx.to_u64()], e.cur_tmpl_name, node.line, node.col, mut e.spec.lit_bytes)?
+                let len = e.spec.lit_bytes.len() - start
+                if len > 0 {
+                    let kind = SpecNodeKind.Lit { start: start.to_u32(), len: len.to_u32() }
+                    out.push(e.add_spec_node(SpecNode { kind, line: node.line, col: node.col }))
                 }
             },
             .Action { pipe_idx } => {

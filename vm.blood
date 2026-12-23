@@ -46,7 +46,10 @@ priv fn path_step(p: PathSlot, spill: [u32], d: u8) -> u32 {
     }
 }
 
-priv fn path_push(p: PathSlot, mut spill: Vec<u32>, child_idx: u32) -> PathSlot {
+priv fn path_push(p: PathSlot, mut spill: Vec<u32>, child_idx: u32) -> PathSlot fails { Error } {
+    if p.depth == std.u8.MAX {
+        fail make_err(.RecursionLimit, "", 0, 0, "field path exceeds 255 levels")
+    }
     let out: PathSlot = p
     match p.depth {
         0u8 => { out.p0 = child_idx; out.depth = 1u8 },
@@ -67,21 +70,6 @@ priv fn path_push(p: PathSlot, mut spill: Vec<u32>, child_idx: u32) -> PathSlot 
     out
 }
 
-priv fn path_set_last(mut p: PathSlot, mut spill: Vec<u32>, child_idx: u32) {
-    match p.depth {
-        1u8 => { p.p0 = child_idx },
-        2u8 => { p.p1 = child_idx },
-        3u8 => { p.p2 = child_idx },
-        4u8 => { p.p3 = child_idx },
-        _ => {
-            if p.depth > 4u8 {
-                let idx: u64 = p.spill_off.to_u64() + (p.depth - 5u8).to_u64()
-                spill[idx] = child_idx
-            }
-        },
-    }
-}
-
 @derive(Copy)
 pub enum Slot {
     Null
@@ -93,8 +81,9 @@ pub enum Slot {
     Path { path: PathSlot }
 }
 
+@derive(Copy)
 priv struct RangeFrame {
-    pub elem_path: PathSlot
+    pub dot_stack_len: u64
     pub container_path: PathSlot
     pub kind: u8          // 1 = list, 2 = map
     pub idx: u64
@@ -103,10 +92,10 @@ priv struct RangeFrame {
     pub val_var: u16
 }
 
-@derive(Copy)
 priv struct CallFrame {
     pub return_pc: u32
     pub saved_dot: Slot
+    pub saved_root: Slot
     pub saved_var_base: u32
     pub saved_var_len: u32
     pub saved_range_base: u32
@@ -131,17 +120,17 @@ pub struct RenderScratch {
 
 pub fn RenderScratch.new() -> RenderScratch {
     RenderScratch {
-        stack: Vec.with_capacity<Slot>(32u64),
-        dot_stack: Vec.with_capacity<Slot>(16u64),
-        vars: Vec.with_capacity<Slot>(32u64),
-        ranges: Vec.with_capacity<RangeFrame>(8u64),
-        calls: Vec.with_capacity<CallFrame>(8u64),
-        temps: Vec.with_capacity<Value>(16u64),
-        path_spill: Vec.with_capacity<u32>(16u64),
-        pic_hints: Vec.with_capacity<u16>(64u64),
-        esc_scratch: std.bytes.Bytes.with_capacity(256u64),
-        esc_scratch2: std.bytes.Bytes.with_capacity(256u64),
-        call_args: Vec.with_capacity<Value>(8u64),
+        stack: [],
+        dot_stack: [],
+        vars: [],
+        ranges: [],
+        calls: [],
+        temps: [],
+        path_spill: [],
+        pic_hints: [],
+        esc_scratch: std.bytes.Bytes.new(),
+        esc_scratch2: std.bytes.Bytes.new(),
+        call_args: [],
     }
 }
 
@@ -169,6 +158,18 @@ priv fn RenderScratch.push_temp(mut s: RenderScratch, move v: Value) -> Slot {
     let idx: u32 = s.temps.len().to_u32()
     s.temps.push(v)
     .Path { path: path_of_temp(idx) }
+}
+
+priv fn RenderScratch.push_result(mut scratch: RenderScratch, move rval: Value) {
+    let rslot: Slot = match rval {
+        .Null => .Null,
+        .Bool { value } => .Bool { value },
+        .Int { value } => .Int { value },
+        .Uint { value } => .Uint { value },
+        .Float { value } => .Float { value },
+        _ => scratch.push_temp(move rval),
+    }
+    scratch.stack.push(rslot)
 }
 
 // ---------------------------------------------------------------------------
@@ -237,7 +238,7 @@ priv fn emit_at_depth_json(
             }
         },
         _ => {
-            if esc.standalone_unquoted { out.push_str(SENTINEL_UNSAFE) }
+            emit_missing(mut out, esc)
         },
     }
 }
@@ -271,104 +272,7 @@ priv fn emit_at_depth_val(
         },
         .Json { value } => emit_at_depth_json(value, path, spill, d, mut out, mut sb, mut sb2, esc, extra),
         _ => {
-            if esc.standalone_unquoted { out.push_str(SENTINEL_UNSAFE) }
-        },
-    }
-}
-
-/// Fused single-descent lookup + PIC + escape + emit for `{{ .Field }}`!
-priv fn emit_field1_at_depth_json(
-    cur: std.json.Value,
-    path: PathSlot,
-    spill: [u32],
-    d: u8,
-    field: str,
-    mut pic: u16,
-    mut out: std.bytes.Bytes,
-    mut sb: std.bytes.Bytes,
-    mut sb2: std.bytes.Bytes,
-    esc: EscPipeline,
-    extra: [str],
-) {
-    if d == path.depth {
-        match cur {
-            .Object { keys, values } => {
-                match find_json_field(keys, field, mut pic) {
-                    .Some(fi) => emit_json_with_pipeline(mut out, mut sb, mut sb2, esc, values.get(fi.to_u64()), extra),
-                    .None => {
-                        if esc.standalone_unquoted { out.push_str(SENTINEL_UNSAFE) }
-                    },
-                }
-            },
-            _ => {
-                if esc.standalone_unquoted { out.push_str(SENTINEL_UNSAFE) }
-            },
-        }
-        return
-    }
-    let idx: u64 = path_step(path, spill, d).to_u64()
-    match cur {
-        .List { items } => {
-            if idx < items.len() {
-                emit_field1_at_depth_json(items.get(idx), path, spill, d + 1u8, field, mut pic, mut out, mut sb, mut sb2, esc, extra)
-            }
-        },
-        .Object { keys: _, values } => {
-            if idx < values.len() {
-                emit_field1_at_depth_json(values.get(idx), path, spill, d + 1u8, field, mut pic, mut out, mut sb, mut sb2, esc, extra)
-            }
-        },
-        _ => {
-            if esc.standalone_unquoted { out.push_str(SENTINEL_UNSAFE) }
-        },
-    }
-}
-
-priv fn emit_field1_at_depth_val(
-    cur: Value,
-    path: PathSlot,
-    spill: [u32],
-    d: u8,
-    field: str,
-    mut pic: u16,
-    mut out: std.bytes.Bytes,
-    mut sb: std.bytes.Bytes,
-    mut sb2: std.bytes.Bytes,
-    esc: EscPipeline,
-    extra: [str],
-) {
-    if d == path.depth {
-        match cur {
-            .Map { entries } => {
-                match find_map_field(entries.view_of(), field, mut pic) {
-                    .Some(fi) => emit_value_with_pipeline(mut out, mut sb, mut sb2, esc, entries[fi.to_u64()].1, extra),
-                    .None => {
-                        if esc.standalone_unquoted { out.push_str(SENTINEL_UNSAFE) }
-                    },
-                }
-            },
-            .Json { value } => emit_field1_at_depth_json(value, path, spill, d, field, mut pic, mut out, mut sb, mut sb2, esc, extra),
-            _ => {
-                if esc.standalone_unquoted { out.push_str(SENTINEL_UNSAFE) }
-            },
-        }
-        return
-    }
-    let idx: u64 = path_step(path, spill, d).to_u64()
-    match cur {
-        .List { items } => {
-            if idx < items.len() {
-                emit_field1_at_depth_val(items[idx], path, spill, d + 1u8, field, mut pic, mut out, mut sb, mut sb2, esc, extra)
-            }
-        },
-        .Map { entries } => {
-            if idx < entries.len() {
-                emit_field1_at_depth_val(entries[idx].1, path, spill, d + 1u8, field, mut pic, mut out, mut sb, mut sb2, esc, extra)
-            }
-        },
-        .Json { value } => emit_field1_at_depth_json(value, path, spill, d, field, mut pic, mut out, mut sb, mut sb2, esc, extra),
-        _ => {
-            if esc.standalone_unquoted { out.push_str(SENTINEL_UNSAFE) }
+            emit_missing(mut out, esc)
         },
     }
 }
@@ -432,7 +336,13 @@ priv fn is_truthy_json(v: std.json.Value) -> bool {
         .Null => false,
         .Bool { value } => value,
         .Number { value } => {
-            value.text != "0" && value.text != "0.0" && value.text != "-0" && value.text != "-0.0"
+            // The exponent cannot change whether the significand is zero.
+            let digits: [u8] = value.text
+            for b in digits {
+                if b == 'e' || b == 'E' { break }
+                if b >= '1' && b <= '9' { return true }
+            }
+            false
         },
         .Str { value } => !value.is_empty(),
         .List { items } => items.len() > 0u64,
@@ -482,9 +392,12 @@ priv fn truthy_at_depth_val(cur: Value, path: PathSlot, spill: [u32], d: u8) -> 
     }
 }
 
-priv fn range_info_at_depth_json(cur: std.json.Value, path: PathSlot, spill: [u32], d: u8) -> (u8, u64) {
+// Return the range kind and the length for both range and len. Strings have
+// a byte length but cannot be iterated by range (kind zero).
+priv fn collection_at_depth_json(cur: std.json.Value, path: PathSlot, spill: [u32], d: u8) -> (u8, u64) {
     if d == path.depth {
         return match cur {
+            .Str { value } => (0u8, value.len()),
             .List { items } => (1u8, items.len()),
             .Object { keys, values: _ } => (2u8, keys.len()),
             _ => (0u8, 0u64),
@@ -492,27 +405,52 @@ priv fn range_info_at_depth_json(cur: std.json.Value, path: PathSlot, spill: [u3
     }
     let idx: u64 = path_step(path, spill, d).to_u64()
     match cur {
-        .List { items } => if idx < items.len() { range_info_at_depth_json(items.get(idx), path, spill, d + 1u8) } else { (0u8, 0u64) },
-        .Object { keys: _, values } => if idx < values.len() { range_info_at_depth_json(values.get(idx), path, spill, d + 1u8) } else { (0u8, 0u64) },
+        .List { items } => if idx < items.len() { collection_at_depth_json(items.get(idx), path, spill, d + 1u8) } else { (0u8, 0u64) },
+        .Object { keys: _, values } => if idx < values.len() { collection_at_depth_json(values.get(idx), path, spill, d + 1u8) } else { (0u8, 0u64) },
         _ => (0u8, 0u64),
     }
 }
 
-priv fn range_info_at_depth_val(cur: Value, path: PathSlot, spill: [u32], d: u8) -> (u8, u64) {
+priv fn collection_at_depth_val(cur: Value, path: PathSlot, spill: [u32], d: u8) -> (u8, u64) {
     if d == path.depth {
         return match cur {
+            .Str { value } => (0u8, value.len()),
             .List { items } => (1u8, items.len()),
             .Map { entries } => (2u8, entries.len()),
-            .Json { value } => range_info_at_depth_json(value, path, spill, d),
+            .Json { value } => collection_at_depth_json(value, path, spill, d),
             _ => (0u8, 0u64),
         }
     }
     let idx: u64 = path_step(path, spill, d).to_u64()
     match cur {
-        .List { items } => if idx < items.len() { range_info_at_depth_val(items[idx], path, spill, d + 1u8) } else { (0u8, 0u64) },
-        .Map { entries } => if idx < entries.len() { range_info_at_depth_val(entries[idx].1, path, spill, d + 1u8) } else { (0u8, 0u64) },
-        .Json { value } => range_info_at_depth_json(value, path, spill, d),
+        .List { items } => if idx < items.len() { collection_at_depth_val(items[idx], path, spill, d + 1u8) } else { (0u8, 0u64) },
+        .Map { entries } => if idx < entries.len() { collection_at_depth_val(entries[idx].1, path, spill, d + 1u8) } else { (0u8, 0u64) },
+        .Json { value } => collection_at_depth_json(value, path, spill, d),
         _ => (0u8, 0u64),
+    }
+}
+
+priv fn slot_collection(
+    slot: Slot,
+    sealed: Sealed,
+    is_json: bool,
+    root_val: Value,
+    root_json: std.json.Value,
+    scratch: RenderScratch,
+) -> (u8, u64) {
+    let spill = scratch.path_spill.view_of()
+    match slot {
+        .ConstStr { idx } => (0, sealed.const_strs[idx.to_u64()].len()),
+        .Path { path } => {
+            if path.temp_idx != NO_TEMP {
+                collection_at_depth_val(scratch.temps[path.temp_idx.to_u64()], path, spill, 0)
+            } else if is_json {
+                collection_at_depth_json(root_json, path, spill, 0)
+            } else {
+                collection_at_depth_val(root_val, path, spill, 0)
+            }
+        },
+        _ => (0, 0),
     }
 }
 
@@ -555,13 +493,13 @@ priv fn materialize_at_depth_json(cur: std.json.Value, path: PathSlot, spill: [u
             .Bool { value } => .Bool { value },
             .Str { value } => .Str { value: value.clone() },
             .Number { value } => {
-                let pi: Option<i64> = try std.num.parse_i64(value.text)
-                match pi {
-                    .Some(iv) => .Int { value: iv },
-                    .None => match (try std.num.parse_f64(value.text)) {
-                        .Ok(fv) => .Float { value: fv },
-                        .Err(_) => .Str { value: value.text.clone() },
-                    },
+                let signed: Option<i64> = try std.num.parse_i64(value.text)
+                if signed is .Some(n) { return .Int { value: n } }
+                let unsigned: Option<u64> = try std.num.parse_u64(value.text)
+                if unsigned is .Some(n) { return .Uint { value: n } }
+                match (try std.num.parse_f64(value.text)) {
+                    .Ok(fv) => .Float { value: fv },
+                    .Err(_) => .Str { value: value.text.clone() },
                 }
             },
             _ => .Json { value: cur.clone() },
@@ -602,37 +540,11 @@ priv fn slot_emit(
 ) {
     let extra = sealed.extra_schemes.view_of()
     match slot {
-        .Null => {
-            if esc.standalone_unquoted { out.push_str(SENTINEL_UNSAFE) }
-        },
-        .Bool { value } => {
-            let txt: str = if value { "true" } else { "false" }
-            if esc.s0 is .HtmlText || esc.s0 is .HtmlAttr || esc.s0 is .HtmlAttrUnquoted || esc.s0 is .Rcdata {
-                out.push_str(txt)
-            } else {
-                emit_str_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, txt, extra)
-            }
-        },
-        .Int { value } => {
-            if esc.s0 is .HtmlText || esc.s0 is .HtmlAttr || esc.s0 is .HtmlAttrUnquoted || esc.s0 is .Rcdata || esc.s0 is .CssValue || esc.s0 is .JsValue {
-                out.push_i64(value)
-            } else {
-                scratch.esc_scratch2.clear()
-                scratch.esc_scratch2.push_i64(value)
-                emit_value_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, .Int { value }, extra)
-            }
-        },
-        .Uint { value } => {
-            if esc.s0 is .HtmlText || esc.s0 is .HtmlAttr || esc.s0 is .HtmlAttrUnquoted || esc.s0 is .Rcdata || esc.s0 is .CssValue || esc.s0 is .JsValue {
-                out.push_u64(value)
-            } else {
-                emit_value_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, .Uint { value }, extra)
-            }
-        },
-        .Float { value } => {
-            let txt: str = std.text.show(value)
-            emit_str_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, txt, extra)
-        },
+        .Null => emit_missing(mut out, esc),
+        .Bool { value } => emit_value_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, .Bool { value }, extra),
+        .Int { value } => emit_value_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, .Int { value }, extra),
+        .Uint { value } => emit_value_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, .Uint { value }, extra),
+        .Float { value } => emit_value_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, .Float { value }, extra),
         .ConstStr { idx } => {
             emit_str_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, sealed.const_strs[idx.to_u64()], extra)
         },
@@ -652,29 +564,31 @@ priv fn slot_field1(
     slot: Slot,
     field: str,
     pic_id: u16,
+    strict: bool,
+    template: str,
     is_json: bool,
     root_val: Value,
     root_json: std.json.Value,
     mut scratch: RenderScratch,
-) -> Slot {
-    match slot {
-        .Path { path } => {
-            let pic: u16 = scratch.pic_hints[pic_id.to_u64()]
-            let found: Option<u32> = if path.temp_idx != NO_TEMP {
-                find_field_at_depth_val(scratch.temps[path.temp_idx.to_u64()], path, scratch.path_spill.view_of(), 0u8, field, mut pic)
-            } else if is_json {
-                find_field_at_depth_json(root_json, path, scratch.path_spill.view_of(), 0u8, field, mut pic)
-            } else {
-                find_field_at_depth_val(root_val, path, scratch.path_spill.view_of(), 0u8, field, mut pic)
-            }
-            scratch.pic_hints[pic_id.to_u64()] = pic
-            match found {
-                .Some(child_idx) => .Path { path: path_push(path, mut scratch.path_spill, child_idx) },
-                .None => .Null,
-            }
-        },
-        _ => .Null,
+) -> Slot fails { Error } {
+    if slot is .Path { path } {
+        let pic: u16 = scratch.pic_hints[pic_id.to_u64()]
+        let found: Option<u32> = if path.temp_idx != NO_TEMP {
+            find_field_at_depth_val(scratch.temps[path.temp_idx.to_u64()], path, scratch.path_spill.view_of(), 0u8, field, mut pic)
+        } else if is_json {
+            find_field_at_depth_json(root_json, path, scratch.path_spill.view_of(), 0u8, field, mut pic)
+        } else {
+            find_field_at_depth_val(root_val, path, scratch.path_spill.view_of(), 0u8, field, mut pic)
+        }
+        scratch.pic_hints[pic_id.to_u64()] = pic
+        if found is .Some(child_idx) {
+            return .Path { path: path_push(path, mut scratch.path_spill, child_idx)? }
+        }
     }
+    if strict {
+        fail make_err(.UnknownVar, template, 0, 0, "missing field \".$field\" in strict mode")
+    }
+    .Null
 }
 
 priv fn slot_truthy(
@@ -753,12 +667,12 @@ pub fn value_to_plain_str(v: Value) -> str {
         .Json { value } => {
             let b = std.bytes.Bytes.new()
             escape_js_json_into(mut b, value)
-            b.to_str() ?? ""
+            b.into_str() ?? ""
         },
         .List { .. } | .Map { .. } => {
             let b = std.bytes.Bytes.new()
             escape_js_val_into(mut b, v)
-            b.to_str() ?? ""
+            b.into_str() ?? ""
         },
     }
 }
@@ -794,6 +708,12 @@ priv fn val_cmp(a: Value, b: Value) -> Option<i32> {
     match (a, b) {
         (.Int { value: x }, .Int { value: y }) => .Some(if x < y { -1i32 } else if x > y { 1i32 } else { 0i32 }),
         (.Uint { value: x }, .Uint { value: y }) => .Some(if x < y { -1i32 } else if x > y { 1i32 } else { 0i32 }),
+        (.Int { value: x }, .Uint { value: y }) => {
+            .Some(if x < 0 || x.to_u64() < y { -1 } else if x.to_u64() > y { 1 } else { 0 })
+        },
+        (.Uint { value: x }, .Int { value: y }) => {
+            .Some(if y < 0 || x > y.to_u64() { 1 } else if x < y.to_u64() { -1 } else { 0 })
+        },
         (.Str { value: x }, .Str { value: y }) => {
             if x == y { .Some(0i32) } else if x < y { .Some(-1i32) } else { .Some(1i32) }
         },
@@ -821,7 +741,7 @@ priv fn val_len(v: Value) -> i64 {
     }
 }
 
-priv fn format_printf(fmt: str, args: [Value]) -> str {
+priv fn format_printf(fmt: str, args: [Value], tmpl_name: str, limit: u64) -> str fails { Error } {
     let out = std.bytes.Bytes.with_capacity(fmt.len() + 32u64)
     let sb: [u8] = fmt
     let n: u64 = sb.len()
@@ -839,7 +759,7 @@ priv fn format_printf(fmt: str, args: [Value]) -> str {
             continue
         }
         i += 1u64
-        // Skip optional flags/width/precision (`-`, `+`, `0`, digits, `.digits`)
+        // Check width before allocating any padding, including for dynamic formats.
         let zero_pad: bool = false
         let width: u64 = 0u64
         if i < n && sb[i] == '0' {
@@ -847,7 +767,11 @@ priv fn format_printf(fmt: str, args: [Value]) -> str {
             i += 1u64
         }
         while i < n && sb[i] >= '0' && sb[i] <= '9' {
-            width = width * 10u64 + (sb[i] - '0').to_u64()
+            let digit = (sb[i] - '0').to_u64()
+            if width > (std.u64.MAX - digit) / 10 {
+                fail make_err(.OutputTooLarge, tmpl_name, 0, 0, "printf width overflow")
+            }
+            width = width * 10 + digit
             i += 1u64
         }
         if i < n && sb[i] == '.' {
@@ -858,7 +782,10 @@ priv fn format_printf(fmt: str, args: [Value]) -> str {
         let verb: u8 = sb[i]
         i += 1u64
         if arg_i >= args.len() { continue }
-        let v: Value = args[arg_i].clone()
+        if width > 0 && (width > limit || out.len() > limit - width) {
+            fail make_err(.OutputTooLarge, tmpl_name, 0, 0, "printf width exceeds max_output_bytes")
+        }
+        let v = args[arg_i]
         arg_i += 1u64
         match verb {
             'q' => {
@@ -872,39 +799,41 @@ priv fn format_printf(fmt: str, args: [Value]) -> str {
                     .Uint { value } => value,
                     _ => 0u64,
                 }
-                let digs: Vec<u8> = []
-                let tbl = if verb == 'X' { HEX_UPPER } else { HEX_LOWER }
-                if num == 0u64 {
-                    digs.push('0')
-                } else {
-                    let cur: u64 = num
-                    while cur > 0u64 {
-                        digs.push(tbl[(cur & 15u64)])
-                        cur = cur >> 4u64
-                    }
+                let digits = if num == 0 { 1u64 } else { (67 - num.leading_zeros()) / 4 }
+                if !zero_pad && width > digits {
+                    out.resize(out.len() + width - digits, ' ')
                 }
-                while digs.len() < width { digs.push(if zero_pad { '0' } else { ' ' }) }
-                let k: u64 = digs.len()
-                while k > 0u64 {
-                    k -= 1u64
-                    out.push_byte(digs[k])
-                }
+                out.push_hex(num, if zero_pad { width } else { 0 }, if verb == 'X' { .Upper } else { .Lower })
             },
             _ => {
                 let s: str = value_to_plain_str(v)
                 if width > s.len() {
                     let pad: u8 = if zero_pad { '0' } else { ' ' }
-                    for _ in 0u64..(width - s.len()) { out.push_byte(pad) }
+                    out.resize(out.len() + width - s.len(), pad)
                 }
                 out.push_str(s)
             },
         }
     }
-    out.to_str() ?? ""
+    out.into_str() ?? ""
+}
+
+priv fn list_index(arg: Value, len: u64, tmpl_name: str) -> u64 fails { Error } {
+    let idx = match arg {
+        .Int { value } => if value < 0 { len } else { value.to_u64() },
+        .Uint { value } => value,
+        _ => fail make_err(.Runtime, tmpl_name, 0, 0, "`index` on list requires integer index"),
+    }
+    if idx >= len { fail make_err(.Runtime, tmpl_name, 0, 0, "`index` out of range") }
+    idx
 }
 
 pub fn eval_builtin_values(id: BuiltinId, args: [Value], tmpl_name: str) -> Value fails { Error } {
-    let n: u64 = args.len()
+    eval_builtin_with_limit(id, args, tmpl_name, RenderOptions.default().max_output_bytes)?
+}
+
+priv fn eval_builtin_with_limit(id: BuiltinId, args: [Value], tmpl_name: str, limit: u64) -> Value fails { Error } {
+    let n = args.len()
     match id {
         .Not => {
             if n != 1u64 { fail make_err(.Runtime, tmpl_name, 0u32, 0u32, "`not` expects 1 argument") }
@@ -934,15 +863,8 @@ pub fn eval_builtin_values(id: BuiltinId, args: [Value], tmpl_name: str) -> Valu
             for k in 1u64..n {
                 let next: Value = match cur {
                     .List { items } => {
-                        let idx: i64 = match args[k] {
-                            .Int { value } => value,
-                            .Uint { value } => value.to_i64(),
-                            _ => fail make_err(.Runtime, tmpl_name, 0u32, 0u32, "`index` on list requires integer index"),
-                        }
-                        if idx < 0i64 || idx.to_u64() >= items.len() {
-                            fail make_err(.Runtime, tmpl_name, 0u32, 0u32, "`index` out of range")
-                        }
-                        items[idx.to_u64()].clone()
+                        let idx = list_index(args[k], items.len(), tmpl_name)?
+                        items[idx].clone()
                     },
                     .Map { entries } => {
                         let key: str = value_to_plain_str(args[k])
@@ -954,15 +876,8 @@ pub fn eval_builtin_values(id: BuiltinId, args: [Value], tmpl_name: str) -> Valu
                     },
                     .Json { value } => match value {
                         .List { items } => {
-                            let idx: i64 = match args[k] {
-                                .Int { value: iv } => iv,
-                                .Uint { value: uv } => uv.to_i64(),
-                                _ => fail make_err(.Runtime, tmpl_name, 0u32, 0u32, "`index` on JSON array requires integer index"),
-                            }
-                            if idx < 0i64 || idx.to_u64() >= items.len() {
-                                fail make_err(.Runtime, tmpl_name, 0u32, 0u32, "`index` out of range")
-                            }
-                            .Json { value: items.get(idx.to_u64()).clone() }
+                            let idx = list_index(args[k], items.len(), tmpl_name)?
+                            .Json { value: items.get(idx).clone() }
                         },
                         .Object { keys, values } => {
                             let key: str = value_to_plain_str(args[k])
@@ -1003,7 +918,7 @@ pub fn eval_builtin_values(id: BuiltinId, args: [Value], tmpl_name: str) -> Valu
                     let b = std.bytes.Bytes.with_capacity(hi_c - lo_c)
                     let sb: [u8] = value
                     b.push_bytes(sb[lo_c..hi_c])
-                    .Str { value: b.to_str() ?? "" }
+                    .Str { value: b.into_str() ?? "" }
                 },
                 .List { items } => {
                     let hi: u64 = if n >= 3u64 {
@@ -1062,7 +977,7 @@ pub fn eval_builtin_values(id: BuiltinId, args: [Value], tmpl_name: str) -> Valu
                 b.push_str(value_to_plain_str(args[i]))
                 prev_str = is_s
             }
-            .Str { value: b.to_str() ?? "" }
+            .Str { value: b.into_str() ?? "" }
         },
         .Println => {
             let b = std.bytes.Bytes.new()
@@ -1071,27 +986,27 @@ pub fn eval_builtin_values(id: BuiltinId, args: [Value], tmpl_name: str) -> Valu
                 b.push_str(value_to_plain_str(args[i]))
             }
             b.push_byte('\n')
-            .Str { value: b.to_str() ?? "" }
+            .Str { value: b.into_str() ?? "" }
         },
         .Printf => {
             if n < 1u64 { fail make_err(.Runtime, tmpl_name, 0u32, 0u32, "`printf` expects format string") }
             let fmt: str = value_to_plain_str(args[0u64])
-            .Str { value: format_printf(fmt, args[1u64..n]) }
+            .Str { value: format_printf(fmt, args[1..n], tmpl_name, limit)? }
         },
         .Html => {
             let b = std.bytes.Bytes.new()
             for i in 0u64..n { escape_html_into(mut b, value_to_plain_str(args[i])) }
-            .Str { value: b.to_str() ?? "" }
+            .Str { value: b.into_str() ?? "" }
         },
         .Js => {
             let b = std.bytes.Bytes.new()
             for i in 0u64..n { escape_js_str_into(mut b, value_to_plain_str(args[i])) }
-            .Str { value: b.to_str() ?? "" }
+            .Str { value: b.into_str() ?? "" }
         },
         .UrlQuery => {
             let b = std.bytes.Bytes.new()
             for i in 0u64..n { escape_url_query_into(mut b, value_to_plain_str(args[i])) }
-            .Str { value: b.to_str() ?? "" }
+            .Str { value: b.into_str() ?? "" }
         },
     }
 }
@@ -1178,73 +1093,6 @@ priv fn emit_json_html_direct(
     }
 }
 
-priv fn emit_field1_html_at_depth_json(
-    cur: std.json.Value,
-    path: PathSlot,
-    spill: [u32],
-    d: u8,
-    field: str,
-    mut pic: u16,
-    mut out: std.bytes.Bytes,
-    mut sb: std.bytes.Bytes,
-    mut sb2: std.bytes.Bytes,
-    extra: [str],
-) {
-    if d == path.depth {
-        match cur {
-            .Object { keys, values } => {
-                match find_json_field(keys, field, mut pic) {
-                    .Some(fi) => emit_json_html_direct(mut out, mut sb, mut sb2, values.get(fi.to_u64()), extra),
-                    .None => (),
-                }
-            },
-            _ => (),
-        }
-        return
-    }
-    let idx: u64 = path_step(path, spill, d).to_u64()
-    match cur {
-        .List { items } => if idx < items.len() { emit_field1_html_at_depth_json(items.get(idx), path, spill, d + 1u8, field, mut pic, mut out, mut sb, mut sb2, extra) },
-        .Object { keys: _, values } => if idx < values.len() { emit_field1_html_at_depth_json(values.get(idx), path, spill, d + 1u8, field, mut pic, mut out, mut sb, mut sb2, extra) },
-        _ => (),
-    }
-}
-
-priv fn emit_field1_html_at_depth_val(
-    cur: Value,
-    path: PathSlot,
-    spill: [u32],
-    d: u8,
-    field: str,
-    mut pic: u16,
-    allow_safe_html: bool,
-    mut out: std.bytes.Bytes,
-    mut sb: std.bytes.Bytes,
-    mut sb2: std.bytes.Bytes,
-    extra: [str],
-) {
-    if d == path.depth {
-        match cur {
-            .Map { entries } => {
-                match find_map_field(entries.view_of(), field, mut pic) {
-                    .Some(fi) => emit_val_html_direct(mut out, mut sb, mut sb2, entries[fi.to_u64()].1, allow_safe_html, extra),
-                    .None => (),
-                }
-            },
-            .Json { value } => emit_field1_html_at_depth_json(value, path, spill, d, field, mut pic, mut out, mut sb, mut sb2, extra),
-            _ => (),
-        }
-        return
-    }
-    let idx: u64 = path_step(path, spill, d).to_u64()
-    match cur {
-        .List { items } => if idx < items.len() { emit_field1_html_at_depth_val(items[idx], path, spill, d + 1u8, field, mut pic, allow_safe_html, mut out, mut sb, mut sb2, extra) },
-        .Map { entries } => if idx < entries.len() { emit_field1_html_at_depth_val(entries[idx].1, path, spill, d + 1u8, field, mut pic, allow_safe_html, mut out, mut sb, mut sb2, extra) },
-        .Json { value } => emit_field1_html_at_depth_json(value, path, spill, d, field, mut pic, mut out, mut sb, mut sb2, extra),
-        _ => (),
-    }
-}
-
 @inline(never)
 priv fn pic_miss_html_val(
     ent: [(str, Value)],
@@ -1282,39 +1130,62 @@ priv fn pic_miss_esc_val(
             emit_value_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, ent[fi.to_u64()].1, extra)
         },
         .None => {
-            if esc.standalone_unquoted { out.push_str(SENTINEL_UNSAFE) }
+            emit_missing(mut out, esc)
         },
     }
 }
 
+// Emit the optional literal and decode a field instruction for the general VM.
+priv fn emit_field_prefix(ins: Instr, slab: [u8], mut out: std.bytes.Bytes) -> (u16, u16, EscPipeline) {
+    match ins {
+        .EmitLitField1Html { lit_start, lit_len, field_id, pic_id, allow_safe_html } => {
+            let start = lit_start.to_u64()
+            out.push_bytes(slab[start..(start + lit_len.to_u64())])
+            (field_id, pic_id, esc_pipe1(if allow_safe_html { .HtmlText } else { .HtmlAttr }))
+        },
+        .EmitLitField1Esc { lit_start, lit_len, field_id, pic_id, esc } => {
+            let start = lit_start.to_u64()
+            out.push_bytes(slab[start..(start + lit_len.to_u64())])
+            (field_id, pic_id, esc)
+        },
+        .EmitField1Html { field_id, pic_id, allow_safe_html } => (field_id, pic_id, esc_pipe1(if allow_safe_html { .HtmlText } else { .HtmlAttr })),
+        .EmitField1Esc { field_id, pic_id, esc } => (field_id, pic_id, esc),
+        _ => (0, 0, esc_pipe1(.Drop)),
+    }
+}
+
+// Non-map rows still emit the literal half of a fused instruction. A Value.List
+// can also contain JSON objects (for example, from Value.encode).
 @inline(never)
-priv fn exec_fast_nonmap_row_val(
+priv fn exec_other_row(
     row: Value,
+    json: std.json.Value,
+    is_json: bool,
     body_code: [Instr],
     slab: [u8],
+    fields: [str],
     extra: [str],
     mut scratch: RenderScratch,
     mut out: std.bytes.Bytes,
 ) {
-    for ip in 0u64..body_code.len() {
-        match body_code[ip] {
-            .EmitLit { start, len } => {
-                let s64: u64 = start.to_u64()
-                out.push_bytes(slab[s64..(s64 + len.to_u64())])
-            },
-            .EmitLitField1Html { lit_start, lit_len, .. } => {
-                let s64: u64 = lit_start.to_u64()
-                out.push_bytes(slab[s64..(s64 + lit_len.to_u64())])
-            },
-            .EmitLitField1Esc { lit_start, lit_len, esc, .. } => {
-                let s64: u64 = lit_start.to_u64()
-                out.push_bytes(slab[s64..(s64 + lit_len.to_u64())])
-                if esc.standalone_unquoted { out.push_str(SENTINEL_UNSAFE) }
-            },
+    for ins in body_code {
+        match ins {
+            .EmitLit { start, len } => out.push_bytes(slab[start.to_u64()..(start + len).to_u64()]),
             .EmitDotEsc { esc } => {
-                emit_value_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, row, extra)
+                if is_json {
+                    emit_json_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, json, extra)
+                } else {
+                    emit_value_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, row, extra)
+                }
             },
-            _ => (),
+            _ => {
+                let (field, pic, esc) = emit_field_prefix(ins, slab, mut out)
+                if json is .Object { keys, values } {
+                    pic_miss_esc_json(keys, values, fields[field.to_u64()], pic, esc, extra, mut scratch, mut out)
+                } else {
+                    emit_missing(mut out, esc)
+                }
+            },
         }
     }
 }
@@ -1409,7 +1280,8 @@ priv fn exec_fast_list_rows_val(
                     }
                 }
             },
-            _ => exec_fast_nonmap_row_val(items[r], body_code, slab, extra, mut scratch, mut out),
+            .Json { value } => exec_other_row(.Null, value, true, body_code, slab, fields, extra, mut scratch, mut out),
+            _ => exec_other_row(items[r], .Null, false, body_code, slab, fields, extra, mut scratch, mut out),
         }
         if out.len() > max_out_abs {
             fail make_err(.OutputTooLarge, "", 0u32, 0u32, "rendered output exceeds max_output_bytes")
@@ -1456,31 +1328,8 @@ priv fn pic_miss_esc_json(
             emit_json_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, values.get(fi.to_u64()), extra)
         },
         .None => {
-            if esc.standalone_unquoted { out.push_str(SENTINEL_UNSAFE) }
+            emit_missing(mut out, esc)
         },
-    }
-}
-
-@inline(never)
-priv fn exec_fast_nonobj_row_json(
-    row: std.json.Value,
-    body_code: [Instr],
-    slab: [u8],
-    extra: [str],
-    mut scratch: RenderScratch,
-    mut out: std.bytes.Bytes,
-) {
-    for ip in 0u64..body_code.len() {
-        match body_code[ip] {
-            .EmitLit { start, len } => {
-                let s64: u64 = start.to_u64()
-                out.push_bytes(slab[s64..(s64 + len.to_u64())])
-            },
-            .EmitDotEsc { esc } => {
-                emit_json_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, row, extra)
-            },
-            _ => (),
-        }
     }
 }
 
@@ -1571,7 +1420,7 @@ priv fn exec_fast_list_rows_json(
                     }
                 }
             },
-            _ => exec_fast_nonobj_row_json(items.get(r), body_code, slab, extra, mut scratch, mut out),
+            _ => exec_other_row(.Null, items.get(r), true, body_code, slab, fields, extra, mut scratch, mut out),
         }
         if out.len() > max_out_abs {
             fail make_err(.OutputTooLarge, "", 0u32, 0u32, "rendered output exceeds max_output_bytes")
@@ -1656,6 +1505,7 @@ priv fn try_fast_list_at_depth_val(
 @inline(never)
 priv fn vm_call_builtin(
     id: BuiltinId,
+    limit: u64,
     argc: u16,
     cur_tmpl_id: u32,
     sealed: Sealed,
@@ -1671,46 +1521,19 @@ priv fn vm_call_builtin(
         scratch.stack[base_sp] = .Bool { value: !t }
         return
     }
-    if id is .And && a64 >= 1u64 {
-        let res: Slot = scratch.stack[base_sp + a64 - 1u64]
-        for i in 0u64..a64 {
-            if !slot_truthy(scratch.stack[base_sp + i], sealed, is_json, root_val, root_json, scratch) {
-                res = scratch.stack[base_sp + i]
-                break
-            }
-        }
-        scratch.stack.truncate(base_sp)
-        scratch.stack.push(res)
+    if id is .Len && a64 == 1 {
+        let (_, len) = slot_collection(scratch.stack[base_sp], sealed, is_json, root_val, root_json, scratch)
+        scratch.stack[base_sp] = .Int { value: len.to_i64() }
         return
     }
-    if id is .Or && a64 >= 1u64 {
-        let res: Slot = scratch.stack[base_sp + a64 - 1u64]
-        for i in 0u64..a64 {
-            if slot_truthy(scratch.stack[base_sp + i], sealed, is_json, root_val, root_json, scratch) {
-                res = scratch.stack[base_sp + i]
-                break
-            }
-        }
-        scratch.stack.truncate(base_sp)
-        scratch.stack.push(res)
-        return
-    }
+    if (id is .And || id is .Or) && a64 == 1 { return }
     scratch.call_args.clear()
     for i in 0u64..a64 {
         scratch.call_args.push(slot_materialize(scratch.stack[base_sp + i], sealed, is_json, root_val, root_json, scratch))
     }
     scratch.stack.truncate(base_sp)
-    let tname: str = sealed.template_names[cur_tmpl_id.to_u64()].clone()
-    let rval: Value = eval_builtin_values(id, scratch.call_args.view_of(), tname)?
-    let rslot: Slot = match rval {
-        .Null => .Null,
-        .Bool { value } => .Bool { value },
-        .Int { value } => .Int { value },
-        .Uint { value } => .Uint { value },
-        .Float { value } => .Float { value },
-        _ => scratch.push_temp(move rval),
-    }
-    scratch.stack.push(rslot)
+    let rval = eval_builtin_with_limit(id, scratch.call_args.view_of(), sealed.template_names[cur_tmpl_id.to_u64()], limit)?
+    scratch.push_result(move rval)
 }
 
 @inline(never)
@@ -1733,27 +1556,13 @@ priv fn vm_call_user_func(
     scratch.stack.truncate(base_sp)
     let func: Func = sealed.funcs[fn_id.to_u64()]
     let rval: Value = match func {
-        .Pure { f } => {
-            let tmp: Value = f(scratch.call_args.view_of())
-            tmp.clone()
-        },
-        .Fallible { f } => {
-            let res: Result<Value, str> = f(scratch.call_args.view_of())
-            match res {
-                .Ok(v) => v.clone(),
-                .Err(msg) => fail make_err(.FuncError, sealed.template_names[cur_tmpl_id.to_u64()].clone(), 0u32, 0u32, msg.clone()),
-            }
+        .Pure { f } => f(scratch.call_args.view_of()).clone(),
+        .Fallible { f } => match f(scratch.call_args.view_of()) {
+            .Ok(v) => v.clone(),
+            .Err(msg) => fail make_err(.FuncError, sealed.template_names[cur_tmpl_id.to_u64()], 0, 0, msg.clone()),
         },
     }
-    let rslot: Slot = match rval {
-        .Null => .Null,
-        .Bool { value } => .Bool { value },
-        .Int { value } => .Int { value },
-        .Uint { value } => .Uint { value },
-        .Float { value } => .Float { value },
-        _ => scratch.push_temp(move rval),
-    }
-    scratch.stack.push(rslot)
+    scratch.push_result(move rval)
 }
 
 // ---------------------------------------------------------------------------
@@ -1762,7 +1571,7 @@ priv fn vm_call_user_func(
 
 /// Execute compiled template `entry_tmpl_id` into `out` using reusable `scratch`.
 /// Supports either a `Value` root (`is_json == false`) or a `std.json.Value` root (`is_json == true`)
-/// with zero cloning of input data.
+/// with borrowed field traversal. General function calls materialize their arguments.
 pub fn exec_vm(
     sealed: Sealed,
     entry_tmpl_id: u32,
@@ -1789,13 +1598,13 @@ pub fn exec_vm(
     let root_slot: Slot = .Path { path: path_root() }
     let dot: Slot = root_slot
     let var_base: u32 = 0u32
+    scratch.vars.reserve(tmpl0.var_count.to_u64())
     for _ in 0u16..tmpl0.var_count {
         scratch.vars.push(.Null)
     }
 
     let code = sealed.code.view_of()
     let slab = sealed.lit_slab.view_of()
-    let extra = sealed.extra_schemes.view_of()
 
     loop {
         let ins: Instr = code[pc.to_u64()]
@@ -1806,108 +1615,19 @@ pub fn exec_vm(
                 let s64: u64 = start.to_u64()
                 out.push_bytes(slab[s64..(s64 + len.to_u64())])
             },
-            .EmitLitField1Html { lit_start, lit_len, field_id, pic_id, allow_safe_html } => {
-                let s64: u64 = lit_start.to_u64()
-                out.push_bytes(slab[s64..(s64 + lit_len.to_u64())])
-                if options.strict_vars {
-                    let res: Slot = slot_field1(dot, sealed.fields[field_id.to_u64()], pic_id, is_json, root_val, root_json, mut scratch)
-                    if res is .Null {
-                        let fname: str = sealed.fields[field_id.to_u64()].clone()
-                        fail make_err(.UnknownVar, sealed.template_names[cur_tmpl_id.to_u64()].clone(), 0u32, 0u32, "missing field \".$fname\" in strict mode")
-                    }
-                    slot_emit(res, sealed, is_json, root_val, root_json, mut scratch, mut out, esc_pipe1(if allow_safe_html { .HtmlText } else { .HtmlAttr }))
-                } else {
-                    match dot {
-                        .Path { path } => {
-                            let pic: u16 = scratch.pic_hints[pic_id.to_u64()]
-                            let fname = sealed.fields[field_id.to_u64()]
-                            if path.temp_idx != NO_TEMP {
-                                emit_field1_html_at_depth_val(scratch.temps[path.temp_idx.to_u64()], path, scratch.path_spill.view_of(), 0u8, fname, mut pic, allow_safe_html, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, extra)
-                            } else if is_json {
-                                emit_field1_html_at_depth_json(root_json, path, scratch.path_spill.view_of(), 0u8, fname, mut pic, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, extra)
-                            } else {
-                                emit_field1_html_at_depth_val(root_val, path, scratch.path_spill.view_of(), 0u8, fname, mut pic, allow_safe_html, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, extra)
-                            }
-                            scratch.pic_hints[pic_id.to_u64()] = pic
-                        },
-                        _ => (),
-                    }
-                }
-            },
-            .EmitLitField1Esc { lit_start, lit_len, field_id, pic_id, esc } => {
-                let s64: u64 = lit_start.to_u64()
-                out.push_bytes(slab[s64..(s64 + lit_len.to_u64())])
-                if options.strict_vars {
-                    let res: Slot = slot_field1(dot, sealed.fields[field_id.to_u64()], pic_id, is_json, root_val, root_json, mut scratch)
-                    if res is .Null {
-                        let fname: str = sealed.fields[field_id.to_u64()].clone()
-                        fail make_err(.UnknownVar, sealed.template_names[cur_tmpl_id.to_u64()].clone(), 0u32, 0u32, "missing field \".$fname\" in strict mode")
-                    }
-                    slot_emit(res, sealed, is_json, root_val, root_json, mut scratch, mut out, esc)
-                } else {
-                    match dot {
-                        .Path { path } => {
-                            let pic: u16 = scratch.pic_hints[pic_id.to_u64()]
-                            let fname = sealed.fields[field_id.to_u64()]
-                            if path.temp_idx != NO_TEMP {
-                                emit_field1_at_depth_val(scratch.temps[path.temp_idx.to_u64()], path, scratch.path_spill.view_of(), 0u8, fname, mut pic, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, extra)
-                            } else if is_json {
-                                emit_field1_at_depth_json(root_json, path, scratch.path_spill.view_of(), 0u8, fname, mut pic, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, extra)
-                            } else {
-                                emit_field1_at_depth_val(root_val, path, scratch.path_spill.view_of(), 0u8, fname, mut pic, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, extra)
-                            }
-                            scratch.pic_hints[pic_id.to_u64()] = pic
-                        },
-                        _ => {
-                            if esc.standalone_unquoted { out.push_str(SENTINEL_UNSAFE) }
-                        },
-                    }
-                }
-            },
             .EmitDotEsc { esc } => {
                 slot_emit(dot, sealed, is_json, root_val, root_json, mut scratch, mut out, esc)
             },
-            .EmitField1Html { field_id, pic_id, allow_safe_html } => {
-                match dot {
-                    .Path { path } => {
-                        let pic: u16 = scratch.pic_hints[pic_id.to_u64()]
-                        let fname = sealed.fields[field_id.to_u64()]
-                        if path.temp_idx != NO_TEMP {
-                            emit_field1_html_at_depth_val(scratch.temps[path.temp_idx.to_u64()], path, scratch.path_spill.view_of(), 0u8, fname, mut pic, allow_safe_html, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, extra)
-                        } else if is_json {
-                            emit_field1_html_at_depth_json(root_json, path, scratch.path_spill.view_of(), 0u8, fname, mut pic, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, extra)
-                        } else {
-                            emit_field1_html_at_depth_val(root_val, path, scratch.path_spill.view_of(), 0u8, fname, mut pic, allow_safe_html, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, extra)
-                        }
-                        scratch.pic_hints[pic_id.to_u64()] = pic
-                    },
-                    _ => (),
-                }
-            },
-            .EmitField1Esc { field_id, pic_id, esc } => {
-                match dot {
-                    .Path { path } => {
-                        let pic: u16 = scratch.pic_hints[pic_id.to_u64()]
-                        let fname = sealed.fields[field_id.to_u64()]
-                        if path.temp_idx != NO_TEMP {
-                            emit_field1_at_depth_val(scratch.temps[path.temp_idx.to_u64()], path, scratch.path_spill.view_of(), 0u8, fname, mut pic, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, extra)
-                        } else if is_json {
-                            emit_field1_at_depth_json(root_json, path, scratch.path_spill.view_of(), 0u8, fname, mut pic, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, extra)
-                        } else {
-                            emit_field1_at_depth_val(root_val, path, scratch.path_spill.view_of(), 0u8, fname, mut pic, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, extra)
-                        }
-                        scratch.pic_hints[pic_id.to_u64()] = pic
-                    },
-                    _ => {
-                        if esc.standalone_unquoted { out.push_str(SENTINEL_UNSAFE) }
-                    },
-                }
+            .EmitLitField1Html { .. } | .EmitLitField1Esc { .. } | .EmitField1Html { .. } | .EmitField1Esc { .. } => {
+                let (field_id, pic_id, esc) = emit_field_prefix(ins, slab, mut out)
+                let res = slot_field1(dot, sealed.fields[field_id.to_u64()], pic_id, options.strict_vars, sealed.template_names[cur_tmpl_id.to_u64()], is_json, root_val, root_json, mut scratch)?
+                slot_emit(res, sealed, is_json, root_val, root_json, mut scratch, mut out, esc)
             },
             .EmitFieldChainEsc { seg_start, seg_len, pic_base, esc } => {
                 let cur_s: Slot = dot
                 for k in 0u16..seg_len {
                     let fid: u16 = sealed.field_chains[(seg_start + k.to_u32()).to_u64()]
-                    cur_s = slot_field1(cur_s, sealed.fields[fid.to_u64()], pic_base + k, is_json, root_val, root_json, mut scratch)
+                    cur_s = slot_field1(cur_s, sealed.fields[fid.to_u64()], pic_base + k, options.strict_vars, sealed.template_names[cur_tmpl_id.to_u64()], is_json, root_val, root_json, mut scratch)?
                     if cur_s is .Null { break }
                 }
                 slot_emit(cur_s, sealed, is_json, root_val, root_json, mut scratch, mut out, esc)
@@ -1917,10 +1637,7 @@ pub fn exec_vm(
                 slot_emit(s, sealed, is_json, root_val, root_json, mut scratch, mut out, esc)
             },
             .EmitTopEsc { esc } => {
-                let top: Slot = match (try scratch.stack.pop()) {
-                    .Ok(v) => v,
-                    .Err(_) => .Null,
-                }
+                let top: Slot = scratch.stack.pop() ?? .Null
                 slot_emit(top, sealed, is_json, root_val, root_json, mut scratch, mut out, esc)
             },
             .PushDot => scratch.stack.push(dot),
@@ -1934,25 +1651,19 @@ pub fn exec_vm(
                 scratch.stack.push(scratch.vars[(var_base + var_slot.to_u32()).to_u64()])
             },
             .PushDotField1 { field_id, pic_id } => {
-                let res: Slot = slot_field1(dot, sealed.fields[field_id.to_u64()], pic_id, is_json, root_val, root_json, mut scratch)
+                let res: Slot = slot_field1(dot, sealed.fields[field_id.to_u64()], pic_id, options.strict_vars, sealed.template_names[cur_tmpl_id.to_u64()], is_json, root_val, root_json, mut scratch)?
                 scratch.stack.push(res)
             },
             .GetField1 { field_id, pic_id } => {
-                let base: Slot = match (try scratch.stack.pop()) {
-                    .Ok(v) => v,
-                    .Err(_) => .Null,
-                }
-                let res: Slot = slot_field1(base, sealed.fields[field_id.to_u64()], pic_id, is_json, root_val, root_json, mut scratch)
+                let base: Slot = scratch.stack.pop() ?? .Null
+                let res: Slot = slot_field1(base, sealed.fields[field_id.to_u64()], pic_id, options.strict_vars, sealed.template_names[cur_tmpl_id.to_u64()], is_json, root_val, root_json, mut scratch)?
                 scratch.stack.push(res)
             },
             .GetFieldChain { seg_start, seg_len, pic_base } => {
-                let cur_s: Slot = match (try scratch.stack.pop()) {
-                    .Ok(v) => v,
-                    .Err(_) => .Null,
-                }
+                let cur_s: Slot = scratch.stack.pop() ?? .Null
                 for k in 0u16..seg_len {
                     let fid: u16 = sealed.field_chains[(seg_start + k.to_u32()).to_u64()]
-                    cur_s = slot_field1(cur_s, sealed.fields[fid.to_u64()], pic_base + k, is_json, root_val, root_json, mut scratch)
+                    cur_s = slot_field1(cur_s, sealed.fields[fid.to_u64()], pic_base + k, options.strict_vars, sealed.template_names[cur_tmpl_id.to_u64()], is_json, root_val, root_json, mut scratch)?
                     if cur_s is .Null { break }
                 }
                 scratch.stack.push(cur_s)
@@ -1963,10 +1674,7 @@ pub fn exec_vm(
                 scratch.vars[(var_base + var_slot.to_u32()).to_u64()] = v
             },
             .PopStoreVar { var_slot } => {
-                let v: Slot = match (try scratch.stack.pop()) {
-                    .Ok(s) => s,
-                    .Err(_) => .Null,
-                }
+                let v: Slot = scratch.stack.pop() ?? .Null
                 scratch.vars[(var_base + var_slot.to_u32()).to_u64()] = v
             },
             .Pop => {
@@ -1975,7 +1683,7 @@ pub fn exec_vm(
                 }
             },
             .CallBuiltin { id, argc } => {
-                vm_call_builtin(id, argc, cur_tmpl_id, sealed, is_json, root_val, root_json, mut scratch)?
+                vm_call_builtin(id, options.max_output_bytes, argc, cur_tmpl_id, sealed, is_json, root_val, root_json, mut scratch)?
             },
             .CallUserFunc { fn_id, argc } => {
                 vm_call_user_func(fn_id, argc, cur_tmpl_id, sealed, is_json, root_val, root_json, mut scratch)?
@@ -1983,20 +1691,22 @@ pub fn exec_vm(
             .Jump { target } => {
                 pc = target
             },
-            .JumpIfFalse { target } => {
-                let cond: Slot = match (try scratch.stack.pop()) {
-                    .Ok(s) => s,
-                    .Err(_) => .Null,
+            .ShortCircuit { target, on_truthy } => {
+                let top = scratch.stack.len() - 1
+                if slot_truthy(scratch.stack[top], sealed, is_json, root_val, root_json, scratch) == on_truthy {
+                    pc = target
+                } else {
+                    scratch.stack.truncate(top)
                 }
+            },
+            .JumpIfFalse { target } => {
+                let cond: Slot = scratch.stack.pop() ?? .Null
                 if !slot_truthy(cond, sealed, is_json, root_val, root_json, scratch) {
                     pc = target
                 }
             },
             .WithEnter { else_target } => {
-                let v: Slot = match (try scratch.stack.pop()) {
-                    .Ok(s) => s,
-                    .Err(_) => .Null,
-                }
+                let v: Slot = scratch.stack.pop() ?? .Null
                 if !slot_truthy(v, sealed, is_json, root_val, root_json, scratch) {
                     pc = else_target
                 } else {
@@ -2005,16 +1715,10 @@ pub fn exec_vm(
                 }
             },
             .WithExit => {
-                dot = match (try scratch.dot_stack.pop()) {
-                    .Ok(s) => s,
-                    .Err(_) => root_slot,
-                }
+                dot = scratch.dot_stack.pop() ?? root_slot
             },
             .RangeEnter { else_target, body_end_pc, key_var, val_var, is_fast_list } => {
-                let iter_s: Slot = match (try scratch.stack.pop()) {
-                    .Ok(s) => s,
-                    .Err(_) => .Null,
-                }
+                let iter_s: Slot = scratch.stack.pop() ?? .Null
                 match iter_s {
                     .Path { path } => {
                         // Direct borrowed-row fast path for straight-line list loops!
@@ -2034,23 +1738,17 @@ pub fn exec_vm(
                                 continue
                             }
                         }
-                        let (kind, len) = if path.temp_idx != NO_TEMP {
-                            range_info_at_depth_val(scratch.temps[path.temp_idx.to_u64()], path, scratch.path_spill.view_of(), 0u8)
-                        } else if is_json {
-                            range_info_at_depth_json(root_json, path, scratch.path_spill.view_of(), 0u8)
-                        } else {
-                            range_info_at_depth_val(root_val, path, scratch.path_spill.view_of(), 0u8)
-                        }
+                        let (kind, len) = slot_collection(iter_s, sealed, is_json, root_val, root_json, scratch)
                         if kind == 0u8 || len == 0u64 {
                             pc = else_target
                         } else {
                             loop_iters += 1u64
                             if loop_iters > options.max_loop_iterations {
-                                fail make_err(.IterationLimit, sealed.template_names[cur_tmpl_id.to_u64()].clone(), 0u32, 0u32, "loop iteration limit exceeded")
+                                fail make_err(.IterationLimit, sealed.template_names[cur_tmpl_id.to_u64()], 0u32, 0u32, "loop iteration limit exceeded")
                             }
-                            let elem_p: PathSlot = path_push(path, mut scratch.path_spill, 0u32)
+                            let elem_p: PathSlot = path_push(path, mut scratch.path_spill, 0)?
                             scratch.ranges.push(RangeFrame {
-                                elem_path: elem_p,
+                                dot_stack_len: scratch.dot_stack.len() + 1,
                                 container_path: path,
                                 kind,
                                 idx: 0u64,
@@ -2087,19 +1785,19 @@ pub fn exec_vm(
             },
             .RangeNext { body_pc } => {
                 let top_i: u64 = scratch.ranges.len() - 1u64
+                scratch.dot_stack.truncate(scratch.ranges[top_i].dot_stack_len)
                 let next_idx: u64 = scratch.ranges[top_i].idx + 1u64
                 if next_idx < scratch.ranges[top_i].len {
                     loop_iters += 1u64
                     if loop_iters > options.max_loop_iterations {
-                        fail make_err(.IterationLimit, sealed.template_names[cur_tmpl_id.to_u64()].clone(), 0u32, 0u32, "loop iteration limit exceeded")
+                        fail make_err(.IterationLimit, sealed.template_names[cur_tmpl_id.to_u64()], 0u32, 0u32, "loop iteration limit exceeded")
                     }
                     if out.len() > max_out_abs {
-                        fail make_err(.OutputTooLarge, sealed.template_names[cur_tmpl_id.to_u64()].clone(), 0u32, 0u32, "rendered output exceeds max_output_bytes")
+                        fail make_err(.OutputTooLarge, sealed.template_names[cur_tmpl_id.to_u64()], 0u32, 0u32, "rendered output exceeds max_output_bytes")
                     }
                     scratch.ranges[top_i].idx = next_idx
-                    let ep: PathSlot = scratch.ranges[top_i].elem_path
-                    path_set_last(mut ep, mut scratch.path_spill, next_idx.to_u32())
-                    scratch.ranges[top_i].elem_path = ep
+                    // Earlier iterations may still be referenced by variables, including spilled paths.
+                    let ep = path_push(scratch.ranges[top_i].container_path, mut scratch.path_spill, next_idx.to_u32())?
                     dot = .Path { path: ep }
                     let vv: u16 = scratch.ranges[top_i].val_var
                     let kv: u16 = scratch.ranges[top_i].key_var
@@ -2128,37 +1826,29 @@ pub fn exec_vm(
                     if scratch.ranges.len() > 0u64 {
                         scratch.ranges.truncate(scratch.ranges.len() - 1u64)
                     }
-                    dot = match (try scratch.dot_stack.pop()) {
-                        .Ok(s) => s,
-                        .Err(_) => root_slot,
-                    }
+                    dot = scratch.dot_stack.pop() ?? root_slot
                 }
             },
             .RangeBreak { exit_pc } => {
-                if scratch.ranges.len() > 0u64 {
-                    scratch.ranges.truncate(scratch.ranges.len() - 1u64)
-                }
-                dot = match (try scratch.dot_stack.pop()) {
-                    .Ok(s) => s,
-                    .Err(_) => root_slot,
-                }
+                let top = scratch.ranges.len() - 1
+                scratch.dot_stack.truncate(scratch.ranges[top].dot_stack_len)
+                scratch.ranges.truncate(top)
+                dot = scratch.dot_stack.pop() ?? root_slot
                 pc = exit_pc
             },
             .CallTemplate { tmpl_id, has_arg } => {
                 if scratch.calls.len() >= options.max_call_depth {
-                    fail make_err(.RecursionLimit, sealed.template_names[cur_tmpl_id.to_u64()].clone(), 0u32, 0u32, "template call depth limit exceeded")
+                    fail make_err(.RecursionLimit, sealed.template_names[cur_tmpl_id.to_u64()], 0u32, 0u32, "template call depth limit exceeded")
                 }
                 let arg_slot: Slot = if has_arg {
-                    match (try scratch.stack.pop()) {
-                        .Ok(s) => s,
-                        .Err(_) => .Null,
-                    }
+                    scratch.stack.pop() ?? .Null
                 } else {
                     .Null
                 }
                 scratch.calls.push(CallFrame {
                     return_pc: pc,
                     saved_dot: dot,
+                    saved_root: root_slot,
                     saved_var_base: var_base,
                     saved_var_len: scratch.vars.len().to_u32(),
                     saved_range_base: scratch.ranges.len().to_u32(),
@@ -2171,24 +1861,23 @@ pub fn exec_vm(
                     scratch.vars.push(.Null)
                 }
                 cur_tmpl_id = tmpl_id
+                root_slot = arg_slot
                 dot = arg_slot
                 pc = callee.entry_pc
             },
             .Ret => {
                 if out.len() > max_out_abs {
-                    fail make_err(.OutputTooLarge, sealed.template_names[cur_tmpl_id.to_u64()].clone(), 0u32, 0u32, "rendered output exceeds max_output_bytes")
+                    fail make_err(.OutputTooLarge, sealed.template_names[cur_tmpl_id.to_u64()], 0u32, 0u32, "rendered output exceeds max_output_bytes")
                 }
                 if scratch.calls.len() == 0u64 {
                     return
                 }
-                let frame: CallFrame = match (try scratch.calls.pop()) {
-                    .Ok(f) => f,
-                    .Err(_) => return,
-                }
+                let frame: CallFrame = scratch.calls.pop() ?? return
                 scratch.vars.truncate(frame.saved_var_len.to_u64())
                 scratch.ranges.truncate(frame.saved_range_base.to_u64())
                 scratch.dot_stack.truncate(frame.saved_dot_stack_base.to_u64())
                 var_base = frame.saved_var_base
+                root_slot = frame.saved_root
                 dot = frame.saved_dot
                 cur_tmpl_id = frame.tmpl_id
                 pc = frame.return_pc

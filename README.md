@@ -5,9 +5,9 @@ A pure-Blood (`caps: []`, zero external dependencies), context-aware HTML templa
 ## Highlights
 
 - **Compile-time context-aware auto-escaping (`seal()`):** Tracks browser parser state across HTML text, quoted & unquoted attributes, URL attributes (`href`, `src`, `action`, `formaction`, `poster`, `xlink:href`, etc.), `srcset`/`imagesrcset`, `<script>` (values, strings, ES6 template literals, regex-vs-division `/`), `on*` event attributes (composed `[JsText, HtmlAttr]` / `[JsValue, HtmlAttr]`), `<style>` & `style="..."` (including 3-stage `[UrlFilter, CssText, HtmlAttr]` inside `url(...)`), RCDATA (`<textarea>`, `<title>`), `<meta http-equiv="refresh">`, and HTML comments (stripped at `seal()`).
-- **Fail-closed security:** Rejects dynamic tag/attribute names (`<{{.}}>`, `<div {{.}}="x">`), `srcdoc="{{.}}"`, dynamic `<script type="{{.}}">`, `<script type="importmap">` / `speculationrules` interpolations, dynamic `<meta charset>` / `<meta http-equiv="content-type">`, literal NUL bytes, `</script>` inside JS strings/comments, `${ {{.}} }` in JS template literals, ambiguous branch joins (`if`/`else`, quote-toggling `range`), and context-changing recursive templates at `seal()` time; parenthesizes negative top-level JS numbers (`(-1)`) to prevent `--1` syntax hazards.
-- **Ergonomic data & resource budgets:** Pass `@derive(std.Json)` structs directly via `render_struct<T: std.Json>` / `Value.encode<T>`, assemble mixed view models with `Value.builder()`, and enforce DoS limits (`max_output_bytes`, `max_loop_iterations`, `max_call_depth`, `strict_vars`) via `RenderOptions` with atomic `errdefer out.truncate(mark)` rollback.
-- **Zero-allocation steady-state rendering:** Proven with `@budget(max_heap_allocs: 0)` for both `Value` and zero-copy `std.json.Value` inputs via `render_into_with_scratch` / `render_json_into_with_scratch`, with atomic `errdefer out.truncate(mark)` rollback on error.
+- **Fail-closed security:** Rejects dynamic tag/attribute names (`<{{.}}>`, `<div {{.}}="x">`), names split across template chunks, partial URL schemes around actions, `srcdoc="{{.}}"`, dynamic `<script type="{{.}}">`, `<script type="importmap">` / `speculationrules` interpolations, dynamic `<meta charset>`, unsafe `<meta content>` interpolations, literal NUL bytes, `</script>` inside JS strings/comments, JavaScript template expressions (`${...}`), ambiguous branch joins (`if`/`else`, quote-toggling `range`), and context-changing recursive templates at `seal()` time; parenthesizes negative top-level JS numbers (`(-1)`) to prevent `--1` syntax hazards.
+- **Ergonomic data & resource budgets:** Pass `@derive(std.Json)` structs directly via `render_struct<T: std.Json>` / `Value.encode<T>`, assemble mixed view models with `Value.builder()`, and set output, loop, and recursion limits via `RenderOptions` with atomic `errdefer out.truncate(mark)` rollback.
+- **Reusable rendering buffers.** Allocation tests cover direct table rendering and `len` on both `Value` and `std.json.Value` inputs after warmup. Functions that construct new values, formatting, and buffer growth can still allocate.
 - **Bytecode VM + AVX2 SIMD escapers:** Single coalesced `lit_slab`, fused `EmitLitField1Html` super-instructions, direct borrowed-row list loops, per-PC Monomorphic Row PIC, and hybrid `u8x32` bitmask-draining SIMD escapers using `std.bytes.find_stop_nibble` + `SpareWriter`.
 - **Battle-tested against real Go `html/template` code:** Verified against Go `1.27.5` `html/template` (100% byte-for-byte parity on a 4,317-byte real production [Fold](https://github.com/grierj/fold) page combining `base.html` + 8 partials + page overrides, with 75/75 non-reflection Fold pages parsing and sealing cleanly).
 
@@ -63,7 +63,8 @@ pub struct UserCard {
 }
 
 let s = html.template.compile("<a href=\"{{.profile_url}}\">{{.name}} ({{.score}})</a>")?
-let html = s.render_struct("main", UserCard { name: "Grace", score: 99, profile_url: "https://example.com" })?
+let card = UserCard { name: "Grace", score: 99, profile_url: "https://example.com" }
+let html = s.render_struct("main", card)?
 
 // Or mix @derive(std.Json) structs with trusted Safe* wrappers via Value.builder():
 let b = html.template.Value.builder()
@@ -71,8 +72,19 @@ b.set_html("badge", html.template.SafeHtml.raw_trusted("<b>PRO</b>"))
 b.set_json("user", card)?
 b.set_int("count", 7)
 let opts = html.template.RenderOptions { max_output_bytes: 65_536, max_loop_iterations: 10_000, strict_vars: true }
-let out = s.render_with("main", b.finish(), opts)?
+let profile = html.template.compile("{{.badge}} {{.user.name}} ({{.count}})")?
+let out = profile.render_with("main", b.finish(), opts)?
 ```
+
+### Rendering behavior
+
+- With `strict_vars: true`, an evaluated field lookup that misses returns `UnknownVar`, including in conditions and nested paths. A present field containing `null` is valid. The builtins `and` and `or` stop as soon as the result is known.
+- Within a named template, `$` refers to the argument passed to that template. A `with` or `range` inside it changes `.` and preserves `$`.
+- Output limits count bytes appended during the call. A failed render restores the original buffer length. The output limit also bounds `printf` padding. It is not a memory cap on intermediate values or custom functions.
+- Use trusted template source. Pass external data as ordinary values. Only construct a `Safe*` wrapper when the content is already safe for that specific context.
+- Put a whole untrusted URL in one action (`href="{{.URL}}"`), or append actions after an established path, query, or trusted scheme. An action that could form part of a URL scheme is rejected at `seal()`.
+- The analyzer rejects actions in `<meta content="…">` even for descriptions and social previews. The supported exception is a refresh URL with `http-equiv="refresh"` first and a literal `url=` prefix, as in `<meta http-equiv="refresh" content="0;url={{.URL}}">`.
+- The benchmark `AstEngine` does not enforce `RenderOptions`; use `Sealed` for application rendering. Even with `Sealed`, output limits are checked after an action or loop body has appended, so cap input sizes separately when memory usage matters.
 
 ### Zero-Copy `std.json.Value` & Zero-Allocation `RenderScratch`
 
@@ -80,9 +92,9 @@ let out = s.render_with("main", b.finish(), opts)?
 let sealed = html.template.compile("<ul>{{range .items}}<li>{{.name}}</li>{{end}}</ul>")?
 let json_val = std.json.decode<std.json.Value>("{\"items\":[{\"name\":\"A & B\"}]}")?
 let scratch = html.template.RenderScratch.new()
-let out = std.bytes.Bytes.with_capacity(4096u64)
+let out = std.bytes.Bytes.with_capacity(4096)
 
-// Warm up once, then every subsequent call performs 0 heap allocations:
+// The first render sizes the buffers. Clear the output before reusing it for a new page.
 sealed.render_json_into_with_scratch("main", json_val, mut scratch, mut out)?
 ```
 
@@ -101,7 +113,7 @@ Exact companion API parity with `http.SafeHtml` (`as_str`, `into_str`, `raw_trus
 
 ## Performance: A/B Races & Go `html/template` Comparison
 
-Measured on Linux x86-64-v3 (AMD Ryzen 9 3900X), Blood `v0.0.19` (`blood bench --samples 30`, `-O3`) vs Go `1.27.5` (`go test -bench=. -benchmem -count=5`).
+Historical measurements on Linux x86-64-v3 (AMD Ryzen 9 3900X), Blood `v0.0.19` (`blood bench --samples 30`, `-O3`) vs Go `1.27.5` (`go test -bench=. -benchmem -count=5`).
 
 ### Head-to-Head: 200-Row × 10-Column Context-Escaped SSR Table (~44 KB HTML + URLs + `<script>` JSON)
 
@@ -151,6 +163,8 @@ The package is intentionally capability-free (`caps: []`) with zero third-party 
 | `bench_template.blood` / `ast_eval.blood` | 4-race `blood bench` A/B harness (can be excluded or moved under `bench/` when vendoring upstream) |
 
 ## Verification
+
+The benchmark suite includes template compilation (`bench_compile_table`), a title and row count (`bench_summary_200`), and full table rendering. Run the same benchmarks on both revisions and the same machine to compare local performance.
 
 ```sh
 blood check --all-errors

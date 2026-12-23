@@ -7,7 +7,7 @@ namespace html.template
 // Trusted context wrappers (exact `http.SafeHtml` companion API for easy merge)
 // ---------------------------------------------------------------------------
 
-/// HTML markup trusted to be emitted verbatim in HTML text / RCDATA contexts.
+/// Trusted markup for HTML text. Attributes and RCDATA still escape it.
 /// Matches `http.SafeHtml` companion signatures (`as_str`, `into_str`, `raw_trusted`).
 @derive(Eq, Show)
 pub struct SafeHtml {
@@ -299,13 +299,13 @@ pub struct EscPipeline {
 }
 
 priv fn esc_pipe1(a: EscStep) -> EscPipeline {
-    EscPipeline { s0: a, s1: .None, s2: .None, standalone_unquoted: false }
+    EscPipeline { s0: a }
 }
 
 priv fn esc_pipe2(a: EscStep, b: EscStep) -> EscPipeline {
-    EscPipeline { s0: a, s1: b, s2: .None, standalone_unquoted: false }
+    EscPipeline { s0: a, s1: b }
 }
 
 priv fn esc_pipe3(a: EscStep, b: EscStep, c: EscStep) -> EscPipeline {
-    EscPipeline { s0: a, s1: b, s2: c, standalone_unquoted: false }
+    EscPipeline { s0: a, s1: b, s2: c }
 }

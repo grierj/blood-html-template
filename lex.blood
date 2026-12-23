@@ -64,30 +64,6 @@ priv fn is_digit(b: u8) -> bool {
     b >= '0' && b <= '9'
 }
 
-priv fn trim_right_ascii_spaces(s: str) -> str {
-    let sb: [u8] = s
-    let n: u64 = sb.len()
-    let end: u64 = n
-    while end > 0u64 && is_ascii_space(sb[end - 1u64]) {
-        end -= 1u64
-    }
-    if end == n { return s.clone() }
-    let v: view str = s[0..end]
-    v.to_owned()
-}
-
-priv fn trim_left_ascii_spaces(s: str) -> str {
-    let sb: [u8] = s
-    let n: u64 = sb.len()
-    let start: u64 = 0u64
-    while start < n && is_ascii_space(sb[start]) {
-        start += 1u64
-    }
-    if start == 0u64 { return s.clone() }
-    let v: view str = s[start..n]
-    v.to_owned()
-}
-
 priv fn classify_ident(word: str) -> TokKind {
     if word == "if" { .KwIf }
     else if word == "else" { .KwElse }
@@ -112,26 +88,8 @@ priv fn hex_val(b: u8) -> Option<u8> {
     else { .None }
 }
 
-priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
-    if cp <= 0x7Fu32 {
-        out.push_byte(cp.to_u8())
-    } else if cp <= 0x7FFu32 {
-        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
-        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
-    } else if cp <= 0xFFFFu32 {
-        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
-        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
-        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
-    } else {
-        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
-        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
-        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
-        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
-    }
-}
-
-priv fn make_tok(kind: TokKind, text: str, line: u32, col: u32, start: u64, end: u64) -> Token {
-    Token { kind, text: text.clone(), int_val: 0i64, float_val: 0.0, line, col, start: start.to_u32(), end: end.to_u32(), spaced: false }
+priv fn make_tok(kind: TokKind, move text: str, line: u32, col: u32, start: u64, end: u64) -> Token {
+    Token { kind, text, int_val: 0, float_val: 0.0, line, col, start: start.to_u32(), end: end.to_u32() }
 }
 
 /// Lex `src` (named `tmpl_name`) into a flat stream of `Token`s ending with `TokKind.Eof`.
@@ -153,6 +111,9 @@ pub fn lex_template(tmpl_name: str, src: str) -> Vec<Token> fails { Error } {
             if pos + 1u64 < n && sb[pos] == '{' && sb[pos + 1u64] == '{' {
                 break
             }
+            if sb[pos] == 0 {
+                fail make_err(.UnsafeContext, tmpl_name, line, col, "literal NUL byte in template source is not allowed")
+            }
             if sb[pos] == '\n' {
                 line += 1u32
                 col = 1u32
@@ -169,12 +130,16 @@ pub fn lex_template(tmpl_name: str, src: str) -> Vec<Token> fails { Error } {
         }
 
         if pos > text_start {
-            let raw_v: view str = src[text_start..pos]
-            let s: str = raw_v.to_owned()
-            if trim_next_text { s = trim_left_ascii_spaces(s) }
-            if trim_prev_text { s = trim_right_ascii_spaces(s) }
-            if !s.is_empty() {
-                toks.push(make_tok(.Text, s, text_line, text_col, text_start, pos))
+            let start = text_start
+            let end = pos
+            if trim_next_text {
+                while start < end && is_ascii_space(sb[start]) { start += 1 }
+            }
+            if trim_prev_text {
+                while end > start && is_ascii_space(sb[end - 1]) { end -= 1 }
+            }
+            if start < end {
+                toks.push(make_tok(.Text, src[start..end].clone(), text_line, text_col, text_start, pos))
             }
         }
         trim_next_text = false
@@ -308,8 +273,8 @@ pub fn lex_template(tmpl_name: str, src: str) -> Vec<Token> fails { Error } {
                 while pos < n && is_ident_cont(sb[pos]) {
                     pos += 1u64; col += 1u32
                 }
-                let vname: str = { let vv: view str = src[name_start..pos]; vv.to_owned() }
-                toks.push(make_tok(.Var, vname, t_line, t_col, t_start, pos))
+                let vname: str = src[name_start..pos].clone()
+                toks.push(make_tok(.Var, move vname, t_line, t_col, t_start, pos))
             } else if c == '.' {
                 if pos + 1u64 < n && is_ident_start(sb[pos + 1u64]) {
                     pos += 1u64; col += 1u32
@@ -317,8 +282,8 @@ pub fn lex_template(tmpl_name: str, src: str) -> Vec<Token> fails { Error } {
                     while pos < n && is_ident_cont(sb[pos]) {
                         pos += 1u64; col += 1u32
                     }
-                    let fname: str = { let fv: view str = src[fstart..pos]; fv.to_owned() }
-                    let ftok = make_tok(.Field, fname, t_line, t_col, t_start, pos)
+                    let fname: str = src[fstart..pos].clone()
+                    let ftok = make_tok(.Field, move fname, t_line, t_col, t_start, pos)
                     ftok.spaced = had_space
                     toks.push(ftok)
                 } else {
@@ -376,7 +341,10 @@ pub fn lex_template(tmpl_name: str, src: str) -> Vec<Token> fails { Error } {
                                         .None => fail make_err(.Syntax, tmpl_name, line, col, "invalid \\u escape"),
                                     }
                                 }
-                                push_utf8_scalar(mut buf, cp)
+                                if cp >= 0xD800 && cp <= 0xDFFF {
+                                    fail make_err(.Syntax, tmpl_name, line, col, "invalid Unicode scalar")
+                                }
+                                let _ = buf.push_scalar(cp)
                                 pos += 4u64; col += 4u32
                             },
                             _ => fail make_err(.Syntax, tmpl_name, line, col, "unknown string escape"),
@@ -389,19 +357,19 @@ pub fn lex_template(tmpl_name: str, src: str) -> Vec<Token> fails { Error } {
                 if !done_str {
                     fail make_err(.Syntax, tmpl_name, t_line, t_col, "unterminated quoted string")
                 }
-                let decoded: str = buf.to_str() catch {
+                let decoded: str = buf.into_str() catch {
                     std.Malformed => fail make_err(.Syntax, tmpl_name, t_line, t_col, "invalid UTF-8 in string")
                 }
-                toks.push(make_tok(.String, decoded, t_line, t_col, t_start, pos))
+                toks.push(make_tok(.String, move decoded, t_line, t_col, t_start, pos))
             } else if c == '`' {
                 pos += 1u64; col += 1u32
                 let rstart: u64 = pos
                 let done_raw: bool = false
                 while pos < n {
                     if sb[pos] == '`' {
-                        let raw_s: str = { let rv: view str = src[rstart..pos]; rv.to_owned() }
+                        let raw_s: str = src[rstart..pos].clone()
                         pos += 1u64; col += 1u32
-                        toks.push(make_tok(.String, raw_s, t_line, t_col, t_start, pos))
+                        toks.push(make_tok(.String, move raw_s, t_line, t_col, t_start, pos))
                         done_raw = true
                         break
                     }
@@ -459,7 +427,7 @@ pub fn lex_template(tmpl_name: str, src: str) -> Vec<Token> fails { Error } {
                     if pos < n && (sb[pos] == '+' || sb[pos] == '-') { pos += 1u64; col += 1u32 }
                     while pos < n && is_digit(sb[pos]) { pos += 1u64; col += 1u32 }
                 }
-                let raw_num: str = { let nv: view str = src[t_start..pos]; nv.to_owned() }
+                let raw_num: str = src[t_start..pos].clone()
                 if is_float {
                     let fv_opt: Option<f64> = try std.num.parse_f64(raw_num)
                     match fv_opt {
@@ -477,9 +445,9 @@ pub fn lex_template(tmpl_name: str, src: str) -> Vec<Token> fails { Error } {
                 while pos < n && is_ident_cont(sb[pos]) {
                     pos += 1u64; col += 1u32
                 }
-                let word: str = { let wv: view str = src[t_start..pos]; wv.to_owned() }
+                let word: str = src[t_start..pos].clone()
                 let k = classify_ident(word)
-                toks.push(make_tok(k, word, t_line, t_col, t_start, pos))
+                toks.push(make_tok(k, move word, t_line, t_col, t_start, pos))
             } else {
                 fail make_err(.Syntax, tmpl_name, t_line, t_col, "unexpected character in action")
             }

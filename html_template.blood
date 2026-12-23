@@ -5,7 +5,7 @@
 /// - `Templates.new()` -> `.add(...)` / `.add_fn(...)` / `.add_try_fn(...)` / `.allow_url_scheme(...)` -> `.seal()`
 /// - `Sealed.render(name, data)` -> `SafeHtml`
 /// - `Sealed.render_into(name, data, mut out)` (atomic rollback via `errdefer out.truncate(mark)`)
-/// - `Sealed.render_into_with_scratch(name, data, mut scratch, mut out)` (0 heap allocations!)
+/// - `Sealed.render_into_with_scratch(name, data, mut scratch, mut out)` (reusable buffers)
 /// - `Sealed.render_json(name, json)` / `render_json_into` / `render_json_into_with_scratch` (zero-copy `std.json.Value`)
 /// - Standalone escapers (`html_text`, `html_attr`, `url_filter`, `url_query`, `js_text`, `js_value`, `css_text`, `css_value`).
 namespace html.template
@@ -37,26 +37,23 @@ pub fn Templates.add(mut t: Templates, name: str, text: str) fails { Error } {
 
 /// Register a pure custom template function.
 pub fn Templates.add_fn(mut t: Templates, name: str, f: fn([Value]) -> Value) {
-    for i in 0u64..t.func_names.len() {
-        if t.func_names[i] == name {
-            t.funcs[i] = .Pure { f }
-            return
-        }
-    }
-    t.func_names.push(name.clone())
-    t.funcs.push(.Pure { f })
+    t.register(name, .Pure { f })
 }
 
 /// Register a fallible custom template function.
 pub fn Templates.add_try_fn(mut t: Templates, name: str, f: fn([Value]) -> Result<Value, str>) {
-    for i in 0u64..t.func_names.len() {
+    t.register(name, .Fallible { f })
+}
+
+priv fn Templates.register(mut t: Templates, name: str, move func: Func) {
+    for i in 0..t.func_names.len() {
         if t.func_names[i] == name {
-            t.funcs[i] = .Fallible { f }
+            t.funcs[i] = func
             return
         }
     }
     t.func_names.push(name.clone())
-    t.funcs.push(.Fallible { f })
+    t.funcs.push(func)
 }
 
 /// Allow an additional URL scheme (e.g. `"irc"`, `"slack"`) in URL attributes alongside
@@ -93,7 +90,7 @@ priv fn Sealed.lookup_entry(s: Sealed, name: str) -> u32 fails { Error } {
 
 /// Render template `name` with `data` directly into `out` under explicit `options` using a caller-owned `RenderScratch`.
 /// Rolls back `out` to its initial length on error (`errdefer`).
-/// Steady-state allocations: **0 heap allocations** when `out` has capacity and `scratch` is reused!
+/// Direct field rendering can reuse all storage after warmup. Function calls may allocate.
 pub fn Sealed.render_into_with(
     s: Sealed,
     name: str,
@@ -110,7 +107,7 @@ pub fn Sealed.render_into_with(
 
 /// Render template `name` with `data` directly into `out` using a caller-owned `RenderScratch`.
 /// Rolls back `out` to its initial length on error (`errdefer`).
-/// Steady-state allocations: **0 heap allocations** when `out` has capacity and `scratch` is reused!
+/// Direct field rendering can reuse all storage after warmup. Function calls may allocate.
 pub fn Sealed.render_into_with_scratch(
     s: Sealed,
     name: str,
@@ -132,10 +129,12 @@ pub fn Sealed.render_into(s: Sealed, name: str, data: Value, mut out: std.bytes.
 pub fn Sealed.render_with(s: Sealed, name: str, data: Value, options: RenderOptions) -> SafeHtml fails { Error } {
     let id: u32 = s.lookup_entry(name)?
     let est: u64 = s.templates[id.to_u64()].est_bytes.to_u64()
-    let out = std.bytes.Bytes.with_capacity(est)
+    let out = std.bytes.Bytes.with_capacity(std.num.min(est, options.max_output_bytes))
     let scratch = RenderScratch.new()
     exec_vm(s, id, false, data, .Null, options, mut scratch, mut out)?
-    let txt: str = out.to_str() ?? ""
+    let txt = out.into_str() catch {
+        std.Malformed { .. } => fail make_err(.Runtime, name, 0, 0, "rendered output is not valid UTF-8"),
+    }
     SafeHtml.raw_trusted(move txt)
 }
 
@@ -180,10 +179,12 @@ pub fn Sealed.render_json_into(s: Sealed, name: str, data: std.json.Value, mut o
 pub fn Sealed.render_json_with(s: Sealed, name: str, data: std.json.Value, options: RenderOptions) -> SafeHtml fails { Error } {
     let id: u32 = s.lookup_entry(name)?
     let est: u64 = s.templates[id.to_u64()].est_bytes.to_u64()
-    let out = std.bytes.Bytes.with_capacity(est)
+    let out = std.bytes.Bytes.with_capacity(std.num.min(est, options.max_output_bytes))
     let scratch = RenderScratch.new()
     exec_vm(s, id, true, .Null, data, options, mut scratch, mut out)?
-    let txt: str = out.to_str() ?? ""
+    let txt = out.into_str() catch {
+        std.Malformed { .. } => fail make_err(.Runtime, name, 0, 0, "rendered output is not valid UTF-8"),
+    }
     SafeHtml.raw_trusted(move txt)
 }
 
@@ -226,54 +227,50 @@ pub fn Sealed.render_struct_into<T: std.Json>(
 pub fn html_text(s: str) -> str {
     let b = std.bytes.Bytes.with_capacity(s.len())
     escape_html_into(mut b, s)
-    b.to_str() ?? ""
+    b.into_str() ?? ""
 }
 
-pub fn html_attr(s: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(s.len())
-    escape_html_into(mut b, s)
-    b.to_str() ?? ""
-}
+pub fn html_attr(s: str) -> str { html_text(s) }
 
 pub fn html_attr_unquoted(s: str) -> str {
     let b = std.bytes.Bytes.with_capacity(s.len())
     escape_attr_unquoted_into(mut b, s)
-    b.to_str() ?? ""
+    b.into_str() ?? ""
 }
 
 pub fn url_filter(s: str) -> str {
     let b = std.bytes.Bytes.with_capacity(s.len())
     let empty: [str; 0] = []
     filter_url_into(mut b, s, empty)
-    b.to_str() ?? ""
+    b.into_str() ?? ""
 }
 
 pub fn url_query(s: str) -> str {
     let b = std.bytes.Bytes.with_capacity(s.len())
     escape_url_query_into(mut b, s)
-    b.to_str() ?? ""
+    b.into_str() ?? ""
 }
 
 pub fn js_text(s: str) -> str {
     let b = std.bytes.Bytes.with_capacity(s.len())
     escape_js_str_into(mut b, s)
-    b.to_str() ?? ""
+    b.into_str() ?? ""
 }
 
 pub fn js_value(v: Value) -> str {
     let b = std.bytes.Bytes.with_capacity(32u64)
     escape_js_val_into(mut b, v)
-    b.to_str() ?? ""
+    b.into_str() ?? ""
 }
 
 pub fn css_text(s: str) -> str {
     let b = std.bytes.Bytes.with_capacity(s.len())
     escape_css_str_into(mut b, s)
-    b.to_str() ?? ""
+    b.into_str() ?? ""
 }
 
 pub fn css_value(s: str) -> str {
     let b = std.bytes.Bytes.with_capacity(s.len())
     filter_css_val_into(mut b, s)
-    b.to_str() ?? ""
+    b.into_str() ?? ""
 }

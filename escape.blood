@@ -1008,6 +1008,73 @@ pub fn emit_str_with_pipeline(
     emit_bytes_with_pipeline(mut out, mut s1, mut s2, pipe, sb, extra_schemes)
 }
 
+priv fn emit_missing(mut out: std.bytes.Bytes, esc: EscPipeline) {
+    if esc.s0 is .JsValue {
+        out.push_str("null")
+    } else if esc.s0 is .JsRegexp {
+        out.push_str("(?:)")
+    } else if esc.standalone_unquoted {
+        out.push_str(SENTINEL_UNSAFE)
+    }
+}
+
+// A serialized value starts in s2. Once the first step has read it, the
+// second step can reuse that buffer for the outer attribute escaper.
+priv fn emit_buffered(
+    mut out: std.bytes.Bytes,
+    mut s1: std.bytes.Bytes,
+    mut s2: std.bytes.Bytes,
+    pipe: EscPipeline,
+    extra: [str],
+) {
+    if pipe.s1 is .None {
+        apply_step_bytes(mut out, pipe.s0, s2.view_of(), extra)
+        return
+    }
+    s1.clear()
+    apply_step_bytes(mut s1, pipe.s0, s2.view_of(), extra)
+    if pipe.s2 is .None {
+        apply_step_bytes(mut out, pipe.s1, s1.view_of(), extra)
+        return
+    }
+    s2.clear()
+    apply_step_bytes(mut s2, pipe.s1, s1.view_of(), extra)
+    apply_step_bytes(mut out, pipe.s2, s2.view_of(), extra)
+}
+
+priv fn emit_js_json_expression(mut out: std.bytes.Bytes, v: std.json.Value) {
+    match v {
+        .Number { value } if value.text.starts_with("-") => {
+            out.push_byte('(')
+            out.push_str(value.text)
+            out.push_byte(')')
+        },
+        _ => escape_js_json_into(mut out, v),
+    }
+}
+
+priv fn emit_js_expression(mut out: std.bytes.Bytes, v: Value) {
+    match v {
+        .Json { value } => emit_js_json_expression(mut out, value),
+        .Int { value } if value < 0 => {
+            out.push_byte('(')
+            out.push_i64(value)
+            out.push_byte(')')
+        },
+        .Float { value } => {
+            let text = std.text.show(value)
+            if text.starts_with("-") {
+                out.push_byte('(')
+                out.push_str(text)
+                out.push_byte(')')
+            } else {
+                out.push_str(text)
+            }
+        },
+        _ => escape_js_val_into(mut out, v),
+    }
+}
+
 /// Apply an `EscPipeline` to a `std.json.Value` directly without cloning or intermediate `str` allocations.
 pub fn emit_json_with_pipeline(
     mut out: std.bytes.Bytes,
@@ -1020,32 +1087,16 @@ pub fn emit_json_with_pipeline(
     if pipe.s0 is .Drop { return }
     if pipe.s0 is .JsValue {
         if pipe.s1 is .None {
-            match v {
-                .Number { value } if value.text.starts_with("-") => {
-                    out.push_byte('(')
-                    out.push_str(value.text)
-                    out.push_byte(')')
-                },
-                _ => escape_js_json_into(mut out, v),
-            }
+            emit_js_json_expression(mut out, v)
         } else {
             s1.clear()
-            match v {
-                .Number { value } if value.text.starts_with("-") => {
-                    s1.push_byte('(')
-                    s1.push_str(value.text)
-                    s1.push_byte(')')
-                },
-                _ => escape_js_json_into(mut s1, v),
-            }
+            emit_js_json_expression(mut s1, v)
             apply_step_bytes(mut out, pipe.s1, s1.view_of(), extra_schemes)
         }
         return
     }
     match v {
-        .Null => {
-            if pipe.standalone_unquoted { out.push_str(SENTINEL_UNSAFE) }
-        },
+        .Null => emit_missing(mut out, pipe),
         .Bool { value } => {
             let txt: str = if value { "true" } else { "false" }
             emit_str_with_pipeline(mut out, mut s1, mut s2, pipe, txt, extra_schemes)
@@ -1059,13 +1110,7 @@ pub fn emit_json_with_pipeline(
         _ => {
             s2.clear()
             escape_js_json_into(mut s2, v)
-            if pipe.s1 is .None {
-                apply_step_bytes(mut out, pipe.s0, s2.view_of(), extra_schemes)
-            } else {
-                s1.clear()
-                apply_step_bytes(mut s1, pipe.s0, s2.view_of(), extra_schemes)
-                apply_step_bytes(mut out, pipe.s1, s1.view_of(), extra_schemes)
-            }
+            emit_buffered(mut out, mut s1, mut s2, pipe, extra_schemes)
         },
     }
 }
@@ -1082,42 +1127,16 @@ pub fn emit_value_with_pipeline(
     if pipe.s0 is .Drop { return }
     if pipe.s0 is .JsValue {
         if pipe.s1 is .None {
-            match v {
-                .Int { value } if value < 0i64 => {
-                    out.push_byte('(')
-                    out.push_i64(value)
-                    out.push_byte(')')
-                },
-                .Float { value } if value < 0.0 => {
-                    out.push_byte('(')
-                    out.push_str(std.text.show(value))
-                    out.push_byte(')')
-                },
-                _ => escape_js_val_into(mut out, v),
-            }
+            emit_js_expression(mut out, v)
         } else {
             s1.clear()
-            match v {
-                .Int { value } if value < 0i64 => {
-                    s1.push_byte('(')
-                    s1.push_i64(value)
-                    s1.push_byte(')')
-                },
-                .Float { value } if value < 0.0 => {
-                    s1.push_byte('(')
-                    s1.push_str(std.text.show(value))
-                    s1.push_byte(')')
-                },
-                _ => escape_js_val_into(mut s1, v),
-            }
+            emit_js_expression(mut s1, v)
             apply_step_bytes(mut out, pipe.s1, s1.view_of(), extra_schemes)
         }
         return
     }
     match v {
-        .Null => {
-            if pipe.standalone_unquoted { out.push_str(SENTINEL_UNSAFE) }
-        },
+        .Null => emit_missing(mut out, pipe),
         .Bool { value } => {
             let txt: str = if value { "true" } else { "false" }
             if pipe.s0 is .HtmlText || pipe.s0 is .HtmlAttr || pipe.s0 is .HtmlAttrUnquoted || pipe.s0 is .Rcdata {
@@ -1132,13 +1151,7 @@ pub fn emit_value_with_pipeline(
             } else {
                 s2.clear()
                 s2.push_i64(value)
-                if pipe.s1 is .None {
-                    apply_step_bytes(mut out, pipe.s0, s2.view_of(), extra_schemes)
-                } else {
-                    s1.clear()
-                    apply_step_bytes(mut s1, pipe.s0, s2.view_of(), extra_schemes)
-                    apply_step_bytes(mut out, pipe.s1, s1.view_of(), extra_schemes)
-                }
+                emit_buffered(mut out, mut s1, mut s2, pipe, extra_schemes)
             }
         },
         .Uint { value } => {
@@ -1147,13 +1160,7 @@ pub fn emit_value_with_pipeline(
             } else {
                 s2.clear()
                 s2.push_u64(value)
-                if pipe.s1 is .None {
-                    apply_step_bytes(mut out, pipe.s0, s2.view_of(), extra_schemes)
-                } else {
-                    s1.clear()
-                    apply_step_bytes(mut s1, pipe.s0, s2.view_of(), extra_schemes)
-                    apply_step_bytes(mut out, pipe.s1, s1.view_of(), extra_schemes)
-                }
+                emit_buffered(mut out, mut s1, mut s2, pipe, extra_schemes)
             }
         },
         .Float { value } => {
@@ -1212,13 +1219,7 @@ pub fn emit_value_with_pipeline(
         .List { .. } | .Map { .. } => {
             s2.clear()
             escape_js_val_into(mut s2, v)
-            if pipe.s1 is .None {
-                apply_step_bytes(mut out, pipe.s0, s2.view_of(), extra_schemes)
-            } else {
-                s1.clear()
-                apply_step_bytes(mut s1, pipe.s0, s2.view_of(), extra_schemes)
-                apply_step_bytes(mut out, pipe.s1, s1.view_of(), extra_schemes)
-            }
+            emit_buffered(mut out, mut s1, mut s2, pipe, extra_schemes)
         },
     }
 }

@@ -1,0 +1,38 @@
+namespace html.template
+
+priv fn audit_reject(src: str) -> bool {
+    match (try compile(src)) {
+        .Err(e) => e.kind == .UnsafeContext,
+        .Ok(_) => false,
+    }
+}
+
+test "audit reverse meta refresh" {
+    assert(audit_reject("<meta content=\"0;url={{.}}\" http-equiv=\"refresh\">"))
+    assert(audit_reject("<meta http-equiv=\"re&#102;resh\" content=\"0;url={{.}}\">"))
+    assert(audit_reject("<me{{/*x*/}}ta content=\"0;url={{.}}\" http-equiv=\"refresh\">"))
+}
+
+test "audit regular meta refresh" {
+    let s = compile("<meta http-equiv=\"refresh\" content=\"0;url={{.}}\">")?
+    let got = s.render("main", Value.str("javascript:alert(1)"))?.into_str()
+    assert(got == "<meta http-equiv=\"refresh\" content=\"0;url=#ZbloodZ\">")
+}
+
+test "audit split URL schemes" {
+    assert(audit_reject("<a hr{{/*x*/}}ef=\"{{.}}\">x</a>"))
+    assert(audit_reject("<div on{{/*x*/}}click=\"{{.}}\"></div>"))
+    assert(audit_reject("<a href=\"java{{.}}\">x</a>"))
+    assert(audit_reject("<a href=\"{{.}}:alert(1)\">x</a>"))
+    assert(audit_reject("<a href=\"{{.}}&#58;alert(1)\">x</a>"))
+    assert(audit_reject("<a href=\"{{.}}{{.}}\">x</a>"))
+    assert(audit_reject("<img srcset=\"java{{.}}:\">"))
+    assert(audit_reject("<img srcset=\"{{.}}:alert(1)\">"))
+    assert(audit_reject("<div style=\"background:url('java{{.}}:')\"></div>"))
+    assert(audit_reject("<div style=\"background:url('{{.}}:alert(1)')\"></div>"))
+    assert(audit_reject("<div style=\"background:url('{{.}}\\\\3a alert(1)')\"></div>"))
+}
+
+test "audit nested JavaScript template expression" {
+    assert(audit_reject("<script>const x = `$${ {a: 1} + {{.}} }`;</script>"))
+}

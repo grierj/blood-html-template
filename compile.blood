@@ -104,6 +104,7 @@ pub enum Instr {
     // Control flow
     Jump { target: u32 }
     JumpIfFalse { target: u32 }
+    ShortCircuit { target: u32, on_truthy: bool }
     WithEnter { else_target: u32 }
     WithExit
     RangeEnter { else_target: u32, body_end_pc: u32, key_var: u16, val_var: u16, is_fast_list: bool }
@@ -164,36 +165,34 @@ priv struct Compiler {
     pub next_var: u16
     pub scopes: Vec<VarScope>
     pub loops: Vec<LoopTargets>
-    pub est_bytes: u32
+    pub est_bytes: u64
     pub block_start_pc: u32
 }
 
 priv fn Compiler.intern_field(mut c: Compiler, name: str) -> u16 {
-    match (try c.field_map.get(name)) {
-        .Ok(id) => id,
-        .Err(_) => {
-            let id: u16 = c.fields.len().to_u16()
-            c.fields.push(name.clone())
-            c.field_map.insert(name.clone(), id)
-            id
-        },
-    }
-}
-
-priv fn Compiler.alloc_pic(mut c: Compiler) -> u16 {
-    let id: u16 = c.pic_count
-    if c.pic_count < 0xFFFEu16 {
-        c.pic_count += 1u16
-    }
+    if c.field_map.lookup(name) is .Some(id) { return id }
+    let id = c.fields.len().to_u16()
+    c.fields.push(name.clone())
+    c.field_map.insert(name.clone(), id)
     id
 }
 
-priv fn Compiler.alloc_pics(mut c: Compiler, count: u16) -> u16 {
-    let base: u16 = c.pic_count
-    if c.pic_count.to_u32() + count.to_u32() < 0xFFFEu32 {
-        c.pic_count += count
+priv fn Compiler.alloc_pics(mut c: Compiler, count: u16) -> u16 fails { Error } {
+    if count > std.u16.MAX - c.pic_count {
+        fail make_err(.Syntax, c.cur_tmpl, 0, 0, "too many field lookups in template set")
     }
+    let base = c.pic_count
+    c.pic_count += count
     base
+}
+
+priv fn Compiler.alloc_var(mut c: Compiler) -> u16 fails { Error } {
+    if c.next_var == NO_VAR {
+        fail make_err(.Syntax, c.cur_tmpl, 0, 0, "too many template variables")
+    }
+    let slot = c.next_var
+    c.next_var += 1
+    slot
 }
 
 priv fn Compiler.push_scope(mut c: Compiler) {
@@ -206,9 +205,8 @@ priv fn Compiler.pop_scope(mut c: Compiler) {
     }
 }
 
-priv fn Compiler.declare_var(mut c: Compiler, name: str) -> u16 {
-    let slot: u16 = c.next_var
-    c.next_var += 1u16
+priv fn Compiler.declare_var(mut c: Compiler, name: str) -> u16 fails { Error } {
+    let slot = c.alloc_var()?
     let top: u64 = c.scopes.len() - 1u64
     c.scopes[top].bindings.push((name.clone(), slot))
     slot
@@ -233,9 +231,8 @@ priv fn Compiler.emit_lit(mut c: Compiler, src: [u8], start: u32, len: u32) {
     if len == 0u32 { return }
     let slab_start: u32 = c.lit_slab.len().to_u32()
     let s64: u64 = start.to_u64()
-    let e64: u64 = s64 + len.to_u64()
-    for i in s64..e64 { c.lit_slab.push(src[i]) }
-    c.est_bytes += len
+    c.lit_slab.push_bytes(src[s64..(s64 + len.to_u64())])
+    c.est_bytes += len.to_u64()
 
     // Coalesce with immediately preceding `EmitLit` ONLY within the same basic block
     if c.code.len().to_u32() > c.block_start_pc {
@@ -255,8 +252,7 @@ priv fn Compiler.add_field_chain(mut c: Compiler, arena: ParsedArena, start: u32
     let out_start: u32 = c.field_chains.len().to_u32()
     for i in 0u16..len {
         let sidx: u32 = arena.field_segs[(start + i.to_u32()).to_u64()]
-        let fname: str = arena.strings[sidx.to_u64()].clone()
-        let fid: u16 = c.intern_field(fname)
+        let fid = c.intern_field(arena.strings[sidx.to_u64()])
         c.field_chains.push(fid)
     }
     out_start
@@ -289,13 +285,13 @@ priv fn compile_arg(mut c: Compiler, arena: ParsedArena, arg: Arg) fails { Error
         .FieldChain { start, len } => {
             if len == 1u16 {
                 let sidx: u32 = arena.field_segs[start.to_u64()]
-                let fid: u16 = c.intern_field(arena.strings[sidx.to_u64()].clone())
-                let pic: u16 = c.alloc_pic()
+                let pic: u16 = c.alloc_pics(1)?
+                let fid: u16 = c.intern_field(arena.strings[sidx.to_u64()])
                 c.code.push(.PushDotField1 { field_id: fid, pic_id: pic })
             } else {
                 c.code.push(.PushDot)
+                let pic_base: u16 = c.alloc_pics(len)?
                 let seg_start: u32 = c.add_field_chain(arena, start, len)
-                let pic_base: u16 = c.alloc_pics(len)
                 c.code.push(.GetFieldChain { seg_start, seg_len: len, pic_base })
             }
         },
@@ -312,12 +308,12 @@ priv fn compile_arg(mut c: Compiler, arena: ParsedArena, arg: Arg) fails { Error
             }
             if len == 1u16 {
                 let sidx: u32 = arena.field_segs[start.to_u64()]
-                let fid: u16 = c.intern_field(arena.strings[sidx.to_u64()].clone())
-                let pic: u16 = c.alloc_pic()
+                let pic: u16 = c.alloc_pics(1)?
+                let fid: u16 = c.intern_field(arena.strings[sidx.to_u64()])
                 c.code.push(.GetField1 { field_id: fid, pic_id: pic })
             } else if len > 1u16 {
+                let pic_base: u16 = c.alloc_pics(len)?
                 let seg_start: u32 = c.add_field_chain(arena, start, len)
-                let pic_base: u16 = c.alloc_pics(len)
                 c.code.push(.GetFieldChain { seg_start, seg_len: len, pic_base })
             }
         },
@@ -329,12 +325,12 @@ priv fn compile_arg(mut c: Compiler, arena: ParsedArena, arg: Arg) fails { Error
             compile_arg(mut c, arena, base)?
             if len == 1u16 {
                 let sidx: u32 = arena.field_segs[start.to_u64()]
-                let fid: u16 = c.intern_field(arena.strings[sidx.to_u64()].clone())
-                let pic: u16 = c.alloc_pic()
+                let pic: u16 = c.alloc_pics(1)?
+                let fid: u16 = c.intern_field(arena.strings[sidx.to_u64()])
                 c.code.push(.GetField1 { field_id: fid, pic_id: pic })
             } else if len > 1u16 {
+                let pic_base: u16 = c.alloc_pics(len)?
                 let seg_start: u32 = c.add_field_chain(arena, start, len)
-                let pic_base: u16 = c.alloc_pics(len)
                 c.code.push(.GetFieldChain { seg_start, seg_len: len, pic_base })
             }
         },
@@ -348,12 +344,9 @@ priv fn compile_arg(mut c: Compiler, arena: ParsedArena, arg: Arg) fails { Error
 
 priv fn compile_call_by_name(mut c: Compiler, fname: str, argc: u16, line: u32, col: u32) fails { Error } {
     // User-registered functions take priority over builtins (matching Go's FuncMap)
-    match (try c.func_map.get(fname)) {
-        .Ok(fn_id) => {
-            c.code.push(.CallUserFunc { fn_id, argc })
-            return
-        },
-        .Err(_) => (),
+    if c.func_map.lookup(fname) is .Some(fn_id) {
+        c.code.push(.CallUserFunc { fn_id, argc })
+        return
     }
     match resolve_builtin(fname) {
         .Some(id) => {
@@ -365,37 +358,35 @@ priv fn compile_call_by_name(mut c: Compiler, fname: str, argc: u16, line: u32, 
 
 priv fn compile_cmd(mut c: Compiler, arena: ParsedArena, cmd: Cmd, has_piped_in: bool) fails { Error } {
     let first: Arg = arena.args[cmd.arg_start.to_u64()]
-    if first.kind is .Ident {
-        let str_idx: u32 = match first.kind {
-            .Ident { str_idx } => str_idx,
-            _ => 0u32,
+    if first.kind is .Ident { str_idx } {
+        let fname = arena.strings[str_idx.to_u64()]
+        let argc = if has_piped_in { cmd.arg_len } else { cmd.arg_len - 1u16 }
+
+        // A pipeline supplies the last argument. Save it while evaluating explicit arguments.
+        let saved = if has_piped_in && cmd.arg_len > 1 {
+            let slot = c.alloc_var()?
+            c.code.push(.PopStoreVar { var_slot: slot })
+            slot
+        } else { NO_VAR }
+
+        // Compile every operand for validation, but skip unreachable ones at runtime.
+        let lazy = argc > 1 && (fname == "and" || fname == "or") && !c.func_map.contains(fname)
+        let jumps: Vec<u64> = []
+        for i in 1u16..cmd.arg_len {
+            compile_arg(mut c, arena, arena.args[(cmd.arg_start + i.to_u32()).to_u64()])?
+            if lazy && i < argc {
+                jumps.push(c.code.len())
+                c.code.push(.ShortCircuit { target: 0, on_truthy: fname == "or" })
+            }
         }
-        let fname: str = arena.strings[str_idx.to_u64()].clone()
-        // Note: if `has_piped_in`, the previous pipeline stage's result is ALREADY on top of the stack,
-        // and in Go templates it becomes the LAST argument to the function!
-        // We push explicit args first? Wait: if piped_in is already below explicit args,
-        // we can handle that cleanly: if `!has_piped_in`, just push args 1..len and call(len-1).
-        // If `has_piped_in`, push explicit args 1..len... wait: then piped_in would be FIRST, not LAST!
-        // Let's fix that cleanly: save piped_in? Even simpler:
-        // In Go templates, `a | fn b c` passes `(b, c, a)`!
-        // If `cmd.arg_len == 1` (the 99% case: `x | upper`), `piped_in` IS the only arg, so stack is `[x]` and `argc = 1`!
-        // If `cmd.arg_len > 1` (e.g. `x | printf "%s"`), use a scratch local var to stash `piped_in`, push `b, c`, push `stash`, call!
-        if !has_piped_in {
-            for i in 1u16..cmd.arg_len {
-                compile_arg(mut c, arena, arena.args[(cmd.arg_start + i.to_u32()).to_u64()])?
+        if saved != NO_VAR { c.code.push(.PushVar { var_slot: saved }) }
+        if lazy {
+            let target = c.code.len().to_u32()
+            for pc in jumps {
+                c.code[pc] = .ShortCircuit { target, on_truthy: fname == "or" }
             }
-            compile_call_by_name(mut c, fname, cmd.arg_len - 1u16, cmd.line, cmd.col)?
-        } else if cmd.arg_len == 1u16 {
-            compile_call_by_name(mut c, fname, 1u16, cmd.line, cmd.col)?
         } else {
-            let tmp_slot: u16 = c.next_var
-            c.next_var += 1u16
-            c.code.push(.PopStoreVar { var_slot: tmp_slot })
-            for i in 1u16..cmd.arg_len {
-                compile_arg(mut c, arena, arena.args[(cmd.arg_start + i.to_u32()).to_u64()])?
-            }
-            c.code.push(.PushVar { var_slot: tmp_slot })
-            compile_call_by_name(mut c, fname, cmd.arg_len, cmd.line, cmd.col)?
+            compile_call_by_name(mut c, fname, argc, cmd.line, cmd.col)?
         }
         return
     }
@@ -426,14 +417,14 @@ priv fn try_compile_fused_action(mut c: Compiler, arena: ParsedArena, pipe_idx: 
     match arg.kind {
         .Dot => {
             c.code.push(.EmitDotEsc { esc })
-            c.est_bytes += 16u32
+            c.est_bytes += 16
             true
         },
         .FieldChain { start, len } => {
             if len == 1u16 {
                 let sidx: u32 = arena.field_segs[start.to_u64()]
-                let fid: u16 = c.intern_field(arena.strings[sidx.to_u64()].clone())
-                let pic: u16 = c.alloc_pic()
+                let pic: u16 = c.alloc_pics(1)?
+                let fid: u16 = c.intern_field(arena.strings[sidx.to_u64()])
                 let is_simple_html: bool = ((esc.s0 is .HtmlText) || (esc.s0 is .HtmlAttr)) && (esc.s1 is .None) && !esc.standalone_unquoted
                 let allow_safe_html: bool = esc.s0 is .HtmlText
                 // Fuse with immediately preceding `EmitLit` in the same basic block!
@@ -446,7 +437,7 @@ priv fn try_compile_fused_action(mut c: Compiler, arena: ParsedArena, pipe_idx: 
                             } else {
                                 c.code[last_idx] = .EmitLitField1Esc { lit_start: ls, lit_len: ll, field_id: fid, pic_id: pic, esc }
                             }
-                            c.est_bytes += 16u32
+                            c.est_bytes += 16
                             return true
                         },
                         _ => (),
@@ -458,11 +449,11 @@ priv fn try_compile_fused_action(mut c: Compiler, arena: ParsedArena, pipe_idx: 
                     c.code.push(.EmitField1Esc { field_id: fid, pic_id: pic, esc })
                 }
             } else {
+                let pic_base: u16 = c.alloc_pics(len)?
                 let seg_start: u32 = c.add_field_chain(arena, start, len)
-                let pic_base: u16 = c.alloc_pics(len)
                 c.code.push(.EmitFieldChainEsc { seg_start, seg_len: len, pic_base, esc })
             }
-            c.est_bytes += 16u32
+            c.est_bytes += 16
             true
         },
         .VarChain { var_idx, start: _, len } if len == 0u16 => {
@@ -473,7 +464,7 @@ priv fn try_compile_fused_action(mut c: Compiler, arena: ParsedArena, pipe_idx: 
                 .None => fail make_err(.UnknownVar, c.cur_tmpl, arg.line, arg.col, "undefined variable \"$$${vname}\""),
             }
             c.code.push(.EmitVarEsc { var_slot: slot, esc })
-            c.est_bytes += 16u32
+            c.est_bytes += 16
             true
         },
         _ => false,
@@ -489,7 +480,7 @@ priv fn bind_pipe_single_var(mut c: Compiler, arena: ParsedArena, pipe: Pipe, po
             .None => fail make_err(.UnknownVar, c.cur_tmpl, pipe.line, pipe.col, "cannot assign to undefined variable \"$$${vname}\""),
         }
     } else {
-        c.declare_var(vname)
+        c.declare_var(vname)?
     }
     if pop_value {
         c.code.push(.PopStoreVar { var_slot: slot })
@@ -528,7 +519,7 @@ priv fn compile_spec_list(
                 } else if !try_compile_fused_action(mut c, arena, pipe_idx, esc)? {
                     compile_pipeline_value(mut c, arena, pipe_idx)?
                     c.code.push(.EmitTopEsc { esc })
-                    c.est_bytes += 16u32
+                    c.est_bytes += 16
                 }
             },
             .If { pipe_idx, then_start, then_len, else_start, else_len } => {
@@ -610,7 +601,7 @@ priv fn compile_spec_list(
                             .None => fail make_err(.UnknownVar, c.cur_tmpl, pipe.line, pipe.col, "undefined variable \"$$${kname}\""),
                         }
                     } else {
-                        c.declare_var(kname)
+                        c.declare_var(kname)?
                     }
                     val_var = if pipe.is_assign {
                         match c.lookup_var(vname) {
@@ -618,7 +609,7 @@ priv fn compile_spec_list(
                             .None => fail make_err(.UnknownVar, c.cur_tmpl, pipe.line, pipe.col, "undefined variable \"$$${vname}\""),
                         }
                     } else {
-                        c.declare_var(vname)
+                        c.declare_var(vname)?
                     }
                 } else if pipe.var1_idx != NO_NODE {
                     let vname: str = arena.strings[pipe.var1_idx.to_u64()].clone()
@@ -628,7 +619,7 @@ priv fn compile_spec_list(
                             .None => fail make_err(.UnknownVar, c.cur_tmpl, pipe.line, pipe.col, "undefined variable \"$$${vname}\""),
                         }
                     } else {
-                        c.declare_var(vname)
+                        c.declare_var(vname)?
                     }
                 }
 
@@ -638,10 +629,11 @@ priv fn compile_spec_list(
                 c.block_start_pc = body_pc
 
                 c.loops.push(LoopTargets { break_patches: [], cont_patches: [] })
-                let before_est: u32 = c.est_bytes
+                let before_est = c.est_bytes
                 compile_spec_list(mut c, arena, spec, body_start, body_len)?
-                let body_est: u32 = c.est_bytes - before_est
-                c.est_bytes += body_est * 4u32
+                // Nested loops should not multiply a speculative reservation without bound.
+                let body_est = c.est_bytes - before_est
+                c.est_bytes += std.num.min(body_est * 4, 65_536)
 
                 let next_pc: u32 = c.code.len().to_u32()
                 c.block_start_pc = next_pc
@@ -660,10 +652,7 @@ priv fn compile_spec_list(
                     }
                 }
 
-                let lt: LoopTargets = match (try c.loops.pop()) {
-                    .Ok(v) => v,
-                    .Err(_) => LoopTargets { break_patches: [], cont_patches: [] },
-                }
+                let lt = c.loops.pop() ?? LoopTargets { break_patches: [], cont_patches: [] }
                 for i in 0u64..lt.cont_patches.len() {
                     c.code[lt.cont_patches[i].to_u64()] = .Jump { target: next_pc }
                 }
@@ -718,7 +707,7 @@ priv fn compile_spec_list(
                 } else {
                     c.code.push(.CallTemplate { tmpl_id: spec_id, has_arg: false })
                 }
-                c.est_bytes += 64u32
+                c.est_bytes += 64
             },
         }
     }
@@ -732,6 +721,9 @@ pub fn compile_specialized(
     move funcs: Vec<Func>,
     move extra_schemes: Vec<str>,
 ) -> Sealed fails { Error } {
+    if func_names.len() > std.u16.MAX.to_u64() + 1 {
+        fail make_err(.Syntax, "", 0, 0, "too many registered template functions")
+    }
     let f_map: Map<str, u16> = Map.new()
     for i in 0u64..func_names.len() {
         f_map.insert(func_names[i].clone(), i.to_u16())
@@ -752,7 +744,7 @@ pub fn compile_specialized(
         next_var: 0u16,
         scopes: [],
         loops: [],
-        est_bytes: 0u32,
+        est_bytes: 0,
         block_start_pc: 0u32,
     }
 
@@ -767,7 +759,7 @@ pub fn compile_specialized(
         c.next_var = 0u16
         c.scopes.clear()
         c.loops.clear()
-        c.est_bytes = 64u32
+        c.est_bytes = 64
         c.push_scope()
         compile_spec_list(mut c, arena, spec, spec.templates[i].root_start, spec.templates[i].root_len)?
         c.pop_scope()
@@ -775,7 +767,7 @@ pub fn compile_specialized(
         compiled_tmpls.push(CompiledTemplate {
             entry_pc,
             var_count: c.next_var,
-            est_bytes: c.est_bytes,
+            est_bytes: std.num.min(c.est_bytes, 1_048_576).to_u32(),
         })
     }
 

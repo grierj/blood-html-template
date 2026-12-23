@@ -203,6 +203,11 @@ test "xss: css values, strings, url() 3-stage pipeline, and rcdata" {
     assert(render_one("<textarea>{{.}}</textarea>", Value.html(SafeHtml.raw_trusted("</textarea><script>x</script>")))? == "<textarea>&lt;/textarea&gt;&lt;script&gt;x&lt;/script&gt;</textarea>")
 }
 
+test "each CSS url starts with independent scheme tracking" {
+    let src = "<style>p{background:url(base),url('{{.}}'),url(\"{{.}}\"),url({{.}})}</style>"
+    assert(render_one(src, Value.str("tile"))? == "<style>p{background:url(base),url('tile'),url(\"tile\"),url(tile)}</style>")
+}
+
 test "xss: trusted Safe* wrappers and tag-space SafeAttr" {
     assert(render_one("<div>{{.}}</div>", Value.html(SafeHtml.raw_trusted("<b>ok</b>")))? == "<div><b>ok</b></div>")
     assert(render_one("<div {{.}}>x</div>", Value.attr(SafeAttr.raw_trusted("data-ok=\"1\"")))? == "<div data-ok=\"1\">x</div>")
@@ -396,4 +401,177 @@ test "hardening from #2003: negative JS numbers, meta charset, importmap, specul
     assert(expect_seal_err("<meta http-equiv=\"content-type\" content=\"{{.}}\">", .UnsafeContext))
     assert(expect_seal_err("<script type=\"importmap\">{\"imports\":{\"a\":{{.}}}}</script>", .UnsafeContext))
     assert(expect_seal_err("<script type=\"speculationrules\">{\"prefetch\":[{{.}}]}</script>", .UnsafeContext))
+}
+
+test "strict field lookup is independent of fusion, chaining and expression position" {
+    let opts = RenderOptions { strict_vars: true }
+    let data = Value.map([("ok", Value.null())])
+    let json = std.json.decode<std.json.Value>("{\"ok\":null}")?
+    let scratch = RenderScratch.new()
+    let out = std.bytes.Bytes.new()
+    out.push_str("keep")
+    for src in ["{{.absent}}", "{{.ok}}{{.absent}}", "{{.ok.absent}}", "{{if .absent}}yes{{end}}", "{{len .absent}}", "{{$$v := .}}{{$$v.absent}}", "{{$$.ok.absent}}", "<script>{{.ok}}{{.absent}}</script>"] {
+        let s = compile(src)?
+        let .Err(e) = try s.render_into_with("main", data, opts, mut scratch, mut out) else { assert(false); return }
+        assert(e.kind is .UnknownVar && e.template == "main" && e.message.contains(".absent"))
+        let .Err(j) = try s.render_json_into_with("main", json, opts, mut scratch, mut out) else { assert(false); return }
+        assert(j.kind is .UnknownVar)
+        assert(out.to_str()? == "keep")
+    }
+    let s = compile("{{.ok}}!")?
+    s.render_into_with("main", data, opts, mut scratch, mut out)?
+    assert(out.to_str()? == "keep!")
+}
+
+test "optimized ranges preserve literals and escaping across mixed row types" {
+    let s = compile("{{range .}}<input value={{.name}}>[{{.name}}]{{end}}")?
+    let j = std.json.decode<std.json.Value>("[null,{\"name\":\"A&B\"},42]")?
+    let rows = Value.list([.Null, Value.encode(UserCard { name: "A&B", score: 1, profile_url: "" })?, Value.int(42)])
+    let expected = "<input value=ZbloodZ>[]<input value=A&amp;B>[A&amp;B]<input value=ZbloodZ>[]"
+    assert(s.render_json("main", j)?.into_str() == expected)
+    assert(s.render("main", rows)?.into_str() == expected)
+}
+
+test "template calls rebind the dollar root and restore the caller" {
+    let src = "{{define \"child\"}}{{$$.name}}:{{.name}}{{end}}{{template \"child\" .child}}|{{$$.name}}"
+    let data = Value.map([("name", Value.str("outer")), ("child", Value.map([("name", Value.str("inner"))]))])
+    assert(render_one(src, data)? == "inner:inner|outer")
+}
+
+test "break and continue unwind nested with scopes" {
+    let data = Value.map([("name", Value.str("outer")), ("rows", Value.list([Value.int(1), Value.int(2)]))])
+    assert(render_one("{{range .rows}}{{with .}}{{.}}{{continue}}{{end}}{{end}}:{{.name}}", data)? == "12:outer")
+    assert(render_one("{{range .rows}}{{with .}}{{with .}}{{.}}{{break}}{{end}}{{end}}{{end}}:{{.name}}", data)? == "1:outer")
+}
+
+test "and and or stop before errors while still validating all arguments" {
+    let t = Templates.new()
+    t.add_try_fn("check", fn_fail_on_bad)
+    t.add("main", "{{and false (check \"boom\")}}|{{or \"ok\" (check \"boom\")}}|{{and true .}}|{{. | or false}}")?
+    let s = t.seal()?
+    assert(s.render("main", Value.str("<x>"))?.into_str() == "false|ok|&lt;x&gt;|&lt;x&gt;")
+    assert(expect_seal_err("{{or true (missing)}}", .UnknownFunc))
+}
+
+test "JS expressions handle computed scalars like data fields" {
+    let src = "<script>f({{true}},{{nil}},-{{-1}},{{1.5}},{{not false}},{{.missing}})</script>"
+    assert(render_one(src, Value.map([]))? == "<script>f(true,null,-(-1),1.5,true,null)</script>")
+    assert(render_one("<script>-{{.}}</script>", Value.encode(-42i64))? == "<script>-(-42)</script>")
+}
+
+test "JSON number truthiness ignores exponent digits" {
+    let data = std.json.decode<std.json.Value>("[0.00,-0.0e3,0e-4,1e-4,0.01]")?
+    let s = compile("{{range .}}{{if .}}T{{else}}F{{end}}{{end}}")?
+    assert(s.render_json("main", data)?.into_str() == "FFFTT")
+}
+
+test "deep range variables keep their original value when the loop advances" {
+    let s = compile("{{$$first := .}}{{range $$i, $$v := .a.b.c.d}}{{if eq $$i 0}}{{$$first = $$v}}{{end}}{{end}}{{$$first}}")?
+    let j = std.json.decode<std.json.Value>("{\"a\":{\"b\":{\"c\":{\"d\":[\"first\",\"last\"]}}}}")?
+    assert(s.render_json("main", j)?.into_str() == "first")
+}
+
+test "len reads borrowed lists, objects and UTF-8 strings with no allocations" {
+    let s = compile("{{len .items}}/{{len .}}/{{len .text}}/{{len \"é\"}}")?
+    let data = Value.map([("items", Value.list([Value.int(1)])), ("text", Value.str("abc"))])
+    let j = std.json.decode<std.json.Value>("{\"items\":[1],\"text\":\"abc\"}")?
+    let scratch = RenderScratch.new()
+    let out = std.bytes.Bytes.with_capacity(128)
+    s.render_into_with_scratch("main", data, mut scratch, mut out)?
+    assert(render_zero_alloc_val(s, data, mut scratch, mut out) == 7)
+    assert(out.to_str()? == "1/2/3/2")
+    assert(render_zero_alloc_json(s, j, mut scratch, mut out) == 7)
+    assert(out.to_str()? == "1/2/3/2")
+    assert(render_one("{{range .}}row{{else}}empty{{end}}", Value.str("abc"))? == "empty")
+}
+
+test "printf handles padding and rejects oversized dynamic widths before allocating" {
+    assert(render_one("{{printf \"%04X:%4x:%x\" 255 16 0}}", .Null)? == "00FF:  10:0")
+    let s = compile("{{printf . 1}}")?
+    let options = RenderOptions { max_output_bytes: 8 }
+    for fmt in ["%9d", "%9999999999999999999999999x"] {
+        let .Err(e) = try s.render_with("main", Value.str(fmt.clone()), options) else { assert(false); return }
+        assert(e.kind is .OutputTooLarge)
+    }
+}
+
+test "index rejects oversized unsigned indexes without a conversion trap" {
+    let s = compile("{{index .items .i}}")?
+    let data = Value.map([("items", Value.list([])), ("i", Value.uint(std.u64.MAX))])
+    let .Err(e) = try s.render("main", data) else { assert(false); return }
+    assert(e.kind is .Runtime)
+}
+
+test "nested range estimates are bounded even for an empty input" {
+    let src: str = ""
+    for _ in 0..16 { src.push("{{range .}}") }
+    src.push("item")
+    for _ in 0..16 { src.push("{{end}}") }
+    let s = compile(src)?
+    assert(s.templates[0].est_bytes <= 1_048_576)
+    assert(s.render("main", Value.list([]))?.into_str() == "")
+}
+
+test "lexer handles Unicode escapes, adjacent trims and spaced chains" {
+    assert(render_one("a  {{- \"\\u03BB\" -}}   b", .Null)? == "aλb")
+    assert(expect_seal_err("{{\"\\uD800\"}}", .Syntax))
+    let data = Value.map([("a", Value.map([("b", Value.str("x"))])), ("c", Value.str("y"))])
+    assert(render_one("{{print (.a).b .c}}", data)? == "xy")
+}
+
+test "context analysis respects raw elements and rejects incomplete escapes" {
+    assert(render_one("<script />let x={{.}}</script>", Value.str("ok"))? == "<script />let x=\"ok\"</script>")
+    assert(expect_seal_err("<script>let x='\\{{.}}'</script>", .UnclosedJsToken))
+    assert(expect_seal_err("<style>p{content:'\\{{.}}'}</style>", .UnsafeContext))
+    assert(expect_seal_err("<!DOCTYPE h\x00tml>", .UnsafeContext))
+}
+
+test "mixed integer comparisons keep all 64 bits" {
+    let s = compile("{{lt .a .b}}/{{gt .b .a}}/{{eq .a .b}}/{{gt .b -1}}")?
+    let data = Value.map([("a", Value.int(std.i64.MAX)), ("b", Value.uint(9223372036854775808u64))])
+    let j = std.json.decode<std.json.Value>("{\"a\":9223372036854775807,\"b\":9223372036854775808}")?
+    assert(s.render("main", data)?.into_str() == "true/true/false/true")
+    assert(s.render_json("main", j)?.into_str() == "true/true/false/true")
+}
+
+test "user functions override lazy builtins and keep pipeline argument order" {
+    let t = Templates.new()
+    t.add_fn("or", fn_upper_first)
+    t.add("main", "{{\"last\" | or \"first\"}}")?
+    assert(t.seal()?.render("main", .Null)?.into_str() == "[first]")
+}
+
+test "fused URL attribute escaping matches separate passes for every byte" {
+    let input = std.bytes.Bytes.new()
+    let normalized = std.bytes.Bytes.new()
+    let fused = std.bytes.Bytes.new()
+    let reference = std.bytes.Bytes.new()
+    let schemes: [str; 0] = []
+    for i in 0u64..256 {
+        input.clear()
+        input.push_str("/path/")
+        for _ in 0..(i % 65) { input.push_byte('a') }
+        input.push_byte(i.to_u8())
+        input.push_str("20?x=1&y=%25&z=%G0")
+        normalized.clear()
+        reference.clear()
+        fused.clear()
+        filter_url_bytes(mut normalized, input.view_of(), schemes)
+        escape_html_bytes(mut reference, normalized.view_of())
+        filter_url_html_attr_bytes(mut fused, input.view_of(), schemes)
+        assert(fused.to_str()? == reference.to_str()?)
+    }
+}
+
+test "table benchmark produces identical bytes on optimized and general render paths" {
+    let s = compile(make_table_template())?
+    // Keep all four renders within the Blood test VM memory budget.
+    let data = make_table_data(12)
+    let j = make_table_json(12)
+    let strict = RenderOptions { strict_vars: true }
+    let expected = s.render_with("main", data, strict)?
+    assert(expected.as_str().len() > 2_000)
+    assert(s.render("main", data)? == expected)
+    assert(s.render_json("main", j)? == expected)
+    assert(s.render_json_with("main", j, strict)? == expected)
 }

@@ -1,8 +1,8 @@
 /// A/B Performance Races (`blood bench`) for `html.template`:
 /// - Race 1: Compiled Bytecode VM (PathSlot + PIC + coalesced slab + fused opcodes) vs Flat Arena AST Walker
 /// - Race 2: SIMD Escapers (`find_stop_nibble` u8x32 vs `u8x16` vs scalar for HTML; `u8x16` vs `u8x32` vs scalar for JS)
-/// - Race 3: Steady-state `render_into_with_scratch` (0 allocs) vs `render()` (1 alloc) vs `render_json_into_with_scratch` (0 allocs)
-/// - Race 4: Monomorphic Row PIC (warm vs cold/disabled) on 500-row x 10-column SSR table
+/// - Race 3: Steady-state `render_into_with_scratch` (0 allocs) vs `render()` (fresh buffers) vs `render_json_into_with_scratch` (0 allocs)
+/// - Race 4: Monomorphic Row PIC (warm vs cold/disabled) on 200-row x 10-column SSR table
 namespace html.template
 
 priv fn make_table_template() -> str {
@@ -99,7 +99,7 @@ pub fn bench_race1_ast_table_200(mut b: std.perf.Bencher) -> u64 {
 }
 
 // ---------------------------------------------------------------------------
-// Race 3: Value (zero-alloc scratch) vs Value (1-alloc render) vs JSON (zero-alloc)
+// Race 3: Value (zero-alloc scratch) vs Value (fresh buffers) vs JSON (zero-alloc)
 // ---------------------------------------------------------------------------
 
 pub fn bench_race3_vm_render_alloc_200(mut b: std.perf.Bencher) -> u64 {
@@ -318,6 +318,31 @@ pub fn bench_race2_js_scalar_dirty_1k(mut b: std.perf.Bencher) -> u64 {
         out.clear()
         escape_js_str_scalar_into(mut out, s)
         acc += out.len()
+    }
+    acc
+}
+
+/// Measure field access and collection length without rendering the rows themselves.
+pub fn bench_summary_200(mut b: std.perf.Bencher) -> u64 {
+    let s = compile("{{.title}} ({{len .rows}})") ?? return 0
+    let data = make_table_data(200)
+    let scratch = RenderScratch.new()
+    let out = std.bytes.Bytes.with_capacity(128)
+    let acc: u64 = 0
+    while b.step() {
+        out.clear()
+        s.render_into_with_scratch("main", data, mut scratch, mut out) ?? return 0
+        acc += out.len()
+    }
+    acc
+}
+
+pub fn bench_compile_table(mut b: std.perf.Bencher) -> u64 {
+    let src = make_table_template()
+    let acc: u64 = 0
+    while b.step() {
+        let s = compile(src) ?? return 0
+        acc += s.code.len()
     }
     acc
 }

@@ -107,9 +107,9 @@ pub fn ParsedArena.new() -> ParsedArena {
     }
 }
 
-priv fn ParsedArena.add_str(mut a: ParsedArena, s: str) -> u32 {
+priv fn ParsedArena.add_str(mut a: ParsedArena, move s: str) -> u32 {
     let idx: u32 = a.strings.len().to_u32()
-    a.strings.push(s.clone())
+    a.strings.push(s)
     idx
 }
 
@@ -156,8 +156,22 @@ priv fn Parser.col(p: Parser) -> u32 {
     if p.pos < p.toks.len() { p.toks[p.pos].col } else { 1u32 }
 }
 
-priv fn Parser.text(p: Parser) -> str {
-    if p.pos < p.toks.len() { p.toks[p.pos].text.clone() } else { "" }
+priv fn Parser.take_text(mut p: Parser) -> str {
+    std.mem.take(mut p.toks[p.pos].text)
+}
+
+// Field segments are contiguous because parsing a field cannot recurse.
+priv fn parse_fields(mut p: Parser, mut arena: ParsedArena, include_first: bool) -> (u32, u16) fails { Error } {
+    let start = arena.field_segs.len()
+    while (p.peek() is .Field) && (!p.toks[p.pos].spaced || (include_first && arena.field_segs.len() == start)) {
+        if arena.field_segs.len() - start == std.u16.MAX.to_u64() {
+            fail make_err(.Syntax, p.tmpl_name, p.line(), p.col(), "too many field segments")
+        }
+        let field = arena.add_str(p.take_text())
+        arena.field_segs.push(field)
+        p.pos += 1
+    }
+    (start.to_u32(), (arena.field_segs.len() - start).to_u16())
 }
 
 priv fn Parser.expect_right_delim(mut p: Parser) fails { Error } {
@@ -199,44 +213,26 @@ priv fn parse_arg(mut p: Parser, mut arena: ParsedArena) -> Arg fails { Error } 
             Arg { kind: .Float { value: fv }, line, col }
         },
         .String => {
-            let s: str = p.text()
+            let s: str = p.take_text()
             p.pos += 1u64
-            let si: u32 = arena.add_str(s)
+            let si: u32 = arena.add_str(move s)
             Arg { kind: .String { str_idx: si }, line, col }
         },
         .Ident => {
-            let s: str = p.text()
+            let s: str = p.take_text()
             p.pos += 1u64
-            let si: u32 = arena.add_str(s)
+            let si: u32 = arena.add_str(move s)
             Arg { kind: .Ident { str_idx: si }, line, col }
         },
         .Field => {
-            let segs: Vec<u32> = []
-            let first_s: str = p.text()
-            p.pos += 1u64
-            segs.push(arena.add_str(first_s))
-            while (p.peek() is .Field) && !p.toks[p.pos].spaced {
-                let s: str = p.text()
-                p.pos += 1u64
-                segs.push(arena.add_str(s))
-            }
-            let start: u32 = arena.field_segs.len().to_u32()
-            for i in 0u64..segs.len() { arena.field_segs.push(segs[i]) }
-            Arg { kind: .FieldChain { start, len: segs.len().to_u16() }, line, col }
+            let (start, len) = parse_fields(mut p, mut arena, true)?
+            Arg { kind: .FieldChain { start, len }, line, col }
         },
         .Var => {
-            let vn: str = p.text()
-            p.pos += 1u64
-            let vi: u32 = arena.add_str(vn)
-            let segs: Vec<u32> = []
-            while (p.peek() is .Field) && !p.toks[p.pos].spaced {
-                let s: str = p.text()
-                p.pos += 1u64
-                segs.push(arena.add_str(s))
-            }
-            let start: u32 = arena.field_segs.len().to_u32()
-            for i in 0u64..segs.len() { arena.field_segs.push(segs[i]) }
-            Arg { kind: .VarChain { var_idx: vi, start, len: segs.len().to_u16() }, line, col }
+            let vi = arena.add_str(p.take_text())
+            p.pos += 1
+            let (start, len) = parse_fields(mut p, mut arena, false)?
+            Arg { kind: .VarChain { var_idx: vi, start, len }, line, col }
         },
         .LParen => {
             p.pos += 1u64
@@ -259,15 +255,8 @@ priv fn parse_arg(mut p: Parser, mut arena: ParsedArena) -> Arg fails { Error } 
     if (base.kind is .SubPipe) && (p.peek() is .Field) && !p.toks[p.pos].spaced {
         let base_idx: u32 = arena.args.len().to_u32()
         arena.args.push(base)
-        let segs: Vec<u32> = []
-        while (p.peek() is .Field) && !p.toks[p.pos].spaced {
-            let s: str = p.text()
-            p.pos += 1u64
-            segs.push(arena.add_str(s))
-        }
-        let start: u32 = arena.field_segs.len().to_u32()
-        for i in 0u64..segs.len() { arena.field_segs.push(segs[i]) }
-        return Arg { kind: .Chain { base_arg: base_idx, start, len: segs.len().to_u16() }, line, col }
+        let (start, len) = parse_fields(mut p, mut arena, false)?
+        return Arg { kind: .Chain { base_arg: base_idx, start, len }, line, col }
     }
     base
 }
@@ -291,56 +280,66 @@ priv fn parse_pipeline(mut p: Parser, mut arena: ParsedArena, in_paren: bool) ->
     if !in_paren && (p.peek() is .Var) {
         let next1: TokKind = p.peek_at(1u64)
         if next1 is .Declare || next1 is .Assign {
-            let v1: str = p.text()
+            let v1: str = p.take_text()
             if v1.is_empty() {
                 fail make_err(.Syntax, p.tmpl_name, line, col, "cannot assign to `$`")
             }
-            var1_idx = arena.add_str(v1)
+            var1_idx = arena.add_str(move v1)
             is_assign = next1 is .Assign
             p.pos += 2u64
         } else if next1 is .Comma && (p.peek_at(2u64) is .Var) && ((p.peek_at(3u64) is .Declare) || (p.peek_at(3u64) is .Assign)) {
-            let v1: str = p.text()
-            let v2: str = p.toks[p.pos + 2u64].text.clone()
+            let v1: str = p.take_text()
+            let v2: str = std.mem.take(mut p.toks[p.pos + 2].text)
             if v1.is_empty() || v2.is_empty() {
                 fail make_err(.Syntax, p.tmpl_name, line, col, "cannot assign to `$`")
             }
-            var1_idx = arena.add_str(v1)
-            var2_idx = arena.add_str(v2)
+            var1_idx = arena.add_str(move v1)
+            var2_idx = arena.add_str(move v2)
             is_assign = p.peek_at(3u64) is .Assign
             p.pos += 4u64
         }
     }
 
-    let local_cmds: Vec<Cmd> = []
+    // Nested arguments can append to the same arena. Stage only the items
+    // followed by more input, so a single-command field needs no temporary vectors.
+    let prior_cmds: Vec<Cmd> = []
+    let cstart: u32 = 0
     loop {
-        let cline: u32 = p.line()
-        let ccol: u32 = p.col()
-        let cargs: Vec<Arg> = []
-        while can_start_arg(p.peek()) {
-            cargs.push(parse_arg(mut p, mut arena)?)
-        }
-        if cargs.len() == 0u64 {
+        let cline = p.line()
+        let ccol = p.col()
+        if !can_start_arg(p.peek()) {
             fail make_err(.Syntax, p.tmpl_name, cline, ccol, "missing value for command")
         }
-        let astart: u32 = arena.args.len().to_u32()
-        for i in 0u64..cargs.len() { arena.args.push(cargs[i]) }
-        local_cmds.push(Cmd { arg_start: astart, arg_len: cargs.len().to_u16(), line: cline, col: ccol })
-        if p.peek() is .Pipe {
-            p.pos += 1u64
-            continue
+        let prior_args: Vec<Arg> = []
+        let arg = parse_arg(mut p, mut arena)?
+        while can_start_arg(p.peek()) {
+            prior_args.push(arg)
+            arg = parse_arg(mut p, mut arena)?
         }
-        break
+        if prior_args.len() >= std.u16.MAX.to_u64() || prior_cmds.len() >= std.u16.MAX.to_u64() {
+            fail make_err(.Syntax, p.tmpl_name, cline, ccol, "too many arguments or pipeline stages")
+        }
+        let arg_start = arena.args.len().to_u32()
+        if !prior_args.is_empty() { arena.args.append_copy(prior_args) }
+        arena.args.push(arg)
+        let cmd = Cmd { arg_start, arg_len: (prior_args.len() + 1).to_u16(), line: cline, col: ccol }
+        if !(p.peek() is .Pipe) {
+            cstart = arena.cmds.len().to_u32()
+            if !prior_cmds.is_empty() { arena.cmds.append_copy(prior_cmds) }
+            arena.cmds.push(cmd)
+            break
+        }
+        prior_cmds.push(cmd)
+        p.pos += 1
     }
 
-    let cstart: u32 = arena.cmds.len().to_u32()
-    for i in 0u64..local_cmds.len() { arena.cmds.push(local_cmds[i]) }
     let pidx: u32 = arena.pipes.len().to_u32()
     arena.pipes.push(Pipe {
         is_assign,
         var1_idx,
         var2_idx,
         cmd_start: cstart,
-        cmd_len: local_cmds.len().to_u16(),
+        cmd_len: (prior_cmds.len() + 1).to_u16(),
         line,
         col,
     })
@@ -368,9 +367,9 @@ priv fn parse_list(mut p: Parser, mut arena: ParsedArena, allow_else: bool, allo
         if p.peek() is .Text {
             let line: u32 = p.line()
             let col: u32 = p.col()
-            let s: str = p.text()
+            let s: str = p.take_text()
             p.pos += 1u64
-            let si: u32 = arena.add_str(s)
+            let si: u32 = arena.add_str(move s)
             out.push(arena.add_node(Node { kind: .Text { str_idx: si }, line, col }))
             continue
         }
@@ -445,7 +444,7 @@ priv fn parse_list(mut p: Parser, mut arena: ParsedArena, allow_else: bool, allo
                 if !(p.peek() is .String) {
                     fail make_err(.Syntax, p.tmpl_name, p.line(), p.col(), "expected string name after `define`")
                 }
-                let dname: str = p.text()
+                let dname: str = p.take_text()
                 p.pos += 1u64
                 p.expect_right_delim()?
                 let (dnodes, sr) = parse_list(mut p, mut arena, false, true)?
@@ -460,9 +459,9 @@ priv fn parse_list(mut p: Parser, mut arena: ParsedArena, allow_else: bool, allo
                 if !(p.peek() is .String) {
                     fail make_err(.Syntax, p.tmpl_name, p.line(), p.col(), "expected string name after `template`")
                 }
-                let tname: str = p.text()
+                let tname: str = p.take_text()
                 p.pos += 1u64
-                let ni: u32 = arena.add_str(tname)
+                let ni: u32 = arena.add_str(move tname)
                 let pidx: u32 = if !(p.peek() is .RightDelim) {
                     parse_pipeline(mut p, mut arena, false)?
                 } else {
@@ -476,7 +475,7 @@ priv fn parse_list(mut p: Parser, mut arena: ParsedArena, allow_else: bool, allo
                 if !(p.peek() is .String) {
                     fail make_err(.Syntax, p.tmpl_name, p.line(), p.col(), "expected string name after `block`")
                 }
-                let bname: str = p.text()
+                let bname: str = p.take_text()
                 p.pos += 1u64
                 let pidx: u32 = parse_pipeline(mut p, mut arena, false)?
                 p.expect_right_delim()?
@@ -489,7 +488,7 @@ priv fn parse_list(mut p: Parser, mut arena: ParsedArena, allow_else: bool, allo
                 if !arena.by_name.contains(bname) {
                     register_parsed_template(mut arena, bname, rs, rl)
                 }
-                let ni: u32 = arena.add_str(bname)
+                let ni: u32 = arena.add_str(move bname)
                 out.push(arena.add_node(Node { kind: .Template { name_idx: ni, pipe_idx: pidx }, line: aline, col: acol }))
             },
             .KwBreak => {
