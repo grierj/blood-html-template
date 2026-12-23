@@ -80,11 +80,13 @@ let out = profile.render_with("main", b.finish(), opts)?
 
 - With `strict_vars: true`, an evaluated field lookup that misses returns `UnknownVar`, including in conditions and nested paths. A present field containing `null` is valid. The builtins `and` and `or` stop as soon as the result is known.
 - Within a named template, `$` refers to the argument passed to that template. A `with` or `range` inside it changes `.` and preserves `$`.
-- Output limits count bytes appended during the call. A failed render restores the original buffer length. The output limit also bounds `printf` padding. It is not a memory cap on intermediate values or custom functions.
+- `max_output_bytes` counts new bytes per render, including escaping and literal markup. An exact fit succeeds. Zero permits only empty output. An oversized write fails with `OutputTooLarge` before the buffer grows past the limit, and a failed render restores the caller's original bytes.
+- Each escape scratch buffer is bounded by the remaining output allowance. Each formatting or escaping builtin (`print`, `println`, `printf`, `html`, `js`, `urlquery`) also bounds its result by `max_output_bytes`. An oversized intermediate result can therefore fail even if a later pipeline stage would shorten it.
+- These are per-buffer limits. Total memory also includes input values, temporary values, existing buffer capacity, and any allocations made by custom functions. Cap input sizes separately when memory usage matters.
 - Use trusted template source. Pass external data as ordinary values. Only construct a `Safe*` wrapper when the content is already safe for that specific context.
 - Put a whole untrusted URL in one action (`href="{{.URL}}"`), or append actions after an established path, query, or trusted scheme. An action that could form part of a URL scheme is rejected at `seal()`.
 - The analyzer rejects actions in `<meta content="…">` even for descriptions and social previews. The supported exception is a refresh URL with `http-equiv="refresh"` first and a literal `url=` prefix, as in `<meta http-equiv="refresh" content="0;url={{.URL}}">`.
-- The benchmark `AstEngine` does not enforce `RenderOptions`; use `Sealed` for application rendering. Even with `Sealed`, output limits are checked after an action or loop body has appended, so cap input sizes separately when memory usage matters.
+- The benchmark `AstEngine.render_into` uses the default output, iteration, and template call limits. Pass explicit options with `engine.render_into_with(data, options, mut out)`. Prefer `Sealed` for application rendering because the AST walker clones input values.
 
 ### Zero-Copy `std.json.Value` & Zero-Allocation `RenderScratch`
 
@@ -152,6 +154,7 @@ The package is intentionally capability-free (`caps: []`) with zero third-party 
 | File | Responsibility |
 |---|---|
 | `types.blood` | `Safe*` wrappers (matching `http.SafeHtml`), `ErrorKind`/`Error`, `Value`, `Func`, `EscStep`/`EscPipeline` |
+| `output.blood` | Output and scratch buffer growth checks shared by both renderers |
 | `escape.blood` | Standalone & `[u8]`-native AVX2 SIMD escapers (`find_stop_nibble` + `u8x32` bitmask drain + `SpareWriter`), fused URL+HTML escaper, 0-alloc multi-stage pipelines |
 | `lex.blood` | Go `html/template` lexer (`{{ }}`, `{{- -}}`, `{{/* */}}`, raw/interpreted strings, escapes, `$vars`, spaced `.Field` tracking) |
 | `ast.blood` | Flat arena-indexed AST (`ParsedArena`, zero `Box`) + recursive-descent parser (`if`/`else if`, `range`, `with`/`else with`, `define`, `template`, `block`, `break`, `continue`, pipelines) |
@@ -160,6 +163,7 @@ The package is intentionally capability-free (`caps: []`) with zero third-party 
 | `vm.blood` | Zero-clone `PathSlot` + direct borrowed-row VM, Monomorphic Row PIC, reusable `RenderScratch`, full Go builtin library |
 | `html_template.blood` | Public facade (`Templates`, `Sealed`, `compile`, `render*`, standalone escapers) |
 | `html_template_tests.blood` | Functional, Go `html/template` XSS corpus, error rollback, and `@budget(max_heap_allocs: 0)` tests |
+| `budget_tests.blood` / `audit_probe_tests.blood` | Render limits, buffer capacity, and context analysis regressions |
 | `bench_template.blood` / `ast_eval.blood` | 4-race `blood bench` A/B harness (can be excluded or moved under `bench/` when vendoring upstream) |
 
 ## Verification

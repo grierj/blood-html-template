@@ -215,9 +215,12 @@ pub fn escape_html_u8x16_into(mut out: std.bytes.Bytes, s: str) {
 }
 
 /// Scalar HTML escaper baseline (for Race 2 A/B benchmarking).
-@overflow(wrap)
 pub fn escape_html_scalar_into(mut out: std.bytes.Bytes, s: str) {
-    let sb: [u8] = s
+    append_html_scalar(mut out, std.u64.MAX, s) ?? ()
+}
+
+@overflow(wrap)
+priv fn append_html_scalar(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails { OutputFull } {
     let n: u64 = sb.len()
     let at: u64 = 0u64
     let i: u64 = 0u64
@@ -227,7 +230,7 @@ pub fn escape_html_scalar_into(mut out: std.bytes.Bytes, s: str) {
             i += 1u64
             continue
         }
-        if at < i { out.push_bytes(sb[at..i]) }
+        if at < i { append_bytes(mut out, limit, sb[at..i])? }
         let ent: [u8] = match b {
             38u8 => b"&amp;",
             60u8 => b"&lt;",
@@ -236,11 +239,11 @@ pub fn escape_html_scalar_into(mut out: std.bytes.Bytes, s: str) {
             39u8 => b"&#39;",
             _ => b"\xEF\xBF\xBD",
         }
-        out.push_bytes(ent)
+        append_bytes(mut out, limit, ent)?
         i += 1u64
         at = i
     }
-    if at < n { out.push_bytes(sb[at..n]) }
+    if at < n { append_bytes(mut out, limit, sb[at..n])? }
 }
 
 // ---------------------------------------------------------------------------
@@ -251,8 +254,12 @@ priv fn is_unquoted_attr_stop(b: u8) -> bool {
     b <= 32u8 || b == 34u8 || b == 38u8 || b == 39u8 || b == 43u8 || b == 60u8 || b == 61u8 || b == 62u8 || b == 96u8
 }
 
-@overflow(wrap)
 pub fn escape_attr_unquoted_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
+    append_unquoted(mut out, std.u64.MAX, sb) ?? ()
+}
+
+@overflow(wrap)
+priv fn append_unquoted(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails { OutputFull } {
     let n: u64 = sb.len()
     if n == 0u64 { return }
     let at: u64 = 0u64
@@ -262,33 +269,33 @@ pub fn escape_attr_unquoted_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
             i += 1u64
             continue
         }
-        if at < i { out.push_bytes(sb[at..i]) }
+        if at < i { append_bytes(mut out, limit, sb[at..i])? }
         let b: u8 = sb[i]
         match b {
-            0u8 => out.push_bytes(b"\xEF\xBF\xBD"),
-            9u8 => out.push_bytes(b"&#9;"),
-            10u8 => out.push_bytes(b"&#10;"),
-            12u8 => out.push_bytes(b"&#12;"),
-            13u8 => out.push_bytes(b"&#13;"),
-            32u8 => out.push_bytes(b"&#32;"),
-            34u8 => out.push_bytes(b"&quot;"),
-            38u8 => out.push_bytes(b"&amp;"),
-            39u8 => out.push_bytes(b"&#39;"),
-            43u8 => out.push_bytes(b"&#43;"),
-            60u8 => out.push_bytes(b"&lt;"),
-            61u8 => out.push_bytes(b"&#61;"),
-            62u8 => out.push_bytes(b"&gt;"),
-            96u8 => out.push_bytes(b"&#96;"),
+            0u8 => append_bytes(mut out, limit, b"\xEF\xBF\xBD")?,
+            9u8 => append_bytes(mut out, limit, b"&#9;")?,
+            10u8 => append_bytes(mut out, limit, b"&#10;")?,
+            12u8 => append_bytes(mut out, limit, b"&#12;")?,
+            13u8 => append_bytes(mut out, limit, b"&#13;")?,
+            32u8 => append_bytes(mut out, limit, b"&#32;")?,
+            34u8 => append_bytes(mut out, limit, b"&quot;")?,
+            38u8 => append_bytes(mut out, limit, b"&amp;")?,
+            39u8 => append_bytes(mut out, limit, b"&#39;")?,
+            43u8 => append_bytes(mut out, limit, b"&#43;")?,
+            60u8 => append_bytes(mut out, limit, b"&lt;")?,
+            61u8 => append_bytes(mut out, limit, b"&#61;")?,
+            62u8 => append_bytes(mut out, limit, b"&gt;")?,
+            96u8 => append_bytes(mut out, limit, b"&#96;")?,
             _ => {
-                out.push_bytes(b"&#")
-                out.push_u64(b.to_u64())
-                out.push_byte(';')
+                append_bytes(mut out, limit, b"&#")?
+                append_u64(mut out, limit, b.to_u64())?
+                append_byte(mut out, limit, ';')?
             },
         }
         i += 1u64
         at = i
     }
-    if at < n { out.push_bytes(sb[at..n]) }
+    if at < n { append_bytes(mut out, limit, sb[at..n])? }
 }
 
 pub fn escape_attr_unquoted_into(mut out: std.bytes.Bytes, s: str) {
@@ -351,8 +358,12 @@ priv fn push_pct(mut out: std.bytes.Bytes, b: u8) {
     out.push_byte(HEX_UPPER[(b & 15u8).to_u64()])
 }
 
-@overflow(wrap)
 pub fn escape_url_norm_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
+    append_url_norm(mut out, std.u64.MAX, sb) ?? ()
+}
+
+@overflow(wrap)
+priv fn append_url_norm(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails { OutputFull } {
     let n: u64 = sb.len()
     let at: u64 = 0u64
     let i: u64 = 0u64
@@ -366,12 +377,12 @@ pub fn escape_url_norm_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
             i += 3u64
             continue
         }
-        if at < i { out.push_bytes(sb[at..i]) }
-        push_pct(mut out, b)
+        if at < i { append_bytes(mut out, limit, sb[at..i])? }
+        append_pct(mut out, limit, b)?
         i += 1u64
         at = i
     }
-    if at < n { out.push_bytes(sb[at..n]) }
+    if at < n { append_bytes(mut out, limit, sb[at..n])? }
 }
 
 pub fn escape_url_norm_into(mut out: std.bytes.Bytes, s: str) {
@@ -380,19 +391,27 @@ pub fn escape_url_norm_into(mut out: std.bytes.Bytes, s: str) {
 }
 
 pub fn filter_url_bytes(mut out: std.bytes.Bytes, sb: [u8], extra_schemes: [str]) {
+    append_url(mut out, std.u64.MAX, sb, extra_schemes) ?? ()
+}
+
+priv fn append_url(mut out: std.bytes.Bytes, limit: u64, sb: [u8], extra_schemes: [str]) fails { OutputFull } {
     if !is_safe_url_bytes(sb, extra_schemes) {
-        out.push_str(SENTINEL_URL)
+        append_bytes(mut out, limit, SENTINEL_URL)?
         return
     }
-    escape_url_norm_bytes(mut out, sb)
+    append_url_norm(mut out, limit, sb)?
 }
 
 /// Fused single-pass `[UrlFilter, HtmlAttr]` escaper using a 256-byte branchless LUT
 /// (avoids intermediate scratch buffer AND 22-branch byte classification for `href="{{.url}}"`!).
-@overflow(wrap)
 pub fn filter_url_html_attr_bytes(mut out: std.bytes.Bytes, sb: [u8], extra_schemes: [str]) {
+    append_url_attr(mut out, std.u64.MAX, sb, extra_schemes) ?? ()
+}
+
+@overflow(wrap)
+priv fn append_url_attr(mut out: std.bytes.Bytes, limit: u64, sb: [u8], extra_schemes: [str]) fails { OutputFull } {
     if !is_safe_url_bytes(sb, extra_schemes) {
-        out.push_str(SENTINEL_URL)
+        append_bytes(mut out, limit, SENTINEL_URL)?
         return
     }
     let n: u64 = sb.len()
@@ -405,8 +424,8 @@ pub fn filter_url_html_attr_bytes(mut out: std.bytes.Bytes, sb: [u8], extra_sche
             continue
         }
         if b == '&' {
-            if at < i { out.push_bytes(sb[at..i]) }
-            out.push_bytes(b"&amp;")
+            if at < i { append_bytes(mut out, limit, sb[at..i])? }
+            append_bytes(mut out, limit, b"&amp;")?
             i += 1u64
             at = i
             continue
@@ -415,12 +434,12 @@ pub fn filter_url_html_attr_bytes(mut out: std.bytes.Bytes, sb: [u8], extra_sche
             i += 3u64
             continue
         }
-        if at < i { out.push_bytes(sb[at..i]) }
-        push_pct(mut out, b)
+        if at < i { append_bytes(mut out, limit, sb[at..i])? }
+        append_pct(mut out, limit, b)?
         i += 1u64
         at = i
     }
-    if at < n { out.push_bytes(sb[at..n]) }
+    if at < n { append_bytes(mut out, limit, sb[at..n])? }
 }
 
 pub fn filter_url_into(mut out: std.bytes.Bytes, s: str, extra_schemes: [str]) {
@@ -428,8 +447,12 @@ pub fn filter_url_into(mut out: std.bytes.Bytes, s: str, extra_schemes: [str]) {
     filter_url_bytes(mut out, sb, extra_schemes)
 }
 
-@overflow(wrap)
 pub fn escape_url_query_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
+    append_url_query(mut out, std.u64.MAX, sb) ?? ()
+}
+
+@overflow(wrap)
+priv fn append_url_query(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails { OutputFull } {
     let n: u64 = sb.len()
     let at: u64 = 0u64
     let i: u64 = 0u64
@@ -438,12 +461,12 @@ pub fn escape_url_query_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
             i += 1u64
             continue
         }
-        if at < i { out.push_bytes(sb[at..i]) }
-        push_pct(mut out, sb[i])
+        if at < i { append_bytes(mut out, limit, sb[at..i])? }
+        append_pct(mut out, limit, sb[i])?
         i += 1u64
         at = i
     }
-    if at < n { out.push_bytes(sb[at..n]) }
+    if at < n { append_bytes(mut out, limit, sb[at..n])? }
 }
 
 pub fn escape_url_query_into(mut out: std.bytes.Bytes, s: str) {
@@ -451,10 +474,14 @@ pub fn escape_url_query_into(mut out: std.bytes.Bytes, s: str) {
     escape_url_query_bytes(mut out, sb)
 }
 
-@overflow(wrap)
 pub fn escape_srcset_bytes(mut out: std.bytes.Bytes, sb: [u8], extra_schemes: [str]) {
+    append_srcset(mut out, std.u64.MAX, sb, extra_schemes) ?? ()
+}
+
+@overflow(wrap)
+priv fn append_srcset(mut out: std.bytes.Bytes, limit: u64, sb: [u8], extra_schemes: [str]) fails { OutputFull } {
     if !is_safe_url_bytes(sb, extra_schemes) {
-        out.push_str(SENTINEL_URL)
+        append_bytes(mut out, limit, SENTINEL_URL)?
         return
     }
     let n: u64 = sb.len()
@@ -470,12 +497,12 @@ pub fn escape_srcset_bytes(mut out: std.bytes.Bytes, sb: [u8], extra_schemes: [s
             i += 3u64
             continue
         }
-        if at < i { out.push_bytes(sb[at..i]) }
-        push_pct(mut out, b)
+        if at < i { append_bytes(mut out, limit, sb[at..i])? }
+        append_pct(mut out, limit, b)?
         i += 1u64
         at = i
     }
-    if at < n { out.push_bytes(sb[at..n]) }
+    if at < n { append_bytes(mut out, limit, sb[at..n])? }
 }
 
 pub fn escape_srcset_into(mut out: std.bytes.Bytes, s: str, extra_schemes: [str]) {
@@ -688,9 +715,12 @@ pub fn escape_js_str_into(mut out: std.bytes.Bytes, s: str) {
 }
 
 /// Scalar LUT variant of `escape_js_str_into` for Race 2 A/B benchmarking.
-@overflow(wrap)
 pub fn escape_js_str_scalar_into(mut out: std.bytes.Bytes, s: str) {
-    let sb: [u8] = s
+    append_js_scalar(mut out, std.u64.MAX, s) ?? ()
+}
+
+@overflow(wrap)
+priv fn append_js_scalar(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails { OutputFull } {
     let n: u64 = sb.len()
     if n == 0u64 { return }
     let at: u64 = 0u64
@@ -700,58 +730,62 @@ pub fn escape_js_str_scalar_into(mut out: std.bytes.Bytes, s: str) {
             i += 1u64
             continue
         }
-        if at < i { out.push_bytes(sb[at..i]) }
+        if at < i { append_bytes(mut out, limit, sb[at..i])? }
         let b: u8 = sb[i]
         if b == 0xE2u8 {
             if i + 2u64 < n && sb[i + 1u64] == 0x80u8 && (sb[i + 2u64] == 0xA8u8 || sb[i + 2u64] == 0xA9u8) {
-                out.push_bytes(if sb[i + 2u64] == 0xA8u8 { b"\\u2028" } else { b"\\u2029" })
+                append_bytes(mut out, limit, if sb[i + 2u64] == 0xA8u8 { b"\\u2028" } else { b"\\u2029" })?
                 i += 3u64
                 at = i
                 continue
             }
-            out.push_byte(0xE2u8)
+            append_byte(mut out, limit, 0xE2u8)?
             i += 1u64
             at = i
             continue
         }
         match b {
-            92u8 => out.push_bytes(b"\\\\"),
-            10u8 => out.push_bytes(b"\\n"),
-            13u8 => out.push_bytes(b"\\r"),
-            9u8 => out.push_bytes(b"\\t"),
-            47u8 => out.push_bytes(b"\\/"),
-            _ => push_js_u4(mut out, b),
+            92u8 => append_bytes(mut out, limit, b"\\\\")?,
+            10u8 => append_bytes(mut out, limit, b"\\n")?,
+            13u8 => append_bytes(mut out, limit, b"\\r")?,
+            9u8 => append_bytes(mut out, limit, b"\\t")?,
+            47u8 => append_bytes(mut out, limit, b"\\/")?,
+            _ => append_js_u4(mut out, limit, b)?,
         }
         i += 1u64
         at = i
     }
-    if at < n { out.push_bytes(sb[at..n]) }
+    if at < n { append_bytes(mut out, limit, sb[at..n])? }
+}
+
+pub fn escape_js_regexp_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
+    append_js_regexp(mut out, std.u64.MAX, sb) ?? ()
 }
 
 @overflow(wrap)
-pub fn escape_js_regexp_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
+priv fn append_js_regexp(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails { OutputFull } {
     let n: u64 = sb.len()
     if n == 0u64 {
-        out.push_bytes(b"(?:)")
+        append_bytes(mut out, limit, b"(?:)")?
         return
     }
     let i: u64 = 0u64
     while i < n {
         let b: u8 = sb[i]
         if b == 0xE2u8 && i + 2u64 < n && sb[i + 1u64] == 0x80u8 && (sb[i + 2u64] == 0xA8u8 || sb[i + 2u64] == 0xA9u8) {
-            out.push_bytes(if sb[i + 2u64] == 0xA8u8 { b"\\u2028" } else { b"\\u2029" })
+            append_bytes(mut out, limit, if sb[i + 2u64] == 0xA8u8 { b"\\u2028" } else { b"\\u2029" })?
             i += 3u64
             continue
         }
         if b < 32u8 || b == 127u8 || b == '<' || b == '>' || b == '&' || b == '"' || b == '\'' || b == '`' {
-            push_js_u4(mut out, b)
+            append_js_u4(mut out, limit, b)?
         } else if b == '/' || b == '\\' || b == '.' || b == '*' || b == '+' || b == '?'
             || b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}'
             || b == '^' || b == '$' || b == '|' || b == '-' {
-            out.push_byte('\\')
-            out.push_byte(b)
+            append_byte(mut out, limit, '\\')?
+            append_byte(mut out, limit, b)?
         } else {
-            out.push_byte(b)
+            append_byte(mut out, limit, b)?
         }
         i += 1u64
     }
@@ -763,99 +797,111 @@ pub fn escape_js_regexp_into(mut out: std.bytes.Bytes, s: str) {
 }
 
 pub fn escape_js_json_into(mut out: std.bytes.Bytes, v: std.json.Value) {
+    append_js_json(mut out, std.u64.MAX, v) ?? ()
+}
+
+priv fn append_js_key(mut out: std.bytes.Bytes, limit: u64, key: str) fails { OutputFull } {
+    append_js_string(mut out, limit, key)?
+}
+
+priv fn append_js_json(mut out: std.bytes.Bytes, limit: u64, v: std.json.Value) fails { OutputFull } {
     match v {
-        .Null => out.push_bytes(b"null"),
-        .Bool { value } => out.push_str(if value { "true" } else { "false" }),
-        .Number { value } => out.push_str(value.text),
+        .Null => append_bytes(mut out, limit, b"null")?,
+        .Bool { value } => append_bytes(mut out, limit, if value { "true" } else { "false" })?,
+        .Number { value } => append_bytes(mut out, limit, value.text)?,
         .Str { value } => {
-            out.push_byte('"')
-            escape_js_str_into(mut out, value)
-            out.push_byte('"')
+            append_byte(mut out, limit, '"')?
+            append_js_string(mut out, limit, value)?
+            append_byte(mut out, limit, '"')?
         },
         .List { items } => {
-            out.push_byte('[')
+            append_byte(mut out, limit, '[')?
             for i in 0u64..items.len() {
-                if i > 0u64 { out.push_byte(',') }
-                escape_js_json_into(mut out, items.get(i))
+                if i > 0u64 { append_byte(mut out, limit, ',')? }
+                append_js_json(mut out, limit, items.get(i))?
             }
-            out.push_byte(']')
+            append_byte(mut out, limit, ']')?
         },
         .Object { keys, values } => {
-            out.push_byte('{')
+            append_byte(mut out, limit, '{')?
             for i in 0u64..keys.len() {
-                if i > 0u64 { out.push_byte(',') }
-                out.push_byte('"')
-                escape_js_str_into(mut out, keys.get(i))
-                out.push_bytes(b"\":")
-                escape_js_json_into(mut out, values.get(i))
+                if i > 0u64 { append_byte(mut out, limit, ',')? }
+                append_byte(mut out, limit, '"')?
+                append_js_key(mut out, limit, keys.get(i))?
+                append_bytes(mut out, limit, b"\":")?
+                append_js_json(mut out, limit, values.get(i))?
             }
-            out.push_byte('}')
+            append_byte(mut out, limit, '}')?
         },
     }
 }
 
 pub fn escape_js_val_into(mut out: std.bytes.Bytes, v: Value) {
+    append_js_value(mut out, std.u64.MAX, v) ?? ()
+}
+
+priv fn append_js_value(mut out: std.bytes.Bytes, limit: u64, v: Value) fails { OutputFull } {
     match v {
-        .Null => out.push_bytes(b"null"),
-        .Bool { value } => out.push_str(if value { "true" } else { "false" }),
-        .Int { value } => out.push_i64(value),
-        .Uint { value } => out.push_u64(value),
-        .Float { value } => out.push_str(std.text.show(value)),
+        .Null => append_bytes(mut out, limit, b"null")?,
+        .Bool { value } => append_bytes(mut out, limit, if value { "true" } else { "false" })?,
+        .Int { value } => append_i64(mut out, limit, value)?,
+        .Uint { value } => append_u64(mut out, limit, value)?,
+        .Float { value } => append_bytes(mut out, limit, std.text.show(value))?,
         .Str { value } => {
-            out.push_byte('"')
-            escape_js_str_into(mut out, value)
-            out.push_byte('"')
+            append_byte(mut out, limit, '"')?
+            append_js_string(mut out, limit, value)?
+            append_byte(mut out, limit, '"')?
         },
-        .Js { value } => out.push_str(value.text),
+        .Js { value } => append_bytes(mut out, limit, value.text)?,
         .JsStr { value } => {
-            out.push_byte('"')
-            out.push_str(value.text)
-            out.push_byte('"')
+            append_byte(mut out, limit, '"')?
+            append_bytes(mut out, limit, value.text)?
+            append_byte(mut out, limit, '"')?
         },
         .Html { value } => {
-            out.push_byte('"')
-            escape_js_str_into(mut out, value.text)
-            out.push_byte('"')
+            append_byte(mut out, limit, '"')?
+            append_js_string(mut out, limit, value.text)?
+            append_byte(mut out, limit, '"')?
         },
         .Attr { value } => {
-            out.push_byte('"')
-            escape_js_str_into(mut out, value.text)
-            out.push_byte('"')
+            append_byte(mut out, limit, '"')?
+            append_js_string(mut out, limit, value.text)?
+            append_byte(mut out, limit, '"')?
         },
         .Css { value } => {
-            out.push_byte('"')
-            escape_js_str_into(mut out, value.text)
-            out.push_byte('"')
+            append_byte(mut out, limit, '"')?
+            append_js_string(mut out, limit, value.text)?
+            append_byte(mut out, limit, '"')?
         },
         .Url { value } => {
-            out.push_byte('"')
-            escape_js_str_into(mut out, value.text)
-            out.push_byte('"')
+            append_byte(mut out, limit, '"')?
+            append_js_string(mut out, limit, value.text)?
+            append_byte(mut out, limit, '"')?
         },
         .Srcset { value } => {
-            out.push_byte('"')
-            escape_js_str_into(mut out, value.text)
-            out.push_byte('"')
+            append_byte(mut out, limit, '"')?
+            append_js_string(mut out, limit, value.text)?
+            append_byte(mut out, limit, '"')?
         },
-        .Json { value } => escape_js_json_into(mut out, value),
+        .Json { value } => append_js_json(mut out, limit, value)?,
         .List { items } => {
-            out.push_byte('[')
+            append_byte(mut out, limit, '[')?
             for i in 0u64..items.len() {
-                if i > 0u64 { out.push_byte(',') }
-                escape_js_val_into(mut out, items[i])
+                if i > 0u64 { append_byte(mut out, limit, ',')? }
+                append_js_value(mut out, limit, items[i])?
             }
-            out.push_byte(']')
+            append_byte(mut out, limit, ']')?
         },
         .Map { entries } => {
-            out.push_byte('{')
+            append_byte(mut out, limit, '{')?
             for i in 0u64..entries.len() {
-                if i > 0u64 { out.push_byte(',') }
-                out.push_byte('"')
-                escape_js_str_into(mut out, entries[i].0)
-                out.push_bytes(b"\":")
-                escape_js_val_into(mut out, entries[i].1)
+                if i > 0u64 { append_byte(mut out, limit, ',')? }
+                append_byte(mut out, limit, '"')?
+                append_js_string(mut out, limit, entries[i].0)?
+                append_bytes(mut out, limit, b"\":")?
+                append_js_value(mut out, limit, entries[i].1)?
             }
-            out.push_byte('}')
+            append_byte(mut out, limit, '}')?
         },
     }
 }
@@ -870,8 +916,12 @@ priv fn is_css_str_stop(b: u8) -> bool {
         || b == '{' || b == '}' || b == 127u8
 }
 
-@overflow(wrap)
 pub fn escape_css_str_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
+    append_css_string(mut out, std.u64.MAX, sb) ?? ()
+}
+
+@overflow(wrap)
+priv fn append_css_string(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails { OutputFull } {
     let n: u64 = sb.len()
     if n == 0u64 { return }
     let at: u64 = 0u64
@@ -881,21 +931,21 @@ pub fn escape_css_str_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
             i += 1u64
             continue
         }
-        if at < i { out.push_bytes(sb[at..i]) }
+        if at < i { append_bytes(mut out, limit, sb[at..i])? }
         let b: u8 = sb[i]
-        out.push_byte('\\')
-        out.push_byte(HEX_LOWER[(b >> 4u8).to_u64()])
-        out.push_byte(HEX_LOWER[(b & 15u8).to_u64()])
+        append_byte(mut out, limit, '\\')?
+        append_byte(mut out, limit, HEX_LOWER[(b >> 4u8).to_u64()])?
+        append_byte(mut out, limit, HEX_LOWER[(b & 15u8).to_u64()])?
         if i + 1u64 < n {
             let nxt: u8 = sb[i + 1u64]
             if is_hex_digit(nxt) || nxt == ' ' || nxt == '\t' {
-                out.push_byte(' ')
+                append_byte(mut out, limit, ' ')?
             }
         }
         i += 1u64
         at = i
     }
-    if at < n { out.push_bytes(sb[at..n]) }
+    if at < n { append_bytes(mut out, limit, sb[at..n])? }
 }
 
 pub fn escape_css_str_into(mut out: std.bytes.Bytes, s: str) {
@@ -909,23 +959,27 @@ priv fn is_css_val_safe_byte(b: u8) -> bool {
 }
 
 pub fn filter_css_val_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
+    append_css_value(mut out, std.u64.MAX, sb) ?? ()
+}
+
+priv fn append_css_value(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails { OutputFull } {
     let n: u64 = sb.len()
     if n == 0u64 { return }
     for i in 0u64..n {
         if !is_css_val_safe_byte(sb[i]) {
-            out.push_str(SENTINEL_CSS)
+            append_bytes(mut out, limit, SENTINEL_CSS)?
             return
         }
     }
     let i: u64 = 0u64
     while i + 1u64 < n {
         if sb[i] == '-' && sb[i + 1u64] == '-' {
-            out.push_str(SENTINEL_CSS)
+            append_bytes(mut out, limit, SENTINEL_CSS)?
             return
         }
         i += 1u64
     }
-    out.push_bytes(sb)
+    append_bytes(mut out, limit, sb)?
 }
 
 pub fn filter_css_val_into(mut out: std.bytes.Bytes, s: str) {
@@ -937,27 +991,27 @@ pub fn filter_css_val_into(mut out: std.bytes.Bytes, s: str) {
 // 6. Zero-Allocation Composed Pipeline Execution (`[u8]` -> `Bytes`)
 // ---------------------------------------------------------------------------
 
-priv fn apply_step_bytes(mut out: std.bytes.Bytes, step: EscStep, sb: [u8], extra_schemes: [str]) {
+priv fn apply_step_bytes(mut out: std.bytes.Bytes, limit: u64, step: EscStep, sb: [u8], extra_schemes: [str]) fails { OutputFull } {
     match step {
-        .None => out.push_bytes(sb),
-        .HtmlText | .HtmlAttr | .Rcdata => escape_html_bytes(mut out, sb),
-        .HtmlAttrUnquoted => escape_attr_unquoted_bytes(mut out, sb),
+        .None => append_bytes(mut out, limit, sb)?,
+        .HtmlText | .HtmlAttr | .Rcdata => append_html(mut out, limit, sb)?,
+        .HtmlAttrUnquoted => append_unquoted(mut out, limit, sb)?,
         .HtmlAttrFragment => {
-            if sb.len() > 0u64 { out.push_str(SENTINEL_UNSAFE) }
+            if sb.len() > 0u64 { append_bytes(mut out, limit, SENTINEL_UNSAFE)? }
         },
-        .UrlFilter => filter_url_bytes(mut out, sb, extra_schemes),
-        .UrlNorm => escape_url_norm_bytes(mut out, sb),
-        .UrlQuery => escape_url_query_bytes(mut out, sb),
-        .Srcset => escape_srcset_bytes(mut out, sb, extra_schemes),
-        .JsText => escape_js_str_bytes(mut out, sb),
+        .UrlFilter => append_url(mut out, limit, sb, extra_schemes)?,
+        .UrlNorm => append_url_norm(mut out, limit, sb)?,
+        .UrlQuery => append_url_query(mut out, limit, sb)?,
+        .Srcset => append_srcset(mut out, limit, sb, extra_schemes)?,
+        .JsText => append_js_string(mut out, limit, sb)?,
         .JsValue => {
-            out.push_byte('"')
-            escape_js_str_bytes(mut out, sb)
-            out.push_byte('"')
+            append_byte(mut out, limit, '"')?
+            append_js_string(mut out, limit, sb)?
+            append_byte(mut out, limit, '"')?
         },
-        .JsRegexp => escape_js_regexp_bytes(mut out, sb),
-        .CssText => escape_css_str_bytes(mut out, sb),
-        .CssValue => filter_css_val_bytes(mut out, sb),
+        .JsRegexp => append_js_regexp(mut out, limit, sb)?,
+        .CssText => append_css_string(mut out, limit, sb)?,
+        .CssValue => append_css_value(mut out, limit, sb)?,
         .Drop => (),
     }
 }
@@ -971,29 +1025,41 @@ pub fn emit_bytes_with_pipeline(
     sb: [u8],
     extra_schemes: [str],
 ) {
+    emit_bytes(mut out, std.u64.MAX, mut s1, mut s2, pipe, sb, extra_schemes) ?? ()
+}
+
+priv fn emit_bytes(
+    mut out: std.bytes.Bytes,
+    limit: u64,
+    mut s1: std.bytes.Bytes,
+    mut s2: std.bytes.Bytes,
+    pipe: EscPipeline,
+    sb: [u8],
+    extra_schemes: [str],
+) fails { OutputFull } {
     if pipe.s0 is .Drop { return }
     if pipe.standalone_unquoted && sb.len() == 0u64 {
-        out.push_str(SENTINEL_UNSAFE)
+        append_bytes(mut out, limit, SENTINEL_UNSAFE)?
         return
     }
     if pipe.s1 is .None {
-        apply_step_bytes(mut out, pipe.s0, sb, extra_schemes)
+        apply_step_bytes(mut out, limit, pipe.s0, sb, extra_schemes)?
         return
     }
     // Fused single-pass fast path for `[UrlFilter, HtmlAttr]` (`href="{{.url}}"`)!
     if (pipe.s0 is .UrlFilter) && (pipe.s1 is .HtmlAttr) && (pipe.s2 is .None) {
-        filter_url_html_attr_bytes(mut out, sb, extra_schemes)
+        append_url_attr(mut out, limit, sb, extra_schemes)?
         return
     }
     s1.clear()
-    apply_step_bytes(mut s1, pipe.s0, sb, extra_schemes)
+    apply_step_bytes(mut s1, limit - out.len(), pipe.s0, sb, extra_schemes)?
     if pipe.s2 is .None {
-        apply_step_bytes(mut out, pipe.s1, s1.view_of(), extra_schemes)
+        apply_step_bytes(mut out, limit, pipe.s1, s1.view_of(), extra_schemes)?
         return
     }
     s2.clear()
-    apply_step_bytes(mut s2, pipe.s1, s1.view_of(), extra_schemes)
-    apply_step_bytes(mut out, pipe.s2, s2.view_of(), extra_schemes)
+    apply_step_bytes(mut s2, limit - out.len(), pipe.s1, s1.view_of(), extra_schemes)?
+    apply_step_bytes(mut out, limit, pipe.s2, s2.view_of(), extra_schemes)?
 }
 
 pub fn emit_str_with_pipeline(
@@ -1004,17 +1070,29 @@ pub fn emit_str_with_pipeline(
     s: str,
     extra_schemes: [str],
 ) {
-    let sb: [u8] = s
-    emit_bytes_with_pipeline(mut out, mut s1, mut s2, pipe, sb, extra_schemes)
+    emit_str(mut out, std.u64.MAX, mut s1, mut s2, pipe, s, extra_schemes) ?? ()
 }
 
-priv fn emit_missing(mut out: std.bytes.Bytes, esc: EscPipeline) {
+priv fn emit_str(
+    mut out: std.bytes.Bytes,
+    limit: u64,
+    mut s1: std.bytes.Bytes,
+    mut s2: std.bytes.Bytes,
+    pipe: EscPipeline,
+    s: str,
+    extra_schemes: [str],
+) fails { OutputFull } {
+    let sb: [u8] = s
+    emit_bytes(mut out, limit, mut s1, mut s2, pipe, sb, extra_schemes)?
+}
+
+priv fn emit_missing(mut out: std.bytes.Bytes, limit: u64, esc: EscPipeline) fails { OutputFull } {
     if esc.s0 is .JsValue {
-        out.push_str("null")
+        append_bytes(mut out, limit, "null")?
     } else if esc.s0 is .JsRegexp {
-        out.push_str("(?:)")
+        append_bytes(mut out, limit, "(?:)")?
     } else if esc.standalone_unquoted {
-        out.push_str(SENTINEL_UNSAFE)
+        append_bytes(mut out, limit, SENTINEL_UNSAFE)?
     }
 }
 
@@ -1022,56 +1100,57 @@ priv fn emit_missing(mut out: std.bytes.Bytes, esc: EscPipeline) {
 // second step can reuse that buffer for the outer attribute escaper.
 priv fn emit_buffered(
     mut out: std.bytes.Bytes,
+    limit: u64,
     mut s1: std.bytes.Bytes,
     mut s2: std.bytes.Bytes,
     pipe: EscPipeline,
     extra: [str],
-) {
+) fails { OutputFull } {
     if pipe.s1 is .None {
-        apply_step_bytes(mut out, pipe.s0, s2.view_of(), extra)
+        apply_step_bytes(mut out, limit, pipe.s0, s2.view_of(), extra)?
         return
     }
     s1.clear()
-    apply_step_bytes(mut s1, pipe.s0, s2.view_of(), extra)
+    apply_step_bytes(mut s1, limit - out.len(), pipe.s0, s2.view_of(), extra)?
     if pipe.s2 is .None {
-        apply_step_bytes(mut out, pipe.s1, s1.view_of(), extra)
+        apply_step_bytes(mut out, limit, pipe.s1, s1.view_of(), extra)?
         return
     }
     s2.clear()
-    apply_step_bytes(mut s2, pipe.s1, s1.view_of(), extra)
-    apply_step_bytes(mut out, pipe.s2, s2.view_of(), extra)
+    apply_step_bytes(mut s2, limit - out.len(), pipe.s1, s1.view_of(), extra)?
+    apply_step_bytes(mut out, limit, pipe.s2, s2.view_of(), extra)?
 }
 
-priv fn emit_js_json_expression(mut out: std.bytes.Bytes, v: std.json.Value) {
+priv fn emit_js_json_expression(mut out: std.bytes.Bytes, limit: u64, v: std.json.Value) fails { OutputFull } {
     match v {
         .Number { value } if value.text.starts_with("-") => {
-            out.push_byte('(')
-            out.push_str(value.text)
-            out.push_byte(')')
+            append_byte(mut out, limit, '(')?
+            append_bytes(mut out, limit, value.text)?
+            append_byte(mut out, limit, ')')?
         },
-        _ => escape_js_json_into(mut out, v),
+        _ => append_js_json(mut out, limit, v)?,
     }
 }
 
-priv fn emit_js_expression(mut out: std.bytes.Bytes, v: Value) {
+priv fn emit_js_expression(mut out: std.bytes.Bytes, limit: u64, v: Value) fails { OutputFull } {
     match v {
-        .Json { value } => emit_js_json_expression(mut out, value),
+        .Json { value } => emit_js_json_expression(mut out, limit, value)?,
         .Int { value } if value < 0 => {
-            out.push_byte('(')
-            out.push_i64(value)
-            out.push_byte(')')
+            append_byte(mut out, limit, '(')?
+            append_i64(mut out, limit, value)?
+            append_byte(mut out, limit, ')')?
         },
         .Float { value } => {
             let text = std.text.show(value)
             if text.starts_with("-") {
-                out.push_byte('(')
-                out.push_str(text)
-                out.push_byte(')')
+                append_byte(mut out, limit, '(')?
+                append_bytes(mut out, limit, text)?
+                append_byte(mut out, limit, ')')?
             } else {
-                out.push_str(text)
+                append_bytes(mut out, limit, text)?
             }
         },
-        _ => escape_js_val_into(mut out, v),
+        _ => append_js_value(mut out, limit, v)?,
     }
 }
 
@@ -1084,33 +1163,45 @@ pub fn emit_json_with_pipeline(
     v: std.json.Value,
     extra_schemes: [str],
 ) {
+    emit_json(mut out, std.u64.MAX, mut s1, mut s2, pipe, v, extra_schemes) ?? ()
+}
+
+priv fn emit_json(
+    mut out: std.bytes.Bytes,
+    limit: u64,
+    mut s1: std.bytes.Bytes,
+    mut s2: std.bytes.Bytes,
+    pipe: EscPipeline,
+    v: std.json.Value,
+    extra_schemes: [str],
+) fails { OutputFull } {
     if pipe.s0 is .Drop { return }
     if pipe.s0 is .JsValue {
         if pipe.s1 is .None {
-            emit_js_json_expression(mut out, v)
+            emit_js_json_expression(mut out, limit, v)?
         } else {
             s1.clear()
-            emit_js_json_expression(mut s1, v)
-            apply_step_bytes(mut out, pipe.s1, s1.view_of(), extra_schemes)
+            emit_js_json_expression(mut s1, limit - out.len(), v)?
+            apply_step_bytes(mut out, limit, pipe.s1, s1.view_of(), extra_schemes)?
         }
         return
     }
     match v {
-        .Null => emit_missing(mut out, pipe),
+        .Null => emit_missing(mut out, limit, pipe)?,
         .Bool { value } => {
             let txt: str = if value { "true" } else { "false" }
-            emit_str_with_pipeline(mut out, mut s1, mut s2, pipe, txt, extra_schemes)
+            emit_str(mut out, limit, mut s1, mut s2, pipe, txt, extra_schemes)?
         },
         .Number { value } => {
-            emit_str_with_pipeline(mut out, mut s1, mut s2, pipe, value.text, extra_schemes)
+            emit_str(mut out, limit, mut s1, mut s2, pipe, value.text, extra_schemes)?
         },
         .Str { value } => {
-            emit_str_with_pipeline(mut out, mut s1, mut s2, pipe, value, extra_schemes)
+            emit_str(mut out, limit, mut s1, mut s2, pipe, value, extra_schemes)?
         },
         _ => {
             s2.clear()
-            escape_js_json_into(mut s2, v)
-            emit_buffered(mut out, mut s1, mut s2, pipe, extra_schemes)
+            append_js_json(mut s2, limit - out.len(), v)?
+            emit_buffered(mut out, limit, mut s1, mut s2, pipe, extra_schemes)?
         },
     }
 }
@@ -1124,102 +1215,114 @@ pub fn emit_value_with_pipeline(
     v: Value,
     extra_schemes: [str],
 ) {
+    emit_value(mut out, std.u64.MAX, mut s1, mut s2, pipe, v, extra_schemes) ?? ()
+}
+
+priv fn emit_value(
+    mut out: std.bytes.Bytes,
+    limit: u64,
+    mut s1: std.bytes.Bytes,
+    mut s2: std.bytes.Bytes,
+    pipe: EscPipeline,
+    v: Value,
+    extra_schemes: [str],
+) fails { OutputFull } {
     if pipe.s0 is .Drop { return }
     if pipe.s0 is .JsValue {
         if pipe.s1 is .None {
-            emit_js_expression(mut out, v)
+            emit_js_expression(mut out, limit, v)?
         } else {
             s1.clear()
-            emit_js_expression(mut s1, v)
-            apply_step_bytes(mut out, pipe.s1, s1.view_of(), extra_schemes)
+            emit_js_expression(mut s1, limit - out.len(), v)?
+            apply_step_bytes(mut out, limit, pipe.s1, s1.view_of(), extra_schemes)?
         }
         return
     }
     match v {
-        .Null => emit_missing(mut out, pipe),
+        .Null => emit_missing(mut out, limit, pipe)?,
         .Bool { value } => {
             let txt: str = if value { "true" } else { "false" }
             if pipe.s0 is .HtmlText || pipe.s0 is .HtmlAttr || pipe.s0 is .HtmlAttrUnquoted || pipe.s0 is .Rcdata {
-                out.push_str(txt)
+                append_bytes(mut out, limit, txt)?
             } else {
-                emit_str_with_pipeline(mut out, mut s1, mut s2, pipe, txt, extra_schemes)
+                emit_str(mut out, limit, mut s1, mut s2, pipe, txt, extra_schemes)?
             }
         },
         .Int { value } => {
             if pipe.s0 is .HtmlText || pipe.s0 is .HtmlAttr || pipe.s0 is .HtmlAttrUnquoted || pipe.s0 is .Rcdata || pipe.s0 is .CssValue {
-                out.push_i64(value)
+                append_i64(mut out, limit, value)?
             } else {
                 s2.clear()
-                s2.push_i64(value)
-                emit_buffered(mut out, mut s1, mut s2, pipe, extra_schemes)
+                append_i64(mut s2, limit - out.len(), value)?
+                emit_buffered(mut out, limit, mut s1, mut s2, pipe, extra_schemes)?
             }
         },
         .Uint { value } => {
             if pipe.s0 is .HtmlText || pipe.s0 is .HtmlAttr || pipe.s0 is .HtmlAttrUnquoted || pipe.s0 is .Rcdata || pipe.s0 is .CssValue {
-                out.push_u64(value)
+                append_u64(mut out, limit, value)?
             } else {
                 s2.clear()
-                s2.push_u64(value)
-                emit_buffered(mut out, mut s1, mut s2, pipe, extra_schemes)
+                append_u64(mut s2, limit - out.len(), value)?
+                emit_buffered(mut out, limit, mut s1, mut s2, pipe, extra_schemes)?
             }
         },
         .Float { value } => {
             let txt: str = std.text.show(value)
-            emit_str_with_pipeline(mut out, mut s1, mut s2, pipe, txt, extra_schemes)
+            emit_str(mut out, limit, mut s1, mut s2, pipe, txt, extra_schemes)?
         },
-        .Str { value } => emit_str_with_pipeline(mut out, mut s1, mut s2, pipe, value, extra_schemes),
+        .Str { value } => emit_str(mut out, limit, mut s1, mut s2, pipe, value, extra_schemes)?,
         .Html { value } => {
             if pipe.s0 is .HtmlText {
-                out.push_str(value.text)
+                append_bytes(mut out, limit, value.text)?
             } else {
-                emit_str_with_pipeline(mut out, mut s1, mut s2, pipe, value.text, extra_schemes)
+                emit_str(mut out, limit, mut s1, mut s2, pipe, value.text, extra_schemes)?
             }
         },
         .Attr { value } => {
             if pipe.s0 is .HtmlAttrFragment {
-                out.push_str(value.text)
+                append_bytes(mut out, limit, value.text)?
             } else {
-                emit_str_with_pipeline(mut out, mut s1, mut s2, pipe, value.text, extra_schemes)
+                emit_str(mut out, limit, mut s1, mut s2, pipe, value.text, extra_schemes)?
             }
         },
         .Url { value } => {
             if pipe.s0 is .UrlFilter {
                 let next = EscPipeline { s0: pipe.s1, s1: pipe.s2, s2: .None, standalone_unquoted: pipe.standalone_unquoted }
-                emit_str_with_pipeline(mut out, mut s1, mut s2, next, value.text, extra_schemes)
+                emit_str(mut out, limit, mut s1, mut s2, next, value.text, extra_schemes)?
             } else {
-                emit_str_with_pipeline(mut out, mut s1, mut s2, pipe, value.text, extra_schemes)
+                emit_str(mut out, limit, mut s1, mut s2, pipe, value.text, extra_schemes)?
             }
         },
         .Srcset { value } => {
             if pipe.s0 is .Srcset {
                 let next = EscPipeline { s0: pipe.s1, s1: pipe.s2, s2: .None, standalone_unquoted: pipe.standalone_unquoted }
-                emit_str_with_pipeline(mut out, mut s1, mut s2, next, value.text, extra_schemes)
+                emit_str(mut out, limit, mut s1, mut s2, next, value.text, extra_schemes)?
             } else {
-                emit_str_with_pipeline(mut out, mut s1, mut s2, pipe, value.text, extra_schemes)
+                emit_str(mut out, limit, mut s1, mut s2, pipe, value.text, extra_schemes)?
             }
         },
-        .Js { value } => emit_str_with_pipeline(mut out, mut s1, mut s2, pipe, value.text, extra_schemes),
+        .Js { value } => emit_str(mut out, limit, mut s1, mut s2, pipe, value.text, extra_schemes)?,
         .JsStr { value } => {
             if pipe.s0 is .JsText {
                 let next = EscPipeline { s0: pipe.s1, s1: pipe.s2, s2: .None, standalone_unquoted: pipe.standalone_unquoted }
-                emit_str_with_pipeline(mut out, mut s1, mut s2, next, value.text, extra_schemes)
+                emit_str(mut out, limit, mut s1, mut s2, next, value.text, extra_schemes)?
             } else {
-                emit_str_with_pipeline(mut out, mut s1, mut s2, pipe, value.text, extra_schemes)
+                emit_str(mut out, limit, mut s1, mut s2, pipe, value.text, extra_schemes)?
             }
         },
         .Css { value } => {
             if pipe.s0 is .CssValue || pipe.s0 is .CssText {
                 let next = EscPipeline { s0: pipe.s1, s1: pipe.s2, s2: .None, standalone_unquoted: pipe.standalone_unquoted }
-                emit_str_with_pipeline(mut out, mut s1, mut s2, next, value.text, extra_schemes)
+                emit_str(mut out, limit, mut s1, mut s2, next, value.text, extra_schemes)?
             } else {
-                emit_str_with_pipeline(mut out, mut s1, mut s2, pipe, value.text, extra_schemes)
+                emit_str(mut out, limit, mut s1, mut s2, pipe, value.text, extra_schemes)?
             }
         },
-        .Json { value } => emit_json_with_pipeline(mut out, mut s1, mut s2, pipe, value, extra_schemes),
+        .Json { value } => emit_json(mut out, limit, mut s1, mut s2, pipe, value, extra_schemes)?,
         .List { .. } | .Map { .. } => {
             s2.clear()
-            escape_js_val_into(mut s2, v)
-            emit_buffered(mut out, mut s1, mut s2, pipe, extra_schemes)
+            append_js_value(mut s2, limit - out.len(), v)?
+            emit_buffered(mut out, limit, mut s1, mut s2, pipe, extra_schemes)?
         },
     }
 }

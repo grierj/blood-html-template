@@ -99,8 +99,6 @@ pub fn Sealed.render_into_with(
     mut scratch: RenderScratch,
     mut out: std.bytes.Bytes,
 ) fails { Error } {
-    let mark: u64 = out.len()
-    errdefer out.truncate(mark)
     let id: u32 = s.lookup_entry(name)?
     exec_vm(s, id, false, data, .Null, options, mut scratch, mut out)?
 }
@@ -152,8 +150,6 @@ pub fn Sealed.render_json_into_with(
     mut scratch: RenderScratch,
     mut out: std.bytes.Bytes,
 ) fails { Error } {
-    let mark: u64 = out.len()
-    errdefer out.truncate(mark)
     let id: u32 = s.lookup_entry(name)?
     exec_vm(s, id, true, .Null, data, options, mut scratch, mut out)?
 }

@@ -1,0 +1,121 @@
+namespace html.template
+
+// Checking only the length would miss a large allocation hidden by rollback.
+test "budget bounds output capacity for literals, escaped fields and composite values" {
+    let large: str = ""
+    for _ in 0..512 { large.push("<&") }
+    let data = Value.map([("x", Value.str(large.clone()))])
+    let json = std.json.decode<std.json.Value>("{\"x\":\"$large\"}")?
+    let options = RenderOptions { max_output_bytes: 48 }
+    for src in ["{{.x}}", "<script>x={{.}}</script>", "<a href=\"{{.x}}\">", "<p style=\"background:url('{{.x}}')\">", "{{.}}", "1234567890123456789012345678901234567890123456789"] {
+        let s = compile(src)?
+        let scratch = RenderScratch.new()
+        let out = std.bytes.Bytes.with_capacity(4)
+        out.push_str("keep")
+        let .Err(e) = try s.render_into_with("main", data, options, mut scratch, mut out) else { assert(false); return }
+        assert(e.kind is .OutputTooLarge)
+        assert(out.cap() <= 52 && out.to_str()? == "keep")
+        let .Err(j) = try s.render_json_into_with("main", json, options, mut scratch, mut out) else { assert(false); return }
+        assert(j.kind is .OutputTooLarge)
+        assert(out.cap() <= 52 && out.to_str()? == "keep")
+    }
+}
+
+test "budget exact fits match unrestricted escapes and reuse existing prefixes" {
+    let value = Value.str("a& b\"<>λ\u{2028}")
+    for src in ["{{.}}", "<a href=\"{{.}}\">", "<p x={{.}}>", "<p style=\"background:url('{{.}}')\">", "<script>x={{.}}</script>", "<script>let r=/{{.}}/</script>", "<button onclick=\"f({{.}})\">"] {
+        let s = compile(src)?
+        let expected = s.render("main", value)?.into_str()
+        let out = std.bytes.Bytes.with_capacity(1)
+        out.push_str("!")
+        let scratch = RenderScratch.new()
+        let short = RenderOptions { max_output_bytes: expected.len() - 1 }
+        let .Err(e) = try s.render_into_with("main", value, short, mut scratch, mut out) else { assert(false); return }
+        assert(e.kind is .OutputTooLarge && out.to_str()? == "!")
+        let exact = RenderOptions { max_output_bytes: expected.len() }
+        s.render_into_with("main", value, exact, mut scratch, mut out)?
+        assert(out.to_str()? == "!$expected" && out.cap() <= expected.len() + 1)
+    }
+}
+
+test "budget limits fused rows on both engines and stops before later actions" {
+    let s = compile("{{range .}}<b>{{.x}}</b>{{end}}")?
+    let data = Value.list([Value.map([("x", Value.str("&&&&&&&&&&"))])])
+    let json = std.json.decode<std.json.Value>("[{\"x\":\"&&&&&&&&&&\"}]")?
+    let opts = RenderOptions { max_output_bytes: 13 }
+    let out = std.bytes.Bytes.new()
+    let scratch = RenderScratch.new()
+    let .Err(e) = try s.render_into_with("main", data, opts, mut scratch, mut out) else { assert(false); return }
+    assert(e.kind is .OutputTooLarge && out.cap() <= 13 && out.len() == 0)
+    let .Err(j) = try s.render_json_into_with("main", json, opts, mut scratch, mut out) else { assert(false); return }
+    assert(j.kind is .OutputTooLarge && out.cap() <= 13 && out.len() == 0)
+    let t = compile("x{{.absent}}")?
+    let zero = RenderOptions { max_output_bytes: 0, strict_vars: true }
+    let .Err(z) = try t.render_into_with("main", .Null, zero, mut scratch, mut out) else { assert(false); return }
+    assert(z.kind is .OutputTooLarge)
+    let empty = compile("{{.}}")?
+    assert(empty.render_with("main", .Null, zero)?.into_str() == "")
+    out.push_str("prefix")
+    empty.render_into_with("main", Value.int(-12), RenderOptions { max_output_bytes: std.u64.MAX }, mut scratch, mut out)?
+    assert(out.to_str()? == "prefix-12")
+}
+
+test "budget limits builtin expansion before intermediate strings are consumed" {
+    let opts = RenderOptions { max_output_bytes: 4 }
+    for src in ["{{len (print . .)}}", "{{len (println .)}}", "{{len (printf \"%q\" .)}}", "{{len (printf \"%s!\" .)}}", "{{len (html .)}}", "{{len (js .)}}", "{{len (urlquery .)}}"] {
+        let s = compile(src)?
+        let .Err(e) = try s.render_with("main", Value.str("&&&&"), opts) else { assert(false); return }
+        assert(e.kind is .OutputTooLarge)
+    }
+}
+
+test "budget AST rolls back output and counts nested iterations and calls" {
+    let out = std.bytes.Bytes.with_capacity(3)
+    out.push_str("pre")
+    let eng = build_ast_engine("[{{.}}]")?
+    let opts = RenderOptions { max_output_bytes: 7 }
+    let .Err(e) = try eng.render_into_with(Value.str("&&"), opts, mut out) else { assert(false); return }
+    assert(e.kind is .OutputTooLarge && out.cap() <= 10 && out.to_str()? == "pre")
+    let loops = build_ast_engine("{{range .}}a{{range .}}b{{end}}{{end}}")?
+    let rows = Value.list([Value.list([Value.int(1), Value.int(2)])])
+    let .Err(i) = try loops.render_into_with(rows, RenderOptions { max_loop_iterations: 2 }, mut out) else { assert(false); return }
+    assert(i.kind is .IterationLimit && out.to_str()? == "pre")
+    let calls = build_ast_engine("{{define \"inner\"}}ok{{end}}a{{template \"inner\" .}}")?
+    let .Err(c) = try calls.render_into_with(.Null, RenderOptions { max_call_depth: 0 }, mut out) else { assert(false); return }
+    assert(c.kind is .RecursionLimit && out.to_str()? == "pre")
+    let strict = build_ast_engine("{{.absent}}")?
+    let .Err(v) = try strict.render_into_with(.Null, RenderOptions { strict_vars: true }, mut out) else { assert(false); return }
+    assert(v.kind is .UnknownVar)
+    eng.render_into_with(Value.str("&"), opts, mut out)?
+    assert(out.to_str()? == "pre[&amp;]")
+}
+
+test "budget bounds scratch buffers for composed escapes and serialized collections" {
+    let text: str = ""
+    for _ in 0..256 { text.push("a&b") }
+    let out = std.bytes.Bytes.new()
+    let first = std.bytes.Bytes.new()
+    let second = std.bytes.Bytes.new()
+    let schemes: [str; 0] = []
+    let pipe = esc_pipe3(.UrlFilter, .CssText, .HtmlAttr)
+    let data = Value.str(text.clone())
+    let .Err(_) = try emit_value(mut out, 32, mut first, mut second, pipe, data, schemes) else { assert(false); return }
+    assert(first.cap() <= 32 && second.cap() <= 32 && out.cap() <= 32)
+    let nested = Value.list([Value.str(move text)])
+    let .Err(_) = try emit_value(mut out, 32, mut first, mut second, esc_pipe1(.HtmlText), nested, schemes) else { assert(false); return }
+    assert(first.cap() <= 32 && second.cap() <= 32 && out.cap() <= 32)
+}
+
+test "budget AST default depth and explicit map and printf limits" {
+    let out = std.bytes.Bytes.new()
+    let recursive = build_ast_engine("{{define \"loop\"}}x{{template \"loop\" .}}{{end}}{{template \"loop\" .}}")?
+    let .Err(depth) = try recursive.render_into(.Null, mut out) else { assert(false); return }
+    assert(depth.kind is .RecursionLimit && out.len() == 0)
+    let loop_map = build_ast_engine("{{range .}}x{{end}}")?
+    let data = Value.map([("one", Value.int(1))])
+    let .Err(iter) = try loop_map.render_into_with(data, RenderOptions { max_loop_iterations: 0 }, mut out) else { assert(false); return }
+    assert(iter.kind is .IterationLimit && out.len() == 0)
+    let formatter = build_ast_engine("{{printf . 1}}")?
+    let .Err(width) = try formatter.render_into_with(Value.str("%9999d"), RenderOptions { max_output_bytes: 3 }, mut out) else { assert(false); return }
+    assert(width.kind is .OutputTooLarge && out.len() == 0)
+}

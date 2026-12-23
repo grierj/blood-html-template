@@ -28,6 +28,10 @@ pub fn build_ast_engine(text: str) -> AstEngine fails { Error } {
 }
 
 priv struct AstState {
+    pub options: RenderOptions
+    pub limit: u64
+    pub iterations: u64 = 0
+    pub depth: u64 = 0
     pub root: Value
     pub vars: Vec<(str, Value)>
     pub esc_s1: std.bytes.Bytes
@@ -36,25 +40,29 @@ priv struct AstState {
     pub hit_continue: bool
 }
 
-priv fn ast_lookup_field(v: Value, field: str) -> Value {
+priv fn AstState.start_iteration(mut st: AstState) fails { Error } {
+    if st.iterations >= st.options.max_loop_iterations {
+        fail make_err(.IterationLimit, "main", 0, 0, "loop iteration limit exceeded")
+    }
+    st.iterations += 1
+}
+
+priv fn ast_lookup_field(v: Value, field: str, strict: bool) -> Value fails { Error } {
     match v {
         .Map { entries } => {
-            for i in 0u64..entries.len() {
+            for i in 0..entries.len() {
                 if entries[i].0 == field { return entries[i].1.clone() }
             }
-            .Null
         },
-        .Json { value } => match value {
-            .Object { keys, values } => {
-                for i in 0u64..keys.len() {
-                    if keys.get(i) == field { return .Json { value: values.get(i).clone() } }
-                }
-                .Null
-            },
-            _ => .Null,
+        .Json { value } => if value is .Object { keys, values } {
+            for i in 0..keys.len() {
+                if keys.get(i) == field { return .Json { value: values.get(i).clone() } }
+            }
         },
-        _ => .Null,
+        _ => (),
     }
+    if strict { fail make_err(.UnknownVar, "main", 0, 0, "missing field .$field in strict mode") }
+    .Null
 }
 
 priv fn ast_eval_arg(eng: AstEngine, mut st: AstState, dot: Value, arg: Arg) -> Value fails { Error } {
@@ -69,7 +77,7 @@ priv fn ast_eval_arg(eng: AstEngine, mut st: AstState, dot: Value, arg: Arg) -> 
             let cur: Value = dot.clone()
             for i in 0u16..len {
                 let si: u32 = eng.arena.field_segs[(start + i.to_u32()).to_u64()]
-                cur = ast_lookup_field(cur, eng.arena.strings[si.to_u64()])
+                cur = ast_lookup_field(cur, eng.arena.strings[si.to_u64()], st.options.strict_vars)?
             }
             cur
         },
@@ -88,7 +96,7 @@ priv fn ast_eval_arg(eng: AstEngine, mut st: AstState, dot: Value, arg: Arg) -> 
             }
             for i in 0u16..len {
                 let si: u32 = eng.arena.field_segs[(start + i.to_u32()).to_u64()]
-                cur = ast_lookup_field(cur, eng.arena.strings[si.to_u64()])
+                cur = ast_lookup_field(cur, eng.arena.strings[si.to_u64()], st.options.strict_vars)?
             }
             cur
         },
@@ -97,7 +105,7 @@ priv fn ast_eval_arg(eng: AstEngine, mut st: AstState, dot: Value, arg: Arg) -> 
             let cur: Value = ast_eval_arg(eng, mut st, dot, eng.arena.args[base_arg.to_u64()])?
             for i in 0u16..len {
                 let si: u32 = eng.arena.field_segs[(start + i.to_u32()).to_u64()]
-                cur = ast_lookup_field(cur, eng.arena.strings[si.to_u64()])
+                cur = ast_lookup_field(cur, eng.arena.strings[si.to_u64()], st.options.strict_vars)?
             }
             cur
         },
@@ -105,7 +113,7 @@ priv fn ast_eval_arg(eng: AstEngine, mut st: AstState, dot: Value, arg: Arg) -> 
             let fname: str = eng.arena.strings[str_idx.to_u64()].clone()
             let empty: [Value; 0] = []
             match resolve_builtin(fname) {
-                .Some(id) => eval_builtin_values(id, empty, "main")?,
+                .Some(id) => eval_builtin_with_limit(id, empty, "main", st.options.max_output_bytes)?,
                 .None => .Null,
             }
         },
@@ -130,7 +138,7 @@ priv fn ast_eval_pipe(eng: AstEngine, mut st: AstState, dot: Value, pipe_idx: u3
             }
             if ci > 0u16 { args.push(cur.clone()) }
             cur = match resolve_builtin(fname) {
-                .Some(id) => eval_builtin_values(id, args.view_of(), "main")?,
+                .Some(id) => eval_builtin_with_limit(id, args.view_of(), "main", st.options.max_output_bytes)?,
                 .None => .Null,
             }
         } else {
@@ -147,7 +155,9 @@ priv fn ast_exec_list(
     list_start: u32,
     list_len: u32,
     mut out: std.bytes.Bytes,
-) fails { Error } {
+) fails { Error, OutputFull } {
+    let mark = st.vars.len()
+    defer st.vars.truncate(mark)
     let lit = eng.spec.lit_bytes.view_of()
     let extra = eng.extra_schemes.view_of()
     for idx in 0u32..list_len {
@@ -157,7 +167,7 @@ priv fn ast_exec_list(
         match node.kind {
             .Lit { start, len } => {
                 let s64: u64 = start.to_u64()
-                out.push_bytes(lit[s64..(s64 + len.to_u64())])
+                append_bytes(mut out, st.limit, lit[s64..(s64 + len.to_u64())])?
             },
             .Action { pipe_idx, esc, is_var_only } => {
                 let v: Value = ast_eval_pipe(eng, mut st, dot, pipe_idx)?
@@ -166,7 +176,7 @@ priv fn ast_exec_list(
                     let vn: str = eng.arena.strings[pipe.var1_idx.to_u64()].clone()
                     st.vars.push((vn, v))
                 } else {
-                    emit_value_with_pipeline(mut out, mut st.esc_s1, mut st.esc_s2, esc, v, extra)
+                    emit_value(mut out, st.limit, mut st.esc_s1, mut st.esc_s2, esc, v, extra)?
                 }
             },
             .If { pipe_idx, then_start, then_len, else_start, else_len } => {
@@ -193,6 +203,7 @@ priv fn ast_exec_list(
                             if else_len > 0u32 { ast_exec_list(eng, mut st, dot, else_start, else_len, mut out)? }
                         } else {
                             for i in 0u64..items.len() {
+                                st.start_iteration()?
                                 ast_exec_list(eng, mut st, items[i], body_start, body_len, mut out)?
                                 if st.hit_break { st.hit_break = false; break }
                                 if st.hit_continue { st.hit_continue = false }
@@ -204,6 +215,7 @@ priv fn ast_exec_list(
                             if else_len > 0u32 { ast_exec_list(eng, mut st, dot, else_start, else_len, mut out)? }
                         } else {
                             for i in 0u64..entries.len() {
+                                st.start_iteration()?
                                 ast_exec_list(eng, mut st, entries[i].1, body_start, body_len, mut out)?
                                 if st.hit_break { st.hit_break = false; break }
                                 if st.hit_continue { st.hit_continue = false }
@@ -216,9 +228,14 @@ priv fn ast_exec_list(
                 }
             },
             .CallTemplate { spec_id, pipe_idx } => {
+                if st.depth >= st.options.max_call_depth {
+                    fail make_err(.RecursionLimit, "main", 0, 0, "template call depth limit exceeded")
+                }
+                st.depth += 1
                 let arg: Value = if pipe_idx != NO_NODE { ast_eval_pipe(eng, mut st, dot, pipe_idx)? } else { .Null }
                 let t = eng.spec.templates[spec_id.to_u64()]
                 ast_exec_list(eng, mut st, arg, t.root_start, t.root_len, mut out)?
+                st.depth -= 1
             },
             .Break => { st.hit_break = true },
             .Continue => { st.hit_continue = true },
@@ -228,7 +245,15 @@ priv fn ast_exec_list(
 
 /// Race 4 A/B Baseline: Exact same borrowed-row bytecode loop as `exec_fast_list_rows_val`,
 /// EXCEPT using linear field scan instead of the per-PC Monomorphic Row PIC (`pic_hints`).
+/// The original benchmark entry point has no error return. Discard a failed render.
 pub fn render_table_no_pic_into(s: Sealed, data: Value, mut scratch: RenderScratch, mut out: std.bytes.Bytes) {
+    render_table_no_pic_into_with(s, data, RenderOptions.default(), mut scratch, mut out) ?? ()
+}
+
+priv fn render_table_no_pic_into_with(s: Sealed, data: Value, options: RenderOptions, mut scratch: RenderScratch, mut out: std.bytes.Bytes) fails { Error, OutputFull } {
+    let mark = out.len()
+    errdefer out.truncate(mark)
+    let limit = output_end(mark, options.max_output_bytes)
     let code = s.code.view_of()
     let slab = s.lit_slab.view_of()
     let fields = s.fields.view_of()
@@ -253,6 +278,9 @@ pub fn render_table_no_pic_into(s: Sealed, data: Value, mut scratch: RenderScrat
                 if root_ent[ri].0 == "rows" {
                     match root_ent[ri].1 {
                         .List { items } => {
+                            if items.len() > options.max_loop_iterations {
+                                fail make_err(.IterationLimit, "", 0, 0, "loop iteration limit exceeded")
+                            }
                             for r in 0u64..items.len() {
                                 match items[r] {
                                     .Map { entries } => {
@@ -262,26 +290,26 @@ pub fn render_table_no_pic_into(s: Sealed, data: Value, mut scratch: RenderScrat
                                             match body_code[ip] {
                                                 .EmitLit { start, len } => {
                                                     let s64: u64 = start.to_u64()
-                                                    out.push_bytes(slab[s64..(s64 + len.to_u64())])
+                                                    append_bytes(mut out, limit, slab[s64..(s64 + len.to_u64())])?
                                                 },
                                                 .EmitLitField1Html { lit_start, lit_len, field_id, allow_safe_html, .. } => {
                                                     let s64: u64 = lit_start.to_u64()
-                                                    out.push_bytes(slab[s64..(s64 + lit_len.to_u64())])
+                                                    append_bytes(mut out, limit, slab[s64..(s64 + lit_len.to_u64())])?
                                                     let fname = fields[field_id.to_u64()]
                                                     for k in 0u64..n_ent {
                                                         if ent[k].0 == fname {
-                                                            emit_value_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc_pipe1(if allow_safe_html { .HtmlText } else { .HtmlAttr }), ent[k].1, extra)
+                                                            emit_value(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc_pipe1(if allow_safe_html { .HtmlText } else { .HtmlAttr }), ent[k].1, extra)?
                                                             break
                                                         }
                                                     }
                                                 },
                                                 .EmitLitField1Esc { lit_start, lit_len, field_id, esc, .. } => {
                                                     let s64: u64 = lit_start.to_u64()
-                                                    out.push_bytes(slab[s64..(s64 + lit_len.to_u64())])
+                                                    append_bytes(mut out, limit, slab[s64..(s64 + lit_len.to_u64())])?
                                                     let fname = fields[field_id.to_u64()]
                                                     for k in 0u64..n_ent {
                                                         if ent[k].0 == fname {
-                                                            emit_value_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, ent[k].1, extra)
+                                                            emit_value(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, ent[k].1, extra)?
                                                             break
                                                         }
                                                     }
@@ -305,16 +333,28 @@ pub fn render_table_no_pic_into(s: Sealed, data: Value, mut scratch: RenderScrat
 }
 
 pub fn AstEngine.render_into(eng: AstEngine, data: Value, mut out: std.bytes.Bytes) fails { Error } {
+    eng.render_into_with(data, RenderOptions.default(), mut out)?
+}
+
+/// Render the benchmark AST with the same per-call budgets as Sealed.
+pub fn AstEngine.render_into_with(eng: AstEngine, data: Value, options: RenderOptions, mut out: std.bytes.Bytes) fails { Error } {
+    let mark = out.len()
+    errdefer out.truncate(mark)
     let sid: u32 = eng.spec.entry_by_name.lookup("main") ?? 0u32
     let st = AstState {
+        options,
+        limit: output_end(mark, options.max_output_bytes),
         root: data.clone(),
         vars: [],
-        esc_s1: std.bytes.Bytes.with_capacity(256u64),
-        esc_s2: std.bytes.Bytes.with_capacity(256u64),
+        esc_s1: std.bytes.Bytes.new(),
+        esc_s2: std.bytes.Bytes.new(),
         hit_break: false,
         hit_continue: false,
     }
     let rs: u32 = eng.spec.templates[sid.to_u64()].root_start
     let rl: u32 = eng.spec.templates[sid.to_u64()].root_len
-    ast_exec_list(eng, mut st, data, rs, rl, mut out)?
+    ast_exec_list(eng, mut st, data, rs, rl, mut out) catch {
+        OutputFull {} => fail output_error("main"),
+        _ => ?,
+    }
 }

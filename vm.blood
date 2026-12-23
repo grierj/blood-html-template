@@ -215,30 +215,31 @@ priv fn emit_at_depth_json(
     path: PathSlot,
     spill: [u32],
     d: u8,
+    limit: u64,
     mut out: std.bytes.Bytes,
     mut sb: std.bytes.Bytes,
     mut sb2: std.bytes.Bytes,
     esc: EscPipeline,
     extra: [str],
-) {
+) fails { OutputFull } {
     if d == path.depth {
-        emit_json_with_pipeline(mut out, mut sb, mut sb2, esc, cur, extra)
+        emit_json(mut out, limit, mut sb, mut sb2, esc, cur, extra)?
         return
     }
     let idx: u64 = path_step(path, spill, d).to_u64()
     match cur {
         .List { items } => {
             if idx < items.len() {
-                emit_at_depth_json(items.get(idx), path, spill, d + 1u8, mut out, mut sb, mut sb2, esc, extra)
+                emit_at_depth_json(items.get(idx), path, spill, d + 1u8, limit, mut out, mut sb, mut sb2, esc, extra)?
             }
         },
         .Object { keys: _, values } => {
             if idx < values.len() {
-                emit_at_depth_json(values.get(idx), path, spill, d + 1u8, mut out, mut sb, mut sb2, esc, extra)
+                emit_at_depth_json(values.get(idx), path, spill, d + 1u8, limit, mut out, mut sb, mut sb2, esc, extra)?
             }
         },
         _ => {
-            emit_missing(mut out, esc)
+            emit_missing(mut out, limit, esc)?
         },
     }
 }
@@ -248,31 +249,32 @@ priv fn emit_at_depth_val(
     path: PathSlot,
     spill: [u32],
     d: u8,
+    limit: u64,
     mut out: std.bytes.Bytes,
     mut sb: std.bytes.Bytes,
     mut sb2: std.bytes.Bytes,
     esc: EscPipeline,
     extra: [str],
-) {
+) fails { OutputFull } {
     if d == path.depth {
-        emit_value_with_pipeline(mut out, mut sb, mut sb2, esc, cur, extra)
+        emit_value(mut out, limit, mut sb, mut sb2, esc, cur, extra)?
         return
     }
     let idx: u64 = path_step(path, spill, d).to_u64()
     match cur {
         .List { items } => {
             if idx < items.len() {
-                emit_at_depth_val(items[idx], path, spill, d + 1u8, mut out, mut sb, mut sb2, esc, extra)
+                emit_at_depth_val(items[idx], path, spill, d + 1u8, limit, mut out, mut sb, mut sb2, esc, extra)?
             }
         },
         .Map { entries } => {
             if idx < entries.len() {
-                emit_at_depth_val(entries[idx].1, path, spill, d + 1u8, mut out, mut sb, mut sb2, esc, extra)
+                emit_at_depth_val(entries[idx].1, path, spill, d + 1u8, limit, mut out, mut sb, mut sb2, esc, extra)?
             }
         },
-        .Json { value } => emit_at_depth_json(value, path, spill, d, mut out, mut sb, mut sb2, esc, extra),
+        .Json { value } => emit_at_depth_json(value, path, spill, d, limit, mut out, mut sb, mut sb2, esc, extra)?,
         _ => {
-            emit_missing(mut out, esc)
+            emit_missing(mut out, limit, esc)?
         },
     }
 }
@@ -535,26 +537,27 @@ priv fn slot_emit(
     root_val: Value,
     root_json: std.json.Value,
     mut scratch: RenderScratch,
+    limit: u64,
     mut out: std.bytes.Bytes,
     esc: EscPipeline,
-) {
+) fails { OutputFull } {
     let extra = sealed.extra_schemes.view_of()
     match slot {
-        .Null => emit_missing(mut out, esc),
-        .Bool { value } => emit_value_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, .Bool { value }, extra),
-        .Int { value } => emit_value_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, .Int { value }, extra),
-        .Uint { value } => emit_value_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, .Uint { value }, extra),
-        .Float { value } => emit_value_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, .Float { value }, extra),
+        .Null => emit_missing(mut out, limit, esc)?,
+        .Bool { value } => emit_value(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, .Bool { value }, extra)?,
+        .Int { value } => emit_value(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, .Int { value }, extra)?,
+        .Uint { value } => emit_value(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, .Uint { value }, extra)?,
+        .Float { value } => emit_value(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, .Float { value }, extra)?,
         .ConstStr { idx } => {
-            emit_str_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, sealed.const_strs[idx.to_u64()], extra)
+            emit_str(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, sealed.const_strs[idx.to_u64()], extra)?
         },
         .Path { path } => {
             if path.temp_idx != NO_TEMP {
-                emit_at_depth_val(scratch.temps[path.temp_idx.to_u64()], path, scratch.path_spill.view_of(), 0u8, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, extra)
+                emit_at_depth_val(scratch.temps[path.temp_idx.to_u64()], path, scratch.path_spill.view_of(), 0u8, limit, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, extra)?
             } else if is_json {
-                emit_at_depth_json(root_json, path, scratch.path_spill.view_of(), 0u8, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, extra)
+                emit_at_depth_json(root_json, path, scratch.path_spill.view_of(), 0u8, limit, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, extra)?
             } else {
-                emit_at_depth_val(root_val, path, scratch.path_spill.view_of(), 0u8, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, extra)
+                emit_at_depth_val(root_val, path, scratch.path_spill.view_of(), 0u8, limit, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, extra)?
             }
         },
     }
@@ -741,20 +744,45 @@ priv fn val_len(v: Value) -> i64 {
     }
 }
 
-priv fn format_printf(fmt: str, args: [Value], tmpl_name: str, limit: u64) -> str fails { Error } {
-    let out = std.bytes.Bytes.with_capacity(fmt.len() + 32u64)
+// Borrow strings and bound collection serialization before escaping builtin output.
+priv fn append_plain(mut out: std.bytes.Bytes, limit: u64, v: Value, step: EscStep) fails { OutputFull } {
+    let extra: [str; 0] = []
+    match v {
+        .Str { value } => apply_step_bytes(mut out, limit, step, value, extra)?,
+        .Html { value } => apply_step_bytes(mut out, limit, step, value.text, extra)?,
+        .Attr { value } => apply_step_bytes(mut out, limit, step, value.text, extra)?,
+        .Css { value } => apply_step_bytes(mut out, limit, step, value.text, extra)?,
+        .Js { value } => apply_step_bytes(mut out, limit, step, value.text, extra)?,
+        .JsStr { value } => apply_step_bytes(mut out, limit, step, value.text, extra)?,
+        .Url { value } => apply_step_bytes(mut out, limit, step, value.text, extra)?,
+        .Srcset { value } => apply_step_bytes(mut out, limit, step, value.text, extra)?,
+        .Json { .. } | .List { .. } | .Map { .. } => {
+            if step is .None {
+                append_js_value(mut out, limit, v)?
+            } else {
+                let b = std.bytes.Bytes.new()
+                append_js_value(mut b, limit - out.len(), v)?
+                apply_step_bytes(mut out, limit, step, b.view_of(), extra)?
+            }
+        },
+        _ => apply_step_bytes(mut out, limit, step, value_to_plain_str(v), extra)?,
+    }
+}
+
+priv fn format_printf(fmt: str, args: [Value], tmpl_name: str, limit: u64) -> str fails { Error, OutputFull } {
+    let out = std.bytes.Bytes.with_capacity(std.num.min(fmt.len(), limit))
     let sb: [u8] = fmt
     let n: u64 = sb.len()
     let i: u64 = 0u64
     let arg_i: u64 = 0u64
     while i < n {
         if sb[i] != '%' {
-            out.push_byte(sb[i])
+            append_byte(mut out, limit, sb[i])?
             i += 1u64
             continue
         }
         if i + 1u64 < n && sb[i + 1u64] == '%' {
-            out.push_byte('%')
+            append_byte(mut out, limit, '%')?
             i += 2u64
             continue
         }
@@ -789,9 +817,9 @@ priv fn format_printf(fmt: str, args: [Value], tmpl_name: str, limit: u64) -> st
         arg_i += 1u64
         match verb {
             'q' => {
-                out.push_byte('"')
-                escape_js_str_into(mut out, value_to_plain_str(v))
-                out.push_byte('"')
+                append_byte(mut out, limit, '"')?
+                append_plain(mut out, limit, v, .JsText)?
+                append_byte(mut out, limit, '"')?
             },
             'x' | 'X' => {
                 let num: u64 = match v {
@@ -800,18 +828,25 @@ priv fn format_printf(fmt: str, args: [Value], tmpl_name: str, limit: u64) -> st
                     _ => 0u64,
                 }
                 let digits = if num == 0 { 1u64 } else { (67 - num.leading_zeros()) / 4 }
+                require_room(mut out, limit, std.num.max(digits, width))?
                 if !zero_pad && width > digits {
                     out.resize(out.len() + width - digits, ' ')
                 }
                 out.push_hex(num, if zero_pad { width } else { 0 }, if verb == 'X' { .Upper } else { .Lower })
             },
             _ => {
-                let s: str = value_to_plain_str(v)
+                if width == 0 {
+                    append_plain(mut out, limit, v, .None)?
+                    continue
+                }
+                let s = std.bytes.Bytes.new()
+                append_plain(mut s, limit - out.len(), v, .None)?
+                require_room(mut out, limit, std.num.max(s.len(), width))?
                 if width > s.len() {
                     let pad: u8 = if zero_pad { '0' } else { ' ' }
                     out.resize(out.len() + width - s.len(), pad)
                 }
-                out.push_str(s)
+                out.push_bytes(s.view_of())
             },
         }
     }
@@ -833,6 +868,13 @@ pub fn eval_builtin_values(id: BuiltinId, args: [Value], tmpl_name: str) -> Valu
 }
 
 priv fn eval_builtin_with_limit(id: BuiltinId, args: [Value], tmpl_name: str, limit: u64) -> Value fails { Error } {
+    eval_builtin_with_limit_inner(id, args, tmpl_name, limit) catch {
+        OutputFull {} => fail output_error(tmpl_name),
+        _ => ?,
+    }
+}
+
+priv fn eval_builtin_with_limit_inner(id: BuiltinId, args: [Value], tmpl_name: str, limit: u64) -> Value fails { Error, OutputFull } {
     let n = args.len()
     match id {
         .Not => {
@@ -973,8 +1015,8 @@ priv fn eval_builtin_with_limit(id: BuiltinId, args: [Value], tmpl_name: str, li
             let prev_str: bool = true
             for i in 0u64..n {
                 let is_s: bool = args[i] is .Str
-                if i > 0u64 && !is_s && !prev_str { b.push_byte(' ') }
-                b.push_str(value_to_plain_str(args[i]))
+                if i > 0u64 && !is_s && !prev_str { append_byte(mut b, limit, ' ')? }
+                append_plain(mut b, limit, args[i], .None)?
                 prev_str = is_s
             }
             .Str { value: b.into_str() ?? "" }
@@ -982,30 +1024,25 @@ priv fn eval_builtin_with_limit(id: BuiltinId, args: [Value], tmpl_name: str, li
         .Println => {
             let b = std.bytes.Bytes.new()
             for i in 0u64..n {
-                if i > 0u64 { b.push_byte(' ') }
-                b.push_str(value_to_plain_str(args[i]))
+                if i > 0u64 { append_byte(mut b, limit, ' ')? }
+                append_plain(mut b, limit, args[i], .None)?
             }
-            b.push_byte('\n')
+            append_byte(mut b, limit, '\n')?
             .Str { value: b.into_str() ?? "" }
         },
         .Printf => {
             if n < 1u64 { fail make_err(.Runtime, tmpl_name, 0u32, 0u32, "`printf` expects format string") }
-            let fmt: str = value_to_plain_str(args[0u64])
-            .Str { value: format_printf(fmt, args[1..n], tmpl_name, limit)? }
+            if args[0] is .Str { value } {
+                return .Str { value: format_printf(value, args[1..n], tmpl_name, limit)? }
+            }
+            let fmt = std.bytes.Bytes.new()
+            append_plain(mut fmt, limit, args[0], .None)?
+            .Str { value: format_printf(fmt.into_str() ?? "", args[1..n], tmpl_name, limit)? }
         },
-        .Html => {
+        .Html | .Js | .UrlQuery => {
             let b = std.bytes.Bytes.new()
-            for i in 0u64..n { escape_html_into(mut b, value_to_plain_str(args[i])) }
-            .Str { value: b.into_str() ?? "" }
-        },
-        .Js => {
-            let b = std.bytes.Bytes.new()
-            for i in 0u64..n { escape_js_str_into(mut b, value_to_plain_str(args[i])) }
-            .Str { value: b.into_str() ?? "" }
-        },
-        .UrlQuery => {
-            let b = std.bytes.Bytes.new()
-            for i in 0u64..n { escape_url_query_into(mut b, value_to_plain_str(args[i])) }
+            let step: EscStep = if id is .Html { .HtmlText } else if id is .Js { .JsText } else { .UrlQuery }
+            for arg in args { append_plain(mut b, limit, arg, step)? }
             .Str { value: b.into_str() ?? "" }
         },
     }
@@ -1017,79 +1054,83 @@ priv fn eval_builtin_with_limit(id: BuiltinId, args: [Value], tmpl_name: str, li
 
 @inline(never)
 priv fn emit_val_html_cold(
+    limit: u64,
     mut out: std.bytes.Bytes,
     mut s1: std.bytes.Bytes,
     mut s2: std.bytes.Bytes,
     v: Value,
     allow_safe_html: bool,
     extra: [str],
-) {
+) fails { OutputFull } {
     match v {
         .Html { value } => {
             if allow_safe_html {
-                out.push_str(value.text)
+                append_bytes(mut out, limit, value.text)?
             } else {
                 let sb: [u8] = value.text
-                escape_html_bytes(mut out, sb)
+                append_html(mut out, limit, sb)?
             }
         },
         _ => {
             let esc = esc_pipe1(if allow_safe_html { .HtmlText } else { .HtmlAttr })
-            emit_value_with_pipeline(mut out, mut s1, mut s2, esc, v, extra)
+            emit_value(mut out, limit, mut s1, mut s2, esc, v, extra)?
         },
     }
 }
 
 @inline
 priv fn emit_val_html_direct(
+    limit: u64,
     mut out: std.bytes.Bytes,
     mut s1: std.bytes.Bytes,
     mut s2: std.bytes.Bytes,
     v: Value,
     allow_safe_html: bool,
     extra: [str],
-) {
+) fails { OutputFull } {
     match v {
         .Str { value } => {
             let sb: [u8] = value
-            escape_html_bytes(mut out, sb)
+            append_html(mut out, limit, sb)?
         },
-        .Int { value } => out.push_i64(value),
-        .Uint { value } => out.push_u64(value),
-        .Bool { value } => out.push_str(if value { "true" } else { "false" }),
+        .Int { value } => append_i64(mut out, limit, value)?,
+        .Uint { value } => append_u64(mut out, limit, value)?,
+        .Bool { value } => append_bytes(mut out, limit, if value { "true" } else { "false" })?,
         .Null => (),
-        _ => emit_val_html_cold(mut out, mut s1, mut s2, v, allow_safe_html, extra),
+        _ => emit_val_html_cold(limit, mut out, mut s1, mut s2, v, allow_safe_html, extra)?,
     }
 }
 
 @inline(never)
 priv fn emit_json_html_cold(
+    limit: u64,
     mut out: std.bytes.Bytes,
     mut s1: std.bytes.Bytes,
     mut s2: std.bytes.Bytes,
     v: std.json.Value,
     extra: [str],
-) {
-    emit_json_with_pipeline(mut out, mut s1, mut s2, esc_pipe1(.HtmlText), v, extra)
+) fails { OutputFull } {
+    emit_json(mut out, limit, mut s1, mut s2, esc_pipe1(.HtmlText), v, extra)?
 }
 
 @inline
 priv fn emit_json_html_direct(
+    limit: u64,
     mut out: std.bytes.Bytes,
     mut s1: std.bytes.Bytes,
     mut s2: std.bytes.Bytes,
     v: std.json.Value,
     extra: [str],
-) {
+) fails { OutputFull } {
     match v {
         .Str { value } => {
             let sb: [u8] = value
-            escape_html_bytes(mut out, sb)
+            append_html(mut out, limit, sb)?
         },
-        .Number { value } => out.push_str(value.text),
-        .Bool { value } => out.push_str(if value { "true" } else { "false" }),
+        .Number { value } => append_bytes(mut out, limit, value.text)?,
+        .Bool { value } => append_bytes(mut out, limit, if value { "true" } else { "false" })?,
         .Null => (),
-        _ => emit_json_html_cold(mut out, mut s1, mut s2, v, extra),
+        _ => emit_json_html_cold(limit, mut out, mut s1, mut s2, v, extra)?,
     }
 }
 
@@ -1101,13 +1142,14 @@ priv fn pic_miss_html_val(
     allow_safe_html: bool,
     extra: [str],
     mut scratch: RenderScratch,
+    limit: u64,
     mut out: std.bytes.Bytes,
-) {
+) fails { OutputFull } {
     let pic: u16 = scratch.pic_hints[pic_id.to_u64()]
     match find_map_field(ent, fname, mut pic) {
         .Some(fi) => {
             scratch.pic_hints[pic_id.to_u64()] = pic
-            emit_val_html_direct(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, ent[fi.to_u64()].1, allow_safe_html, extra)
+            emit_val_html_direct(limit, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, ent[fi.to_u64()].1, allow_safe_html, extra)?
         },
         .None => (),
     }
@@ -1121,31 +1163,32 @@ priv fn pic_miss_esc_val(
     esc: EscPipeline,
     extra: [str],
     mut scratch: RenderScratch,
+    limit: u64,
     mut out: std.bytes.Bytes,
-) {
+) fails { OutputFull } {
     let pic: u16 = scratch.pic_hints[pic_id.to_u64()]
     match find_map_field(ent, fname, mut pic) {
         .Some(fi) => {
             scratch.pic_hints[pic_id.to_u64()] = pic
-            emit_value_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, ent[fi.to_u64()].1, extra)
+            emit_value(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, ent[fi.to_u64()].1, extra)?
         },
         .None => {
-            emit_missing(mut out, esc)
+            emit_missing(mut out, limit, esc)?
         },
     }
 }
 
 // Emit the optional literal and decode a field instruction for the general VM.
-priv fn emit_field_prefix(ins: Instr, slab: [u8], mut out: std.bytes.Bytes) -> (u16, u16, EscPipeline) {
+priv fn emit_field_prefix(ins: Instr, slab: [u8], limit: u64, mut out: std.bytes.Bytes) -> (u16, u16, EscPipeline) fails { OutputFull } {
     match ins {
         .EmitLitField1Html { lit_start, lit_len, field_id, pic_id, allow_safe_html } => {
             let start = lit_start.to_u64()
-            out.push_bytes(slab[start..(start + lit_len.to_u64())])
+            append_bytes(mut out, limit, slab[start..(start + lit_len.to_u64())])?
             (field_id, pic_id, esc_pipe1(if allow_safe_html { .HtmlText } else { .HtmlAttr }))
         },
         .EmitLitField1Esc { lit_start, lit_len, field_id, pic_id, esc } => {
             let start = lit_start.to_u64()
-            out.push_bytes(slab[start..(start + lit_len.to_u64())])
+            append_bytes(mut out, limit, slab[start..(start + lit_len.to_u64())])?
             (field_id, pic_id, esc)
         },
         .EmitField1Html { field_id, pic_id, allow_safe_html } => (field_id, pic_id, esc_pipe1(if allow_safe_html { .HtmlText } else { .HtmlAttr })),
@@ -1166,24 +1209,25 @@ priv fn exec_other_row(
     fields: [str],
     extra: [str],
     mut scratch: RenderScratch,
+    limit: u64,
     mut out: std.bytes.Bytes,
-) {
+) fails { OutputFull } {
     for ins in body_code {
         match ins {
-            .EmitLit { start, len } => out.push_bytes(slab[start.to_u64()..(start + len).to_u64()]),
+            .EmitLit { start, len } => append_bytes(mut out, limit, slab[start.to_u64()..(start + len).to_u64()])?,
             .EmitDotEsc { esc } => {
                 if is_json {
-                    emit_json_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, json, extra)
+                    emit_json(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, json, extra)?
                 } else {
-                    emit_value_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, row, extra)
+                    emit_value(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, row, extra)?
                 }
             },
             _ => {
-                let (field, pic, esc) = emit_field_prefix(ins, slab, mut out)
+                let (field, pic, esc) = emit_field_prefix(ins, slab, limit, mut out)?
                 if json is .Object { keys, values } {
-                    pic_miss_esc_json(keys, values, fields[field.to_u64()], pic, esc, extra, mut scratch, mut out)
+                    pic_miss_esc_json(keys, values, fields[field.to_u64()], pic, esc, extra, mut scratch, limit, mut out)?
                 } else {
-                    emit_missing(mut out, esc)
+                    emit_missing(mut out, limit, esc)?
                 }
             },
         }
@@ -1199,11 +1243,11 @@ priv fn exec_fast_list_rows_val(
     body_pc: u32,
     body_end_pc: u32,
     sealed: Sealed,
-    max_out_abs: u64,
+    limit: u64,
     rem_iters: u64,
     mut scratch: RenderScratch,
     mut out: std.bytes.Bytes,
-) -> u64 fails { Error } {
+) -> u64 fails { Error, OutputFull } {
     if items.len() > rem_iters {
         fail make_err(.IterationLimit, "", 0u32, 0u32, "loop iteration limit exceeded")
     }
@@ -1221,22 +1265,22 @@ priv fn exec_fast_list_rows_val(
                     match body_code[ip] {
                         .EmitLit { start, len } => {
                             let s64: u64 = start.to_u64()
-                            out.push_bytes(slab[s64..(s64 + len.to_u64())])
+                            append_bytes(mut out, limit, slab[s64..(s64 + len.to_u64())])?
                         },
                         .EmitLitField1Html { lit_start, lit_len, field_id, pic_id, allow_safe_html } => {
                             let s64: u64 = lit_start.to_u64()
-                            out.push_bytes(slab[s64..(s64 + lit_len.to_u64())])
+                            append_bytes(mut out, limit, slab[s64..(s64 + lit_len.to_u64())])?
                             let fname = fields[field_id.to_u64()]
                             let hint: u64 = scratch.pic_hints[pic_id.to_u64()].to_u64()
                             if hint < n_ent && ent[hint].0 == fname {
-                                emit_val_html_direct(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, ent[hint].1, allow_safe_html, extra)
+                                emit_val_html_direct(limit, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, ent[hint].1, allow_safe_html, extra)?
                             } else {
-                                pic_miss_html_val(ent, fname, pic_id, allow_safe_html, extra, mut scratch, mut out)
+                                pic_miss_html_val(ent, fname, pic_id, allow_safe_html, extra, mut scratch, limit, mut out)?
                             }
                         },
                         .EmitLitField1Esc { lit_start, lit_len, field_id, pic_id, esc } => {
                             let s64: u64 = lit_start.to_u64()
-                            out.push_bytes(slab[s64..(s64 + lit_len.to_u64())])
+                            append_bytes(mut out, limit, slab[s64..(s64 + lit_len.to_u64())])?
                             let fname = fields[field_id.to_u64()]
                             let hint: u64 = scratch.pic_hints[pic_id.to_u64()].to_u64()
                             if hint < n_ent && ent[hint].0 == fname {
@@ -1244,47 +1288,44 @@ priv fn exec_fast_list_rows_val(
                                     match ent[hint].1 {
                                         .Str { value } => {
                                             let sb: [u8] = value
-                                            filter_url_html_attr_bytes(mut out, sb, extra)
+                                            append_url_attr(mut out, limit, sb, extra)?
                                         },
-                                        _ => emit_value_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, ent[hint].1, extra),
+                                        _ => emit_value(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, ent[hint].1, extra)?,
                                     }
                                 } else {
-                                    emit_value_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, ent[hint].1, extra)
+                                    emit_value(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, ent[hint].1, extra)?
                                 }
                             } else {
-                                pic_miss_esc_val(ent, fname, pic_id, esc, extra, mut scratch, mut out)
+                                pic_miss_esc_val(ent, fname, pic_id, esc, extra, mut scratch, limit, mut out)?
                             }
                         },
                         .EmitField1Html { field_id, pic_id, allow_safe_html } => {
                             let fname = fields[field_id.to_u64()]
                             let hint: u64 = scratch.pic_hints[pic_id.to_u64()].to_u64()
                             if hint < n_ent && ent[hint].0 == fname {
-                                emit_val_html_direct(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, ent[hint].1, allow_safe_html, extra)
+                                emit_val_html_direct(limit, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, ent[hint].1, allow_safe_html, extra)?
                             } else {
-                                pic_miss_html_val(ent, fname, pic_id, allow_safe_html, extra, mut scratch, mut out)
+                                pic_miss_html_val(ent, fname, pic_id, allow_safe_html, extra, mut scratch, limit, mut out)?
                             }
                         },
                         .EmitField1Esc { field_id, pic_id, esc } => {
                             let fname = fields[field_id.to_u64()]
                             let hint: u64 = scratch.pic_hints[pic_id.to_u64()].to_u64()
                             if hint < n_ent && ent[hint].0 == fname {
-                                emit_value_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, ent[hint].1, extra)
+                                emit_value(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, ent[hint].1, extra)?
                             } else {
-                                pic_miss_esc_val(ent, fname, pic_id, esc, extra, mut scratch, mut out)
+                                pic_miss_esc_val(ent, fname, pic_id, esc, extra, mut scratch, limit, mut out)?
                             }
                         },
                         .EmitDotEsc { esc } => {
-                            emit_value_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, items[r], extra)
+                            emit_value(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, items[r], extra)?
                         },
                         _ => (),
                     }
                 }
             },
-            .Json { value } => exec_other_row(.Null, value, true, body_code, slab, fields, extra, mut scratch, mut out),
-            _ => exec_other_row(items[r], .Null, false, body_code, slab, fields, extra, mut scratch, mut out),
-        }
-        if out.len() > max_out_abs {
-            fail make_err(.OutputTooLarge, "", 0u32, 0u32, "rendered output exceeds max_output_bytes")
+            .Json { value } => exec_other_row(.Null, value, true, body_code, slab, fields, extra, mut scratch, limit, mut out)?,
+            _ => exec_other_row(items[r], .Null, false, body_code, slab, fields, extra, mut scratch, limit, mut out)?,
         }
     }
     items.len()
@@ -1298,13 +1339,14 @@ priv fn pic_miss_html_json(
     pic_id: u16,
     extra: [str],
     mut scratch: RenderScratch,
+    limit: u64,
     mut out: std.bytes.Bytes,
-) {
+) fails { OutputFull } {
     let pic: u16 = scratch.pic_hints[pic_id.to_u64()]
     match find_json_field(keys, fname, mut pic) {
         .Some(fi) => {
             scratch.pic_hints[pic_id.to_u64()] = pic
-            emit_json_html_direct(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, values.get(fi.to_u64()), extra)
+            emit_json_html_direct(limit, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, values.get(fi.to_u64()), extra)?
         },
         .None => (),
     }
@@ -1319,16 +1361,17 @@ priv fn pic_miss_esc_json(
     esc: EscPipeline,
     extra: [str],
     mut scratch: RenderScratch,
+    limit: u64,
     mut out: std.bytes.Bytes,
-) {
+) fails { OutputFull } {
     let pic: u16 = scratch.pic_hints[pic_id.to_u64()]
     match find_json_field(keys, fname, mut pic) {
         .Some(fi) => {
             scratch.pic_hints[pic_id.to_u64()] = pic
-            emit_json_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, values.get(fi.to_u64()), extra)
+            emit_json(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, values.get(fi.to_u64()), extra)?
         },
         .None => {
-            emit_missing(mut out, esc)
+            emit_missing(mut out, limit, esc)?
         },
     }
 }
@@ -1340,11 +1383,11 @@ priv fn exec_fast_list_rows_json(
     body_pc: u32,
     body_end_pc: u32,
     sealed: Sealed,
-    max_out_abs: u64,
+    limit: u64,
     rem_iters: u64,
     mut scratch: RenderScratch,
     mut out: std.bytes.Bytes,
-) -> u64 fails { Error } {
+) -> u64 fails { Error, OutputFull } {
     if items.len() > rem_iters {
         fail make_err(.IterationLimit, "", 0u32, 0u32, "loop iteration limit exceeded")
     }
@@ -1361,22 +1404,22 @@ priv fn exec_fast_list_rows_json(
                     match body_code[ip] {
                         .EmitLit { start, len } => {
                             let s64: u64 = start.to_u64()
-                            out.push_bytes(slab[s64..(s64 + len.to_u64())])
+                            append_bytes(mut out, limit, slab[s64..(s64 + len.to_u64())])?
                         },
                         .EmitLitField1Html { lit_start, lit_len, field_id, pic_id, .. } => {
                             let s64: u64 = lit_start.to_u64()
-                            out.push_bytes(slab[s64..(s64 + lit_len.to_u64())])
+                            append_bytes(mut out, limit, slab[s64..(s64 + lit_len.to_u64())])?
                             let fname = fields[field_id.to_u64()]
                             let hint: u64 = scratch.pic_hints[pic_id.to_u64()].to_u64()
                             if hint < n_ent && keys.get(hint) == fname {
-                                emit_json_html_direct(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, values.get(hint), extra)
+                                emit_json_html_direct(limit, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, values.get(hint), extra)?
                             } else {
-                                pic_miss_html_json(keys, values, fname, pic_id, extra, mut scratch, mut out)
+                                pic_miss_html_json(keys, values, fname, pic_id, extra, mut scratch, limit, mut out)?
                             }
                         },
                         .EmitLitField1Esc { lit_start, lit_len, field_id, pic_id, esc } => {
                             let s64: u64 = lit_start.to_u64()
-                            out.push_bytes(slab[s64..(s64 + lit_len.to_u64())])
+                            append_bytes(mut out, limit, slab[s64..(s64 + lit_len.to_u64())])?
                             let fname = fields[field_id.to_u64()]
                             let hint: u64 = scratch.pic_hints[pic_id.to_u64()].to_u64()
                             if hint < n_ent && keys.get(hint) == fname {
@@ -1384,46 +1427,43 @@ priv fn exec_fast_list_rows_json(
                                     match values.get(hint) {
                                         .Str { value } => {
                                             let sb: [u8] = value
-                                            filter_url_html_attr_bytes(mut out, sb, extra)
+                                            append_url_attr(mut out, limit, sb, extra)?
                                         },
-                                        _ => emit_json_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, values.get(hint), extra),
+                                        _ => emit_json(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, values.get(hint), extra)?,
                                     }
                                 } else {
-                                    emit_json_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, values.get(hint), extra)
+                                    emit_json(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, values.get(hint), extra)?
                                 }
                             } else {
-                                pic_miss_esc_json(keys, values, fname, pic_id, esc, extra, mut scratch, mut out)
+                                pic_miss_esc_json(keys, values, fname, pic_id, esc, extra, mut scratch, limit, mut out)?
                             }
                         },
                         .EmitField1Html { field_id, pic_id, .. } => {
                             let fname = fields[field_id.to_u64()]
                             let hint: u64 = scratch.pic_hints[pic_id.to_u64()].to_u64()
                             if hint < n_ent && keys.get(hint) == fname {
-                                emit_json_html_direct(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, values.get(hint), extra)
+                                emit_json_html_direct(limit, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, values.get(hint), extra)?
                             } else {
-                                pic_miss_html_json(keys, values, fname, pic_id, extra, mut scratch, mut out)
+                                pic_miss_html_json(keys, values, fname, pic_id, extra, mut scratch, limit, mut out)?
                             }
                         },
                         .EmitField1Esc { field_id, pic_id, esc } => {
                             let fname = fields[field_id.to_u64()]
                             let hint: u64 = scratch.pic_hints[pic_id.to_u64()].to_u64()
                             if hint < n_ent && keys.get(hint) == fname {
-                                emit_json_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, values.get(hint), extra)
+                                emit_json(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, values.get(hint), extra)?
                             } else {
-                                pic_miss_esc_json(keys, values, fname, pic_id, esc, extra, mut scratch, mut out)
+                                pic_miss_esc_json(keys, values, fname, pic_id, esc, extra, mut scratch, limit, mut out)?
                             }
                         },
                         .EmitDotEsc { esc } => {
-                            emit_json_with_pipeline(mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, items.get(r), extra)
+                            emit_json(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, items.get(r), extra)?
                         },
                         _ => (),
                     }
                 }
             },
-            _ => exec_other_row(.Null, items.get(r), true, body_code, slab, fields, extra, mut scratch, mut out),
-        }
-        if out.len() > max_out_abs {
-            fail make_err(.OutputTooLarge, "", 0u32, 0u32, "rendered output exceeds max_output_bytes")
+            _ => exec_other_row(.Null, items.get(r), true, body_code, slab, fields, extra, mut scratch, limit, mut out)?,
         }
     }
     items.len()
@@ -1437,18 +1477,18 @@ priv fn try_fast_list_at_depth_json(
     body_pc: u32,
     body_end_pc: u32,
     sealed: Sealed,
-    max_out_abs: u64,
+    limit: u64,
     rem_iters: u64,
     mut scratch: RenderScratch,
     mut out: std.bytes.Bytes,
-) -> (u8, u64) fails { Error } {
+) -> (u8, u64) fails { Error, OutputFull } {
     if d == path.depth {
         return match cur {
             .List { items } => {
                 if items.len() == 0u64 {
                     (0u8, 0u64)
                 } else {
-                    let used: u64 = exec_fast_list_rows_json(items, body_pc, body_end_pc, sealed, max_out_abs, rem_iters, mut scratch, mut out)?
+                    let used: u64 = exec_fast_list_rows_json(items, body_pc, body_end_pc, sealed, limit, rem_iters, mut scratch, mut out)?
                     (1u8, used)
                 }
             },
@@ -1457,8 +1497,8 @@ priv fn try_fast_list_at_depth_json(
     }
     let idx: u64 = path_step(path, scratch.path_spill.view_of(), d).to_u64()
     match cur {
-        .List { items } => if idx < items.len() { try_fast_list_at_depth_json(items.get(idx), path, d + 1u8, body_pc, body_end_pc, sealed, max_out_abs, rem_iters, mut scratch, mut out)? } else { (0u8, 0u64) },
-        .Object { keys: _, values } => if idx < values.len() { try_fast_list_at_depth_json(values.get(idx), path, d + 1u8, body_pc, body_end_pc, sealed, max_out_abs, rem_iters, mut scratch, mut out)? } else { (0u8, 0u64) },
+        .List { items } => if idx < items.len() { try_fast_list_at_depth_json(items.get(idx), path, d + 1u8, body_pc, body_end_pc, sealed, limit, rem_iters, mut scratch, mut out)? } else { (0u8, 0u64) },
+        .Object { keys: _, values } => if idx < values.len() { try_fast_list_at_depth_json(values.get(idx), path, d + 1u8, body_pc, body_end_pc, sealed, limit, rem_iters, mut scratch, mut out)? } else { (0u8, 0u64) },
         _ => (0u8, 0u64),
     }
 }
@@ -1470,30 +1510,30 @@ priv fn try_fast_list_at_depth_val(
     body_pc: u32,
     body_end_pc: u32,
     sealed: Sealed,
-    max_out_abs: u64,
+    limit: u64,
     rem_iters: u64,
     mut scratch: RenderScratch,
     mut out: std.bytes.Bytes,
-) -> (u8, u64) fails { Error } {
+) -> (u8, u64) fails { Error, OutputFull } {
     if d == path.depth {
         return match cur {
             .List { items } => {
                 if items.len() == 0u64 {
                     (0u8, 0u64)
                 } else {
-                    let used: u64 = exec_fast_list_rows_val(items.view_of(), body_pc, body_end_pc, sealed, max_out_abs, rem_iters, mut scratch, mut out)?
+                    let used: u64 = exec_fast_list_rows_val(items.view_of(), body_pc, body_end_pc, sealed, limit, rem_iters, mut scratch, mut out)?
                     (1u8, used)
                 }
             },
-            .Json { value } => try_fast_list_at_depth_json(value, path, d, body_pc, body_end_pc, sealed, max_out_abs, rem_iters, mut scratch, mut out)?,
+            .Json { value } => try_fast_list_at_depth_json(value, path, d, body_pc, body_end_pc, sealed, limit, rem_iters, mut scratch, mut out)?,
             _ => (2u8, 0u64),
         }
     }
     let idx: u64 = path_step(path, scratch.path_spill.view_of(), d).to_u64()
     match cur {
-        .List { items } => if idx < items.len() { try_fast_list_at_depth_val(items[idx], path, d + 1u8, body_pc, body_end_pc, sealed, max_out_abs, rem_iters, mut scratch, mut out)? } else { (0u8, 0u64) },
-        .Map { entries } => if idx < entries.len() { try_fast_list_at_depth_val(entries[idx].1, path, d + 1u8, body_pc, body_end_pc, sealed, max_out_abs, rem_iters, mut scratch, mut out)? } else { (0u8, 0u64) },
-        .Json { value } => try_fast_list_at_depth_json(value, path, d, body_pc, body_end_pc, sealed, max_out_abs, rem_iters, mut scratch, mut out)?,
+        .List { items } => if idx < items.len() { try_fast_list_at_depth_val(items[idx], path, d + 1u8, body_pc, body_end_pc, sealed, limit, rem_iters, mut scratch, mut out)? } else { (0u8, 0u64) },
+        .Map { entries } => if idx < entries.len() { try_fast_list_at_depth_val(entries[idx].1, path, d + 1u8, body_pc, body_end_pc, sealed, limit, rem_iters, mut scratch, mut out)? } else { (0u8, 0u64) },
+        .Json { value } => try_fast_list_at_depth_json(value, path, d, body_pc, body_end_pc, sealed, limit, rem_iters, mut scratch, mut out)?,
         _ => (0u8, 0u64),
     }
 }
@@ -1582,14 +1622,27 @@ pub fn exec_vm(
     mut scratch: RenderScratch,
     mut out: std.bytes.Bytes,
 ) fails { Error } {
+    let mark = out.len()
+    errdefer out.truncate(mark)
+    exec_vm_inner(sealed, entry_tmpl_id, is_json, root_val, root_json, options, mut scratch, mut out) catch {
+        OutputFull {} => fail output_error(sealed.template_names[entry_tmpl_id.to_u64()]),
+        _ => ?,
+    }
+}
+
+priv fn exec_vm_inner(
+    sealed: Sealed,
+    entry_tmpl_id: u32,
+    is_json: bool,
+    root_val: Value,
+    root_json: std.json.Value,
+    options: RenderOptions,
+    mut scratch: RenderScratch,
+    mut out: std.bytes.Bytes,
+) fails { Error, OutputFull } {
     scratch.reset(sealed.pic_count)
 
-    let start_out_len: u64 = out.len()
-    let max_out_abs: u64 = if options.max_output_bytes > std.u64.MAX - start_out_len {
-        std.u64.MAX
-    } else {
-        start_out_len + options.max_output_bytes
-    }
+    let limit = output_end(out.len(), options.max_output_bytes)
     let loop_iters: u64 = 0u64
 
     let tmpl0: CompiledTemplate = sealed.templates[entry_tmpl_id.to_u64()]
@@ -1613,15 +1666,15 @@ pub fn exec_vm(
         match ins {
             .EmitLit { start, len } => {
                 let s64: u64 = start.to_u64()
-                out.push_bytes(slab[s64..(s64 + len.to_u64())])
+                append_bytes(mut out, limit, slab[s64..(s64 + len.to_u64())])?
             },
             .EmitDotEsc { esc } => {
-                slot_emit(dot, sealed, is_json, root_val, root_json, mut scratch, mut out, esc)
+                slot_emit(dot, sealed, is_json, root_val, root_json, mut scratch, limit, mut out, esc)?
             },
             .EmitLitField1Html { .. } | .EmitLitField1Esc { .. } | .EmitField1Html { .. } | .EmitField1Esc { .. } => {
-                let (field_id, pic_id, esc) = emit_field_prefix(ins, slab, mut out)
+                let (field_id, pic_id, esc) = emit_field_prefix(ins, slab, limit, mut out)?
                 let res = slot_field1(dot, sealed.fields[field_id.to_u64()], pic_id, options.strict_vars, sealed.template_names[cur_tmpl_id.to_u64()], is_json, root_val, root_json, mut scratch)?
-                slot_emit(res, sealed, is_json, root_val, root_json, mut scratch, mut out, esc)
+                slot_emit(res, sealed, is_json, root_val, root_json, mut scratch, limit, mut out, esc)?
             },
             .EmitFieldChainEsc { seg_start, seg_len, pic_base, esc } => {
                 let cur_s: Slot = dot
@@ -1630,15 +1683,15 @@ pub fn exec_vm(
                     cur_s = slot_field1(cur_s, sealed.fields[fid.to_u64()], pic_base + k, options.strict_vars, sealed.template_names[cur_tmpl_id.to_u64()], is_json, root_val, root_json, mut scratch)?
                     if cur_s is .Null { break }
                 }
-                slot_emit(cur_s, sealed, is_json, root_val, root_json, mut scratch, mut out, esc)
+                slot_emit(cur_s, sealed, is_json, root_val, root_json, mut scratch, limit, mut out, esc)?
             },
             .EmitVarEsc { var_slot, esc } => {
                 let s: Slot = scratch.vars[(var_base + var_slot.to_u32()).to_u64()]
-                slot_emit(s, sealed, is_json, root_val, root_json, mut scratch, mut out, esc)
+                slot_emit(s, sealed, is_json, root_val, root_json, mut scratch, limit, mut out, esc)?
             },
             .EmitTopEsc { esc } => {
                 let top: Slot = scratch.stack.pop() ?? .Null
-                slot_emit(top, sealed, is_json, root_val, root_json, mut scratch, mut out, esc)
+                slot_emit(top, sealed, is_json, root_val, root_json, mut scratch, limit, mut out, esc)?
             },
             .PushDot => scratch.stack.push(dot),
             .PushRoot => scratch.stack.push(root_slot),
@@ -1725,9 +1778,9 @@ pub fn exec_vm(
                         if is_fast_list && path.temp_idx == NO_TEMP && !options.strict_vars {
                             let rem_iters: u64 = if loop_iters >= options.max_loop_iterations { 0u64 } else { options.max_loop_iterations - loop_iters }
                             let (status, used) = if is_json {
-                                try_fast_list_at_depth_json(root_json, path, 0u8, pc, body_end_pc, sealed, max_out_abs, rem_iters, mut scratch, mut out)?
+                                try_fast_list_at_depth_json(root_json, path, 0u8, pc, body_end_pc, sealed, limit, rem_iters, mut scratch, mut out)?
                             } else {
-                                try_fast_list_at_depth_val(root_val, path, 0u8, pc, body_end_pc, sealed, max_out_abs, rem_iters, mut scratch, mut out)?
+                                try_fast_list_at_depth_val(root_val, path, 0u8, pc, body_end_pc, sealed, limit, rem_iters, mut scratch, mut out)?
                             }
                             if status == 0u8 {
                                 pc = else_target
@@ -1791,9 +1844,6 @@ pub fn exec_vm(
                     loop_iters += 1u64
                     if loop_iters > options.max_loop_iterations {
                         fail make_err(.IterationLimit, sealed.template_names[cur_tmpl_id.to_u64()], 0u32, 0u32, "loop iteration limit exceeded")
-                    }
-                    if out.len() > max_out_abs {
-                        fail make_err(.OutputTooLarge, sealed.template_names[cur_tmpl_id.to_u64()], 0u32, 0u32, "rendered output exceeds max_output_bytes")
                     }
                     scratch.ranges[top_i].idx = next_idx
                     // Earlier iterations may still be referenced by variables, including spilled paths.
@@ -1866,9 +1916,6 @@ pub fn exec_vm(
                 pc = callee.entry_pc
             },
             .Ret => {
-                if out.len() > max_out_abs {
-                    fail make_err(.OutputTooLarge, sealed.template_names[cur_tmpl_id.to_u64()], 0u32, 0u32, "rendered output exceeds max_output_bytes")
-                }
                 if scratch.calls.len() == 0u64 {
                     return
                 }
