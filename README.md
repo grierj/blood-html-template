@@ -5,7 +5,8 @@ A pure-Blood (`caps: []`, zero external dependencies), context-aware HTML templa
 ## Highlights
 
 - **Compile-time context-aware auto-escaping (`seal()`):** Tracks browser parser state across HTML text, quoted & unquoted attributes, URL attributes (`href`, `src`, `action`, `formaction`, `poster`, `xlink:href`, etc.), `srcset`/`imagesrcset`, `<script>` (values, strings, ES6 template literals, regex-vs-division `/`), `on*` event attributes (composed `[JsText, HtmlAttr]` / `[JsValue, HtmlAttr]`), `<style>` & `style="..."` (including 3-stage `[UrlFilter, CssText, HtmlAttr]` inside `url(...)`), RCDATA (`<textarea>`, `<title>`), `<meta http-equiv="refresh">`, and HTML comments (stripped at `seal()`).
-- **Fail-closed security:** Rejects dynamic tag/attribute names (`<{{.}}>`, `<div {{.}}="x">`), `srcdoc="{{.}}"`, dynamic `<script type="{{.}}">`, `</script>` inside JS strings/comments, `${ {{.}} }` in JS template literals, ambiguous branch joins (`if`/`else`, quote-toggling `range`), and context-changing recursive templates at `seal()` time.
+- **Fail-closed security:** Rejects dynamic tag/attribute names (`<{{.}}>`, `<div {{.}}="x">`), `srcdoc="{{.}}"`, dynamic `<script type="{{.}}">`, `<script type="importmap">` / `speculationrules` interpolations, dynamic `<meta charset>` / `<meta http-equiv="content-type">`, literal NUL bytes, `</script>` inside JS strings/comments, `${ {{.}} }` in JS template literals, ambiguous branch joins (`if`/`else`, quote-toggling `range`), and context-changing recursive templates at `seal()` time; parenthesizes negative top-level JS numbers (`(-1)`) to prevent `--1` syntax hazards.
+- **Ergonomic data & resource budgets:** Pass `@derive(std.Json)` structs directly via `render_struct<T: std.Json>` / `Value.encode<T>`, assemble mixed view models with `Value.builder()`, and enforce DoS limits (`max_output_bytes`, `max_loop_iterations`, `max_call_depth`, `strict_vars`) via `RenderOptions` with atomic `errdefer out.truncate(mark)` rollback.
 - **Zero-allocation steady-state rendering:** Proven with `@budget(max_heap_allocs: 0)` for both `Value` and zero-copy `std.json.Value` inputs via `render_into_with_scratch` / `render_json_into_with_scratch`, with atomic `errdefer out.truncate(mark)` rollback on error.
 - **Bytecode VM + AVX2 SIMD escapers:** Single coalesced `lit_slab`, fused `EmitLitField1Html` super-instructions, direct borrowed-row list loops, per-PC Monomorphic Row PIC, and hybrid `u8x32` bitmask-draining SIMD escapers using `std.bytes.find_stop_nibble` + `SpareWriter`.
 - **Battle-tested against real Go `html/template` code:** Verified against Go `1.27.5` `html/template` (100% byte-for-byte parity on a 4,317-byte real production [Fold](https://github.com/grierj/fold) page combining `base.html` + 8 partials + page overrides, with 75/75 non-reflection Fold pages parsing and sealing cleanly).
@@ -49,6 +50,28 @@ pub fn render_page() -> str fails { html.template.Error } {
 
     sealed.render("layout", data)?.into_str()
 }
+```
+
+### `@derive(std.Json)` Structs, `Value.Builder`, & `RenderOptions`
+
+```blood
+@derive(std.Json)
+pub struct UserCard {
+    pub name: str
+    pub score: i64
+    pub profile_url: str
+}
+
+let s = html.template.compile("<a href=\"{{.profile_url}}\">{{.name}} ({{.score}})</a>")?
+let html = s.render_struct("main", UserCard { name: "Grace", score: 99, profile_url: "https://example.com" })?
+
+// Or mix @derive(std.Json) structs with trusted Safe* wrappers via Value.builder():
+let b = html.template.Value.builder()
+b.set_html("badge", html.template.SafeHtml.raw_trusted("<b>PRO</b>"))
+b.set_json("user", card)?
+b.set_int("count", 7)
+let opts = html.template.RenderOptions { max_output_bytes: 65_536, max_loop_iterations: 10_000, strict_vars: true }
+let out = s.render_with("main", b.finish(), opts)?
 ```
 
 ### Zero-Copy `std.json.Value` & Zero-Allocation `RenderScratch`

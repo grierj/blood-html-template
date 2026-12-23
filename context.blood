@@ -78,6 +78,8 @@ pub enum AttrKind {
     Srcset
     Srcdoc
     MetaRefresh
+    MetaContentType
+    MetaCharset
     ScriptType
     MetaHttpEquiv
 }
@@ -106,6 +108,8 @@ pub struct Context {
     pub js_tmpl_has_dollar: bool = false
     pub js_tmpl_expr_open: bool = false
     pub meta_is_refresh: bool = false
+    pub meta_is_content_type: bool = false
+    pub script_is_disallowed: bool = false
     pub is_end_tag: bool = false
 }
 
@@ -123,6 +127,8 @@ pub fn Context.initial() -> Context {
         js_tmpl_has_dollar: false,
         js_tmpl_expr_open: false,
         meta_is_refresh: false,
+        meta_is_content_type: false,
+        script_is_disallowed: false,
         is_end_tag: false,
     }
 }
@@ -220,20 +226,22 @@ priv fn classify_elem(buf: [u8], s: u64, e: u64) -> ElemKind {
     .None
 }
 
-priv fn classify_attr(elem: ElemKind, buf: [u8], s: u64, e: u64, meta_is_refresh: bool) -> AttrKind {
+priv fn classify_attr(elem: ElemKind, buf: [u8], s: u64, e: u64, meta_is_refresh: bool, meta_is_ct: bool) -> AttrKind {
     let len: u64 = e - s
     if len == 0u64 { return .None }
     if eq_ci(buf, s, e, "srcdoc") { return .Srcdoc }
     if elem is .Script && eq_ci(buf, s, e, "type") { return .ScriptType }
+    if elem is .Meta && eq_ci(buf, s, e, "charset") { return .MetaCharset }
     if elem is .Meta && eq_ci(buf, s, e, "http-equiv") { return .MetaHttpEquiv }
     if elem is .Meta && meta_is_refresh && eq_ci(buf, s, e, "content") { return .MetaRefresh }
+    if elem is .Meta && meta_is_ct && eq_ci(buf, s, e, "content") { return .MetaContentType }
     if eq_ci(buf, s, e, "style") { return .Style }
     if eq_ci(buf, s, e, "srcset") || eq_ci(buf, s, e, "imagesrcset") { return .Srcset }
     // `on*` event handler attributes
     if len > 2u64 && ascii_lower(buf[s]) == 'o' && ascii_lower(buf[s + 1u64]) == 'n' {
         return .Script
     }
-    // URL attributes (exact Go html/template set)
+    // URL attributes (Go html/template + modern HTML/SVG URL-bearing attrs)
     if eq_ci(buf, s, e, "href")
         || eq_ci(buf, s, e, "src")
         || eq_ci(buf, s, e, "action")
@@ -245,6 +253,9 @@ priv fn classify_attr(elem: ElemKind, buf: [u8], s: u64, e: u64, meta_is_refresh
         || eq_ci(buf, s, e, "icon")
         || eq_ci(buf, s, e, "manifest")
         || eq_ci(buf, s, e, "ping")
+        || eq_ci(buf, s, e, "attributionsrc")
+        || eq_ci(buf, s, e, "dynsrc")
+        || eq_ci(buf, s, e, "lowsrc")
         || eq_ci(buf, s, e, "codebase")
         || eq_ci(buf, s, e, "xlink:href")
         || eq_ci(buf, s, e, "archive")
@@ -351,9 +362,11 @@ priv fn enter_after_tag_close(mut ctx: Context) {
     ctx.js_tmpl_has_dollar = false
     ctx.js_tmpl_expr_open = false
     ctx.meta_is_refresh = false
+    ctx.meta_is_content_type = false
     ctx.is_end_tag = false
     if is_end {
         ctx.elem = .None
+        ctx.script_is_disallowed = false
         ctx.state = .Text
         return
     }
@@ -363,13 +376,16 @@ priv fn enter_after_tag_close(mut ctx: Context) {
             ctx.js_ctx = .Regexp
         },
         .Style => {
+            ctx.script_is_disallowed = false
             ctx.state = .Css
         },
         .Textarea | .Title => {
+            ctx.script_is_disallowed = false
             ctx.state = .Rcdata
         },
         _ => {
             ctx.elem = .None
+            ctx.script_is_disallowed = false
             ctx.state = .Text
         },
     }
@@ -396,6 +412,9 @@ priv fn transition_static_text(
 
     while i < n {
         let b: u8 = sb[i]
+        if b == 0u8 {
+            fail make_err(.UnsafeContext, tmpl_name, line, col, "literal NUL byte in template source is not allowed")
+        }
 
         // 1. Inside attribute value? Check delimiter termination first!
         if !(ctx.delim is .None) {
@@ -424,6 +443,7 @@ priv fn transition_static_text(
                 out_lit.push(b)
                 ctx.state = .TagStart
                 ctx.elem = .None
+                ctx.script_is_disallowed = false
                 ctx.is_end_tag = true
                 i += 1u64
                 continue
@@ -435,6 +455,7 @@ priv fn transition_static_text(
                 out_lit.push(b)
                 ctx.state = .TagStart
                 ctx.elem = .None
+                ctx.script_is_disallowed = false
                 ctx.is_end_tag = true
                 i += 1u64
                 continue
@@ -443,6 +464,7 @@ priv fn transition_static_text(
                 out_lit.push(b)
                 ctx.state = .TagStart
                 ctx.elem = .None
+                ctx.script_is_disallowed = false
                 ctx.is_end_tag = true
                 i += 1u64
                 continue
@@ -451,6 +473,7 @@ priv fn transition_static_text(
                 out_lit.push(b)
                 ctx.state = .TagStart
                 ctx.elem = .None
+                ctx.script_is_disallowed = false
                 ctx.is_end_tag = true
                 i += 1u64
                 continue
@@ -489,6 +512,8 @@ priv fn transition_static_text(
                         ctx.is_end_tag = false
                         ctx.elem = .None
                         ctx.meta_is_refresh = false
+                        ctx.meta_is_content_type = false
+                        ctx.script_is_disallowed = false
                         i += 1u64
                         continue
                     }
@@ -611,7 +636,7 @@ priv fn transition_static_text(
                         out_lit.push(sb[i])
                         i += 1u64
                     }
-                    ctx.attr = classify_attr(ctx.elem, sb, start, i, ctx.meta_is_refresh)
+                    ctx.attr = classify_attr(ctx.elem, sb, start, i, ctx.meta_is_refresh, ctx.meta_is_content_type)
                     if i < n {
                         if sb[i] == '=' {
                             out_lit.push('=')
@@ -702,10 +727,16 @@ priv fn transition_static_text(
                 }
             },
             .Attr => {
-                // Track `<meta http-equiv="refresh">` and `<meta http-equiv="refresh" content="0;url=...">`
+                // Track `<meta http-equiv="refresh"|"content-type">`, `<script type="importmap"|"speculationrules">`, and refresh `url=`
                 if ctx.attr is .MetaHttpEquiv {
                     if starts_with_ci(sb, i, "refresh") {
                         ctx.meta_is_refresh = true
+                    } else if starts_with_ci(sb, i, "content-type") {
+                        ctx.meta_is_content_type = true
+                    }
+                } else if ctx.attr is .ScriptType {
+                    if starts_with_ci(sb, i, "importmap") || starts_with_ci(sb, i, "speculationrules") {
+                        ctx.script_is_disallowed = true
                     }
                 } else if ctx.attr is .MetaRefresh {
                     if starts_with_ci(sb, i, "url=") {
@@ -1097,11 +1128,20 @@ priv fn escape_action_ctx(ctx_in: Context, tmpl_name: str, line: u32, col: u32) 
     if ctx.attr is .ScriptType {
         fail make_err(.UnsafeContext, tmpl_name, line, col, "dynamic `<script type=...>` attribute is not allowed")
     }
+    if ctx.attr is .MetaCharset {
+        fail make_err(.UnsafeContext, tmpl_name, line, col, "dynamic `<meta charset=...>` attribute is not allowed")
+    }
     if ctx.attr is .MetaHttpEquiv {
         fail make_err(.UnsafeContext, tmpl_name, line, col, "dynamic `<meta http-equiv=...>` attribute is not allowed")
     }
+    if ctx.attr is .MetaContentType {
+        fail make_err(.UnsafeContext, tmpl_name, line, col, "dynamic `<meta http-equiv=\"content-type\" content=...>` is not allowed")
+    }
     if ctx.attr is .MetaRefresh && (ctx.state is .Attr) {
         fail make_err(.UnsafeContext, tmpl_name, line, col, "action inside `<meta http-equiv=\"refresh\" content=...>` before `url=` is not allowed")
+    }
+    if (ctx.elem is .Script) && ctx.script_is_disallowed && (ctx.delim is .None) {
+        fail make_err(.UnsafeContext, tmpl_name, line, col, "action inside `<script type=\"importmap\">` or `<script type=\"speculationrules\">` is not allowed")
     }
 
     let pipe: EscPipeline = match ctx.state {
@@ -1197,6 +1237,8 @@ priv fn join_contexts(a: Context, b: Context, tmpl_name: str, line: u32, col: u3
         || a.js_in_charclass != b.js_in_charclass
         || a.js_tmpl_expr_open != b.js_tmpl_expr_open
         || a.meta_is_refresh != b.meta_is_refresh
+        || a.meta_is_content_type != b.meta_is_content_type
+        || a.script_is_disallowed != b.script_is_disallowed
         || a.is_end_tag != b.is_end_tag
     {
         fail make_err(.AmbiguousContext, tmpl_name, line, col, "template branches end in different contexts")
@@ -1225,6 +1267,8 @@ priv fn join_contexts(a: Context, b: Context, tmpl_name: str, line: u32, col: u3
         js_tmpl_has_dollar: a.js_tmpl_has_dollar || b.js_tmpl_has_dollar,
         js_tmpl_expr_open: a.js_tmpl_expr_open,
         meta_is_refresh: a.meta_is_refresh,
+        meta_is_content_type: a.meta_is_content_type,
+        script_is_disallowed: a.script_is_disallowed,
         is_end_tag: a.is_end_tag,
     }
 }

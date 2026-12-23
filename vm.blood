@@ -1328,9 +1328,14 @@ priv fn exec_fast_list_rows_val(
     body_pc: u32,
     body_end_pc: u32,
     sealed: Sealed,
+    max_out_abs: u64,
+    rem_iters: u64,
     mut scratch: RenderScratch,
     mut out: std.bytes.Bytes,
-) {
+) -> u64 fails { Error } {
+    if items.len() > rem_iters {
+        fail make_err(.IterationLimit, "", 0u32, 0u32, "loop iteration limit exceeded")
+    }
     let body_code: [Instr] = sealed.code.view_of()[body_pc.to_u64()..body_end_pc.to_u64()]
     let slab = sealed.lit_slab.view_of()
     let fields = sealed.fields.view_of()
@@ -1406,7 +1411,11 @@ priv fn exec_fast_list_rows_val(
             },
             _ => exec_fast_nonmap_row_val(items[r], body_code, slab, extra, mut scratch, mut out),
         }
+        if out.len() > max_out_abs {
+            fail make_err(.OutputTooLarge, "", 0u32, 0u32, "rendered output exceeds max_output_bytes")
+        }
     }
+    items.len()
 }
 
 @inline(never)
@@ -1482,9 +1491,14 @@ priv fn exec_fast_list_rows_json(
     body_pc: u32,
     body_end_pc: u32,
     sealed: Sealed,
+    max_out_abs: u64,
+    rem_iters: u64,
     mut scratch: RenderScratch,
     mut out: std.bytes.Bytes,
-) {
+) -> u64 fails { Error } {
+    if items.len() > rem_iters {
+        fail make_err(.IterationLimit, "", 0u32, 0u32, "loop iteration limit exceeded")
+    }
     let body_code: [Instr] = sealed.code.view_of()[body_pc.to_u64()..body_end_pc.to_u64()]
     let slab = sealed.lit_slab.view_of()
     let fields = sealed.fields.view_of()
@@ -1559,10 +1573,14 @@ priv fn exec_fast_list_rows_json(
             },
             _ => exec_fast_nonobj_row_json(items.get(r), body_code, slab, extra, mut scratch, mut out),
         }
+        if out.len() > max_out_abs {
+            fail make_err(.OutputTooLarge, "", 0u32, 0u32, "rendered output exceeds max_output_bytes")
+        }
     }
+    items.len()
 }
 
-/// Returns: `0` = empty list (jump to `else_target`), `1` = executed list (skip to `body_end_pc + 1`), `2` = not a list (use general range).
+/// Returns: `(0, 0)` = empty list (jump to `else_target`), `(1, iters)` = executed list (skip to `body_end_pc + 1`), `(2, 0)` = not a list (use general range).
 priv fn try_fast_list_at_depth_json(
     cur: std.json.Value,
     path: PathSlot,
@@ -1570,27 +1588,29 @@ priv fn try_fast_list_at_depth_json(
     body_pc: u32,
     body_end_pc: u32,
     sealed: Sealed,
+    max_out_abs: u64,
+    rem_iters: u64,
     mut scratch: RenderScratch,
     mut out: std.bytes.Bytes,
-) -> u8 {
+) -> (u8, u64) fails { Error } {
     if d == path.depth {
         return match cur {
             .List { items } => {
                 if items.len() == 0u64 {
-                    0u8
+                    (0u8, 0u64)
                 } else {
-                    exec_fast_list_rows_json(items, body_pc, body_end_pc, sealed, mut scratch, mut out)
-                    1u8
+                    let used: u64 = exec_fast_list_rows_json(items, body_pc, body_end_pc, sealed, max_out_abs, rem_iters, mut scratch, mut out)?
+                    (1u8, used)
                 }
             },
-            _ => 2u8,
+            _ => (2u8, 0u64),
         }
     }
     let idx: u64 = path_step(path, scratch.path_spill.view_of(), d).to_u64()
     match cur {
-        .List { items } => if idx < items.len() { try_fast_list_at_depth_json(items.get(idx), path, d + 1u8, body_pc, body_end_pc, sealed, mut scratch, mut out) } else { 0u8 },
-        .Object { keys: _, values } => if idx < values.len() { try_fast_list_at_depth_json(values.get(idx), path, d + 1u8, body_pc, body_end_pc, sealed, mut scratch, mut out) } else { 0u8 },
-        _ => 0u8,
+        .List { items } => if idx < items.len() { try_fast_list_at_depth_json(items.get(idx), path, d + 1u8, body_pc, body_end_pc, sealed, max_out_abs, rem_iters, mut scratch, mut out)? } else { (0u8, 0u64) },
+        .Object { keys: _, values } => if idx < values.len() { try_fast_list_at_depth_json(values.get(idx), path, d + 1u8, body_pc, body_end_pc, sealed, max_out_abs, rem_iters, mut scratch, mut out)? } else { (0u8, 0u64) },
+        _ => (0u8, 0u64),
     }
 }
 
@@ -1601,29 +1621,31 @@ priv fn try_fast_list_at_depth_val(
     body_pc: u32,
     body_end_pc: u32,
     sealed: Sealed,
+    max_out_abs: u64,
+    rem_iters: u64,
     mut scratch: RenderScratch,
     mut out: std.bytes.Bytes,
-) -> u8 {
+) -> (u8, u64) fails { Error } {
     if d == path.depth {
         return match cur {
             .List { items } => {
                 if items.len() == 0u64 {
-                    0u8
+                    (0u8, 0u64)
                 } else {
-                    exec_fast_list_rows_val(items.view_of(), body_pc, body_end_pc, sealed, mut scratch, mut out)
-                    1u8
+                    let used: u64 = exec_fast_list_rows_val(items.view_of(), body_pc, body_end_pc, sealed, max_out_abs, rem_iters, mut scratch, mut out)?
+                    (1u8, used)
                 }
             },
-            .Json { value } => try_fast_list_at_depth_json(value, path, d, body_pc, body_end_pc, sealed, mut scratch, mut out),
-            _ => 2u8,
+            .Json { value } => try_fast_list_at_depth_json(value, path, d, body_pc, body_end_pc, sealed, max_out_abs, rem_iters, mut scratch, mut out)?,
+            _ => (2u8, 0u64),
         }
     }
     let idx: u64 = path_step(path, scratch.path_spill.view_of(), d).to_u64()
     match cur {
-        .List { items } => if idx < items.len() { try_fast_list_at_depth_val(items[idx], path, d + 1u8, body_pc, body_end_pc, sealed, mut scratch, mut out) } else { 0u8 },
-        .Map { entries } => if idx < entries.len() { try_fast_list_at_depth_val(entries[idx].1, path, d + 1u8, body_pc, body_end_pc, sealed, mut scratch, mut out) } else { 0u8 },
-        .Json { value } => try_fast_list_at_depth_json(value, path, d, body_pc, body_end_pc, sealed, mut scratch, mut out),
-        _ => 0u8,
+        .List { items } => if idx < items.len() { try_fast_list_at_depth_val(items[idx], path, d + 1u8, body_pc, body_end_pc, sealed, max_out_abs, rem_iters, mut scratch, mut out)? } else { (0u8, 0u64) },
+        .Map { entries } => if idx < entries.len() { try_fast_list_at_depth_val(entries[idx].1, path, d + 1u8, body_pc, body_end_pc, sealed, max_out_abs, rem_iters, mut scratch, mut out)? } else { (0u8, 0u64) },
+        .Json { value } => try_fast_list_at_depth_json(value, path, d, body_pc, body_end_pc, sealed, max_out_abs, rem_iters, mut scratch, mut out)?,
+        _ => (0u8, 0u64),
     }
 }
 
@@ -1747,10 +1769,19 @@ pub fn exec_vm(
     is_json: bool,
     root_val: Value,
     root_json: std.json.Value,
+    options: RenderOptions,
     mut scratch: RenderScratch,
     mut out: std.bytes.Bytes,
 ) fails { Error } {
     scratch.reset(sealed.pic_count)
+
+    let start_out_len: u64 = out.len()
+    let max_out_abs: u64 = if options.max_output_bytes > std.u64.MAX - start_out_len {
+        std.u64.MAX
+    } else {
+        start_out_len + options.max_output_bytes
+    }
+    let loop_iters: u64 = 0u64
 
     let tmpl0: CompiledTemplate = sealed.templates[entry_tmpl_id.to_u64()]
     let pc: u32 = tmpl0.entry_pc
@@ -1778,41 +1809,59 @@ pub fn exec_vm(
             .EmitLitField1Html { lit_start, lit_len, field_id, pic_id, allow_safe_html } => {
                 let s64: u64 = lit_start.to_u64()
                 out.push_bytes(slab[s64..(s64 + lit_len.to_u64())])
-                match dot {
-                    .Path { path } => {
-                        let pic: u16 = scratch.pic_hints[pic_id.to_u64()]
-                        let fname = sealed.fields[field_id.to_u64()]
-                        if path.temp_idx != NO_TEMP {
-                            emit_field1_html_at_depth_val(scratch.temps[path.temp_idx.to_u64()], path, scratch.path_spill.view_of(), 0u8, fname, mut pic, allow_safe_html, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, extra)
-                        } else if is_json {
-                            emit_field1_html_at_depth_json(root_json, path, scratch.path_spill.view_of(), 0u8, fname, mut pic, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, extra)
-                        } else {
-                            emit_field1_html_at_depth_val(root_val, path, scratch.path_spill.view_of(), 0u8, fname, mut pic, allow_safe_html, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, extra)
-                        }
-                        scratch.pic_hints[pic_id.to_u64()] = pic
-                    },
-                    _ => (),
+                if options.strict_vars {
+                    let res: Slot = slot_field1(dot, sealed.fields[field_id.to_u64()], pic_id, is_json, root_val, root_json, mut scratch)
+                    if res is .Null {
+                        let fname: str = sealed.fields[field_id.to_u64()].clone()
+                        fail make_err(.UnknownVar, sealed.template_names[cur_tmpl_id.to_u64()].clone(), 0u32, 0u32, "missing field \".$fname\" in strict mode")
+                    }
+                    slot_emit(res, sealed, is_json, root_val, root_json, mut scratch, mut out, esc_pipe1(if allow_safe_html { .HtmlText } else { .HtmlAttr }))
+                } else {
+                    match dot {
+                        .Path { path } => {
+                            let pic: u16 = scratch.pic_hints[pic_id.to_u64()]
+                            let fname = sealed.fields[field_id.to_u64()]
+                            if path.temp_idx != NO_TEMP {
+                                emit_field1_html_at_depth_val(scratch.temps[path.temp_idx.to_u64()], path, scratch.path_spill.view_of(), 0u8, fname, mut pic, allow_safe_html, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, extra)
+                            } else if is_json {
+                                emit_field1_html_at_depth_json(root_json, path, scratch.path_spill.view_of(), 0u8, fname, mut pic, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, extra)
+                            } else {
+                                emit_field1_html_at_depth_val(root_val, path, scratch.path_spill.view_of(), 0u8, fname, mut pic, allow_safe_html, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, extra)
+                            }
+                            scratch.pic_hints[pic_id.to_u64()] = pic
+                        },
+                        _ => (),
+                    }
                 }
             },
             .EmitLitField1Esc { lit_start, lit_len, field_id, pic_id, esc } => {
                 let s64: u64 = lit_start.to_u64()
                 out.push_bytes(slab[s64..(s64 + lit_len.to_u64())])
-                match dot {
-                    .Path { path } => {
-                        let pic: u16 = scratch.pic_hints[pic_id.to_u64()]
-                        let fname = sealed.fields[field_id.to_u64()]
-                        if path.temp_idx != NO_TEMP {
-                            emit_field1_at_depth_val(scratch.temps[path.temp_idx.to_u64()], path, scratch.path_spill.view_of(), 0u8, fname, mut pic, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, extra)
-                        } else if is_json {
-                            emit_field1_at_depth_json(root_json, path, scratch.path_spill.view_of(), 0u8, fname, mut pic, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, extra)
-                        } else {
-                            emit_field1_at_depth_val(root_val, path, scratch.path_spill.view_of(), 0u8, fname, mut pic, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, extra)
-                        }
-                        scratch.pic_hints[pic_id.to_u64()] = pic
-                    },
-                    _ => {
-                        if esc.standalone_unquoted { out.push_str(SENTINEL_UNSAFE) }
-                    },
+                if options.strict_vars {
+                    let res: Slot = slot_field1(dot, sealed.fields[field_id.to_u64()], pic_id, is_json, root_val, root_json, mut scratch)
+                    if res is .Null {
+                        let fname: str = sealed.fields[field_id.to_u64()].clone()
+                        fail make_err(.UnknownVar, sealed.template_names[cur_tmpl_id.to_u64()].clone(), 0u32, 0u32, "missing field \".$fname\" in strict mode")
+                    }
+                    slot_emit(res, sealed, is_json, root_val, root_json, mut scratch, mut out, esc)
+                } else {
+                    match dot {
+                        .Path { path } => {
+                            let pic: u16 = scratch.pic_hints[pic_id.to_u64()]
+                            let fname = sealed.fields[field_id.to_u64()]
+                            if path.temp_idx != NO_TEMP {
+                                emit_field1_at_depth_val(scratch.temps[path.temp_idx.to_u64()], path, scratch.path_spill.view_of(), 0u8, fname, mut pic, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, extra)
+                            } else if is_json {
+                                emit_field1_at_depth_json(root_json, path, scratch.path_spill.view_of(), 0u8, fname, mut pic, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, extra)
+                            } else {
+                                emit_field1_at_depth_val(root_val, path, scratch.path_spill.view_of(), 0u8, fname, mut pic, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, extra)
+                            }
+                            scratch.pic_hints[pic_id.to_u64()] = pic
+                        },
+                        _ => {
+                            if esc.standalone_unquoted { out.push_str(SENTINEL_UNSAFE) }
+                        },
+                    }
                 }
             },
             .EmitDotEsc { esc } => {
@@ -1969,16 +2018,18 @@ pub fn exec_vm(
                 match iter_s {
                     .Path { path } => {
                         // Direct borrowed-row fast path for straight-line list loops!
-                        if is_fast_list && path.temp_idx == NO_TEMP {
-                            let status: u8 = if is_json {
-                                try_fast_list_at_depth_json(root_json, path, 0u8, pc, body_end_pc, sealed, mut scratch, mut out)
+                        if is_fast_list && path.temp_idx == NO_TEMP && !options.strict_vars {
+                            let rem_iters: u64 = if loop_iters >= options.max_loop_iterations { 0u64 } else { options.max_loop_iterations - loop_iters }
+                            let (status, used) = if is_json {
+                                try_fast_list_at_depth_json(root_json, path, 0u8, pc, body_end_pc, sealed, max_out_abs, rem_iters, mut scratch, mut out)?
                             } else {
-                                try_fast_list_at_depth_val(root_val, path, 0u8, pc, body_end_pc, sealed, mut scratch, mut out)
+                                try_fast_list_at_depth_val(root_val, path, 0u8, pc, body_end_pc, sealed, max_out_abs, rem_iters, mut scratch, mut out)?
                             }
                             if status == 0u8 {
                                 pc = else_target
                                 continue
                             } else if status == 1u8 {
+                                loop_iters += used
                                 pc = body_end_pc + 1u32
                                 continue
                             }
@@ -1993,6 +2044,10 @@ pub fn exec_vm(
                         if kind == 0u8 || len == 0u64 {
                             pc = else_target
                         } else {
+                            loop_iters += 1u64
+                            if loop_iters > options.max_loop_iterations {
+                                fail make_err(.IterationLimit, sealed.template_names[cur_tmpl_id.to_u64()].clone(), 0u32, 0u32, "loop iteration limit exceeded")
+                            }
                             let elem_p: PathSlot = path_push(path, mut scratch.path_spill, 0u32)
                             scratch.ranges.push(RangeFrame {
                                 elem_path: elem_p,
@@ -2034,6 +2089,13 @@ pub fn exec_vm(
                 let top_i: u64 = scratch.ranges.len() - 1u64
                 let next_idx: u64 = scratch.ranges[top_i].idx + 1u64
                 if next_idx < scratch.ranges[top_i].len {
+                    loop_iters += 1u64
+                    if loop_iters > options.max_loop_iterations {
+                        fail make_err(.IterationLimit, sealed.template_names[cur_tmpl_id.to_u64()].clone(), 0u32, 0u32, "loop iteration limit exceeded")
+                    }
+                    if out.len() > max_out_abs {
+                        fail make_err(.OutputTooLarge, sealed.template_names[cur_tmpl_id.to_u64()].clone(), 0u32, 0u32, "rendered output exceeds max_output_bytes")
+                    }
                     scratch.ranges[top_i].idx = next_idx
                     let ep: PathSlot = scratch.ranges[top_i].elem_path
                     path_set_last(mut ep, mut scratch.path_spill, next_idx.to_u32())
@@ -2083,7 +2145,7 @@ pub fn exec_vm(
                 pc = exit_pc
             },
             .CallTemplate { tmpl_id, has_arg } => {
-                if scratch.calls.len() >= MAX_CALL_DEPTH {
+                if scratch.calls.len() >= options.max_call_depth {
                     fail make_err(.RecursionLimit, sealed.template_names[cur_tmpl_id.to_u64()].clone(), 0u32, 0u32, "template call depth limit exceeded")
                 }
                 let arg_slot: Slot = if has_arg {
@@ -2113,6 +2175,9 @@ pub fn exec_vm(
                 pc = callee.entry_pc
             },
             .Ret => {
+                if out.len() > max_out_abs {
+                    fail make_err(.OutputTooLarge, sealed.template_names[cur_tmpl_id.to_u64()].clone(), 0u32, 0u32, "rendered output exceeds max_output_bytes")
+                }
                 if scratch.calls.len() == 0u64 {
                     return
                 }

@@ -321,3 +321,79 @@ test "real-world layout: conditional boolean attrs, tag-name joins, spaced multi
     let out = s.render("base", data)?.into_str()
     assert(out == "<!DOCTYPE html><html lang=\"en\" data-palette=\"sage\"><head><title>Home · Fold &amp; Co</title></head><body><a href=\"/admin\">Alice &quot;A&quot;</a><p class=\"lead\">Welcome &lt;all&gt;</p><button class=\"btn-primary\" disabled>Save</button></body></html>")
 }
+
+// ---------------------------------------------------------------------------
+// 5. `@derive(std.Json)` Bridge, `Value.Builder`, `RenderOptions`, & Extra Hardening
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct UserCard {
+    pub name: str
+    pub score: i64
+    pub profile_url: str
+}
+
+test "Value.Builder and render_struct with @derive(std.Json)" {
+    let s = compile("<article><h2>{{.name}}</h2><a href=\"{{.profile_url}}\">{{.score}}</a></article>")?
+    let u = UserCard { name: "Grace <G>", score: 99i64, profile_url: "https://example.com/u/grace" }
+    assert(s.render_struct("main", u)?.into_str() == "<article><h2>Grace &lt;G&gt;</h2><a href=\"https://example.com/u/grace\">99</a></article>")
+
+    let s2 = compile("<div>{{.badge}} {{.user.name}} ({{.count}})</div>")?
+    let b = Value.builder()
+    b.set_html("badge", SafeHtml.raw_trusted("<b>PRO</b>"))
+    b.set_json("user", u)?
+    b.set_int("count", 7i64)
+    assert(s2.render("main", b.finish())?.into_str() == "<div><b>PRO</b> Grace &lt;G&gt; (7)</div>")
+}
+
+test "RenderOptions budgets: max_output_bytes, max_loop_iterations, strict_vars" {
+    let s = compile("<ul>{{range .items}}<li>{{.name}}</li>{{end}}</ul>")?
+    let items: Vec<Value> = []
+    for i in 0i64..10i64 {
+        items.push(Value.map([("name", Value.str("item-$i"))]))
+    }
+    let data = Value.map([("items", Value.list(move items))])
+
+    // Output cap enforced with errdefer rollback
+    let out = std.bytes.Bytes.new()
+    out.push_str("PRE:")
+    let scratch = RenderScratch.new()
+    let opts_out = RenderOptions { max_output_bytes: 32u64 }
+    let hit_out: bool = match (try s.render_into_with("main", data, opts_out, mut scratch, mut out)) {
+        .Err(e) => e.kind is .OutputTooLarge,
+        .Ok(_) => false,
+    }
+    assert(hit_out)
+    assert((out.to_str() ?? "") == "PRE:")
+
+    // Iteration cap enforced
+    let opts_iter = RenderOptions { max_loop_iterations: 5u64 }
+    let hit_iter: bool = match (try s.render_with("main", data, opts_iter)) {
+        .Err(e) => e.kind is .IterationLimit,
+        .Ok(_) => false,
+    }
+    assert(hit_iter)
+
+    // Strict mode catches missing fields
+    let s_strict = compile("<p>{{.missing}}</p>")?
+    let opts_strict = RenderOptions { strict_vars: true }
+    let hit_strict: bool = match (try s_strict.render_with("main", Value.map([]), opts_strict)) {
+        .Err(e) => e.kind is .UnknownVar,
+        .Ok(_) => false,
+    }
+    assert(hit_strict)
+}
+
+test "hardening from #2003: negative JS numbers, meta charset, importmap, speculationrules" {
+    // Negative numbers parenthesized in JsValue so `-{{.}}` never becomes `--1`
+    assert(render_one("<script>var x = -{{.}};</script>", Value.int(-1i64))? == "<script>var x = -(-1);</script>")
+    let j_neg: std.json.Value = std.json.decode<std.json.Value>("-42")?
+    let s_js = compile("<script>var x = -{{.}};</script>")?
+    assert(s_js.render_json("main", j_neg)?.into_str() == "<script>var x = -(-42);</script>")
+
+    // Fail-closed compile rejections
+    assert(expect_seal_err("<meta charset=\"{{.}}\">", .UnsafeContext))
+    assert(expect_seal_err("<meta http-equiv=\"content-type\" content=\"{{.}}\">", .UnsafeContext))
+    assert(expect_seal_err("<script type=\"importmap\">{\"imports\":{\"a\":{{.}}}}</script>", .UnsafeContext))
+    assert(expect_seal_err("<script type=\"speculationrules\">{\"prefetch\":[{{.}}]}</script>", .UnsafeContext))
+}

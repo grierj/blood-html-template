@@ -1020,10 +1020,24 @@ pub fn emit_json_with_pipeline(
     if pipe.s0 is .Drop { return }
     if pipe.s0 is .JsValue {
         if pipe.s1 is .None {
-            escape_js_json_into(mut out, v)
+            match v {
+                .Number { value } if value.text.starts_with("-") => {
+                    out.push_byte('(')
+                    out.push_str(value.text)
+                    out.push_byte(')')
+                },
+                _ => escape_js_json_into(mut out, v),
+            }
         } else {
             s1.clear()
-            escape_js_json_into(mut s1, v)
+            match v {
+                .Number { value } if value.text.starts_with("-") => {
+                    s1.push_byte('(')
+                    s1.push_str(value.text)
+                    s1.push_byte(')')
+                },
+                _ => escape_js_json_into(mut s1, v),
+            }
             apply_step_bytes(mut out, pipe.s1, s1.view_of(), extra_schemes)
         }
         return
@@ -1068,10 +1082,34 @@ pub fn emit_value_with_pipeline(
     if pipe.s0 is .Drop { return }
     if pipe.s0 is .JsValue {
         if pipe.s1 is .None {
-            escape_js_val_into(mut out, v)
+            match v {
+                .Int { value } if value < 0i64 => {
+                    out.push_byte('(')
+                    out.push_i64(value)
+                    out.push_byte(')')
+                },
+                .Float { value } if value < 0.0 => {
+                    out.push_byte('(')
+                    out.push_str(std.text.show(value))
+                    out.push_byte(')')
+                },
+                _ => escape_js_val_into(mut out, v),
+            }
         } else {
             s1.clear()
-            escape_js_val_into(mut s1, v)
+            match v {
+                .Int { value } if value < 0i64 => {
+                    s1.push_byte('(')
+                    s1.push_i64(value)
+                    s1.push_byte(')')
+                },
+                .Float { value } if value < 0.0 => {
+                    s1.push_byte('(')
+                    s1.push_str(std.text.show(value))
+                    s1.push_byte(')')
+                },
+                _ => escape_js_val_into(mut s1, v),
+            }
             apply_step_bytes(mut out, pipe.s1, s1.view_of(), extra_schemes)
         }
         return

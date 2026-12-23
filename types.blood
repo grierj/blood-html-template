@@ -94,6 +94,8 @@ pub enum ErrorKind {
     UnsupportedSrcdoc
     DynamicTagOrAttr
     RecursionLimit
+    IterationLimit
+    OutputTooLarge
     FuncError
     Runtime
 }
@@ -158,6 +160,103 @@ pub fn Value.srcset(move s: SafeSrcset) -> Value { .Srcset { value: s } }
 pub fn Value.json(move j: std.json.Value) -> Value { .Json { value: j } }
 pub fn Value.list(move items: Vec<Value>) -> Value { .List { items } }
 pub fn Value.map(move entries: Vec<(str, Value)>) -> Value { .Map { entries } }
+
+/// Encode any `@derive(std.Json)` value into a template `Value` without exposing runtime data in errors.
+pub fn Value.encode<T: std.Json>(v: T) -> Value fails { Error } {
+    let raw: str = std.json.encode(v)
+    let j: std.json.Value = std.json.decode<std.json.Value>(raw) catch {
+        std.json.Bad { .. } => fail make_err(.Runtime, "", 0u32, 0u32, "failed to encode JSON value"),
+    }
+    .Json { value: j }
+}
+
+/// Fluent builder for assembling a `Value.Map` mixing scalars, `@derive(std.Json)` structs, and trusted `Safe*` wrappers.
+pub struct Value.Builder {
+    priv entries: Vec<(str, Value)>
+}
+
+pub fn Value.builder() -> Value.Builder {
+    Value.Builder { entries: [] }
+}
+
+pub fn Value.Builder.set(mut b: Value.Builder, key: str, move value: Value) {
+    b.entries.push((key.clone(), value))
+}
+
+pub fn Value.Builder.set_str(mut b: Value.Builder, key: str, move value: str) {
+    b.entries.push((key.clone(), .Str { value }))
+}
+
+pub fn Value.Builder.set_int(mut b: Value.Builder, key: str, value: i64) {
+    b.entries.push((key.clone(), .Int { value }))
+}
+
+pub fn Value.Builder.set_uint(mut b: Value.Builder, key: str, value: u64) {
+    b.entries.push((key.clone(), .Uint { value }))
+}
+
+pub fn Value.Builder.set_float(mut b: Value.Builder, key: str, value: f64) {
+    b.entries.push((key.clone(), .Float { value }))
+}
+
+pub fn Value.Builder.set_bool(mut b: Value.Builder, key: str, value: bool) {
+    b.entries.push((key.clone(), .Bool { value }))
+}
+
+pub fn Value.Builder.set_html(mut b: Value.Builder, key: str, move value: SafeHtml) {
+    b.entries.push((key.clone(), .Html { value }))
+}
+
+pub fn Value.Builder.set_attr(mut b: Value.Builder, key: str, move value: SafeAttr) {
+    b.entries.push((key.clone(), .Attr { value }))
+}
+
+pub fn Value.Builder.set_css(mut b: Value.Builder, key: str, move value: SafeCss) {
+    b.entries.push((key.clone(), .Css { value }))
+}
+
+pub fn Value.Builder.set_js(mut b: Value.Builder, key: str, move value: SafeJs) {
+    b.entries.push((key.clone(), .Js { value }))
+}
+
+pub fn Value.Builder.set_js_str(mut b: Value.Builder, key: str, move value: SafeJsStr) {
+    b.entries.push((key.clone(), .JsStr { value }))
+}
+
+pub fn Value.Builder.set_url(mut b: Value.Builder, key: str, move value: SafeUrl) {
+    b.entries.push((key.clone(), .Url { value }))
+}
+
+pub fn Value.Builder.set_srcset(mut b: Value.Builder, key: str, move value: SafeSrcset) {
+    b.entries.push((key.clone(), .Srcset { value }))
+}
+
+pub fn Value.Builder.set_value(mut b: Value.Builder, key: str, move value: std.json.Value) {
+    b.entries.push((key.clone(), .Json { value }))
+}
+
+pub fn Value.Builder.set_json<T: std.Json>(mut b: Value.Builder, key: str, value: T) fails { Error } {
+    let encoded: Value = Value.encode(value)?
+    b.entries.push((key.clone(), move encoded))
+}
+
+pub fn Value.Builder.finish(move b: Value.Builder) -> Value {
+    let Value.Builder { entries } = b
+    .Map { entries }
+}
+
+/// Resource budgets and lookup behavior for template rendering.
+@derive(Copy, Eq, Show)
+pub struct RenderOptions {
+    pub max_output_bytes: u64 = 16_777_216u64
+    pub max_loop_iterations: u64 = 1_000_000u64
+    pub max_call_depth: u64 = 64u64
+    pub strict_vars: bool = false
+}
+
+pub fn RenderOptions.default() -> RenderOptions {
+    RenderOptions {}
+}
 
 /// Custom template function pointer (resolved to a `u16` index at `seal()`).
 @derive(Copy)

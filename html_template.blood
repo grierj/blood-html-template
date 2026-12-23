@@ -91,6 +91,23 @@ priv fn Sealed.lookup_entry(s: Sealed, name: str) -> u32 fails { Error } {
     }
 }
 
+/// Render template `name` with `data` directly into `out` under explicit `options` using a caller-owned `RenderScratch`.
+/// Rolls back `out` to its initial length on error (`errdefer`).
+/// Steady-state allocations: **0 heap allocations** when `out` has capacity and `scratch` is reused!
+pub fn Sealed.render_into_with(
+    s: Sealed,
+    name: str,
+    data: Value,
+    options: RenderOptions,
+    mut scratch: RenderScratch,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    let mark: u64 = out.len()
+    errdefer out.truncate(mark)
+    let id: u32 = s.lookup_entry(name)?
+    exec_vm(s, id, false, data, .Null, options, mut scratch, mut out)?
+}
+
 /// Render template `name` with `data` directly into `out` using a caller-owned `RenderScratch`.
 /// Rolls back `out` to its initial length on error (`errdefer`).
 /// Steady-state allocations: **0 heap allocations** when `out` has capacity and `scratch` is reused!
@@ -101,28 +118,45 @@ pub fn Sealed.render_into_with_scratch(
     mut scratch: RenderScratch,
     mut out: std.bytes.Bytes,
 ) fails { Error } {
-    let mark: u64 = out.len()
-    errdefer out.truncate(mark)
-    let id: u32 = s.lookup_entry(name)?
-    exec_vm(s, id, false, data, .Null, mut scratch, mut out)?
+    s.render_into_with(name, data, RenderOptions.default(), mut scratch, mut out)?
 }
 
 /// Render template `name` with `data` into `out` (allocating a temporary `RenderScratch`).
 /// Rolls back `out` to its initial length on error.
 pub fn Sealed.render_into(s: Sealed, name: str, data: Value, mut out: std.bytes.Bytes) fails { Error } {
     let scratch = RenderScratch.new()
-    s.render_into_with_scratch(name, data, mut scratch, mut out)?
+    s.render_into_with(name, data, RenderOptions.default(), mut scratch, mut out)?
 }
 
-/// Render template `name` with `data`, returning a trusted `SafeHtml` string.
-pub fn Sealed.render(s: Sealed, name: str, data: Value) -> SafeHtml fails { Error } {
+/// Render template `name` with `data` under explicit `options`, returning a trusted `SafeHtml` string.
+pub fn Sealed.render_with(s: Sealed, name: str, data: Value, options: RenderOptions) -> SafeHtml fails { Error } {
     let id: u32 = s.lookup_entry(name)?
     let est: u64 = s.templates[id.to_u64()].est_bytes.to_u64()
     let out = std.bytes.Bytes.with_capacity(est)
     let scratch = RenderScratch.new()
-    exec_vm(s, id, false, data, .Null, mut scratch, mut out)?
+    exec_vm(s, id, false, data, .Null, options, mut scratch, mut out)?
     let txt: str = out.to_str() ?? ""
     SafeHtml.raw_trusted(move txt)
+}
+
+/// Render template `name` with `data`, returning a trusted `SafeHtml` string.
+pub fn Sealed.render(s: Sealed, name: str, data: Value) -> SafeHtml fails { Error } {
+    s.render_with(name, data, RenderOptions.default())?
+}
+
+/// Zero-copy render directly from a `std.json.Value` tree under explicit `options` using a reusable `RenderScratch`.
+pub fn Sealed.render_json_into_with(
+    s: Sealed,
+    name: str,
+    data: std.json.Value,
+    options: RenderOptions,
+    mut scratch: RenderScratch,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    let mark: u64 = out.len()
+    errdefer out.truncate(mark)
+    let id: u32 = s.lookup_entry(name)?
+    exec_vm(s, id, true, .Null, data, options, mut scratch, mut out)?
 }
 
 /// Zero-copy render directly from a `std.json.Value` tree using a reusable `RenderScratch`.
@@ -133,27 +167,56 @@ pub fn Sealed.render_json_into_with_scratch(
     mut scratch: RenderScratch,
     mut out: std.bytes.Bytes,
 ) fails { Error } {
-    let mark: u64 = out.len()
-    errdefer out.truncate(mark)
-    let id: u32 = s.lookup_entry(name)?
-    exec_vm(s, id, true, .Null, data, mut scratch, mut out)?
+    s.render_json_into_with(name, data, RenderOptions.default(), mut scratch, mut out)?
 }
 
 /// Zero-copy render directly from a `std.json.Value` tree into `out`.
 pub fn Sealed.render_json_into(s: Sealed, name: str, data: std.json.Value, mut out: std.bytes.Bytes) fails { Error } {
     let scratch = RenderScratch.new()
-    s.render_json_into_with_scratch(name, data, mut scratch, mut out)?
+    s.render_json_into_with(name, data, RenderOptions.default(), mut scratch, mut out)?
 }
 
-/// Zero-copy render directly from a `std.json.Value` tree, returning `SafeHtml`.
-pub fn Sealed.render_json(s: Sealed, name: str, data: std.json.Value) -> SafeHtml fails { Error } {
+/// Zero-copy render directly from a `std.json.Value` tree under explicit `options`, returning `SafeHtml`.
+pub fn Sealed.render_json_with(s: Sealed, name: str, data: std.json.Value, options: RenderOptions) -> SafeHtml fails { Error } {
     let id: u32 = s.lookup_entry(name)?
     let est: u64 = s.templates[id.to_u64()].est_bytes.to_u64()
     let out = std.bytes.Bytes.with_capacity(est)
     let scratch = RenderScratch.new()
-    exec_vm(s, id, true, .Null, data, mut scratch, mut out)?
+    exec_vm(s, id, true, .Null, data, options, mut scratch, mut out)?
     let txt: str = out.to_str() ?? ""
     SafeHtml.raw_trusted(move txt)
+}
+
+/// Zero-copy render directly from a `std.json.Value` tree, returning `SafeHtml`.
+pub fn Sealed.render_json(s: Sealed, name: str, data: std.json.Value) -> SafeHtml fails { Error } {
+    s.render_json_with(name, data, RenderOptions.default())?
+}
+
+/// Encode any `@derive(std.Json)` struct/value and render `name` under explicit `options`.
+pub fn Sealed.render_struct_with<T: std.Json>(
+    s: Sealed,
+    name: str,
+    data: T,
+    options: RenderOptions,
+) -> SafeHtml fails { Error } {
+    let v: Value = Value.encode(data)?
+    s.render_with(name, v, options)?
+}
+
+/// Encode any `@derive(std.Json)` struct/value and render `name` with default `RenderOptions`.
+pub fn Sealed.render_struct<T: std.Json>(s: Sealed, name: str, data: T) -> SafeHtml fails { Error } {
+    s.render_struct_with(name, data, RenderOptions.default())?
+}
+
+/// Encode any `@derive(std.Json)` struct/value and append rendered HTML to `out`.
+pub fn Sealed.render_struct_into<T: std.Json>(
+    s: Sealed,
+    name: str,
+    data: T,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    let v: Value = Value.encode(data)?
+    s.render_into(name, v, mut out)?
 }
 
 // ---------------------------------------------------------------------------
