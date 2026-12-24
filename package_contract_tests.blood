@@ -1,0 +1,198 @@
+/// External-package contract and behavior tests for `html_template`.
+///
+/// Guards against the two failure modes that only surface when another package
+/// installs `html_template` as an external `caps: []` Git dependency:
+/// 1. Declaring items in a namespace outside `<Package.name>` / `<Package.name>.*`
+///    (rejected by Blood 0.0.21+ external-package namespace ownership checks).
+/// 2. Shipping `std.perf.Bencher` benchmarks in the main library batch instead of
+///    `*_tests.blood` (rejected by Blood's `service_wiring` capability checks).
+namespace html_template
+
+priv fn parse_manifest_name(manifest: str) -> Option<str> {
+    for raw in manifest.lines() {
+        let line: str = raw.trim()
+        if line.starts_with("name:") {
+            let rest: str = line[5..line.len()].trim()
+            if rest.len() >= 2 && rest.starts_with("\"") {
+                let tail: str = rest[1..rest.len()].clone()
+                if (try tail.find("\"")) is .Ok(end) {
+                    return .Some(tail[0..end].clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_test_batch_file(name: str) -> bool {
+    name.ends_with("_tests.blood") || name.ends_with("_spec.blood") || name == "tests.blood"
+}
+
+priv fn namespace_allowed(ns: str, pkg_name: str) -> bool {
+    if ns == pkg_name { return true }
+    ns.starts_with("${pkg_name}.")
+}
+
+priv fn cmd_exit_code(status: std.sys.Exit) -> Option<u8> {
+    match status {
+        .Code(c) => .Some(c),
+        .Signal { .. } | .Unknown => .None,
+    }
+}
+
+priv fn run_cmd_ok(
+    prog: str,
+    cwd: str,
+    args: Vec<str>,
+    move env: Option<Vec<str>>,
+) -> std.sys.Output needs { std.test.Asserts, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command(prog)
+    cmd.cwd = cwd.clone()
+    cmd.env = env
+    for a in args { std.sys.arg(mut cmd, a) }
+    let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+    if cmd_exit_code(out.status) != .Some(0u8) {
+        std.sys.Stdio.eprintln("${prog} failed in ${cwd}\nstdout:\n${out.stdout}\nstderr:\n${out.stderr}")
+    }
+    assert(cmd_exit_code(out.status) == .Some(0u8))
+    out
+}
+
+priv fn git_env_isolated() -> Vec<str> needs { std.sys.Env } {
+    let path_v: str = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    [
+        "PATH=${path_v}",
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_AUTHOR_NAME=Blood Test",
+        "GIT_AUTHOR_EMAIL=test@blood.dev",
+        "GIT_COMMITTER_NAME=Blood Test",
+        "GIT_COMMITTER_EMAIL=test@blood.dev",
+    ]
+}
+
+test "package manifest and source files satisfy external namespace and batch contract" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let manifest: str = std.sys.Fs.read_text("package.blood")?
+        let .Some(pkg_name) = parse_manifest_name(manifest) else {
+            assert(false)
+            return
+        }
+        assert(pkg_name == "html_template")
+
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(".")?
+        let checked_files: u64 = 0
+        for entry in entries {
+            let name: str = entry.name.clone()
+            if !(entry.kind is .File) || name.starts_with(".") || !name.ends_with(".blood") || name == "package.blood" || name == "workspace.blood" {
+                continue
+            }
+            let src: str = std.sys.Fs.read_text(name)?
+            let saw_ns: bool = false
+            for raw in src.lines() {
+                let line: str = raw.trim()
+                if line.starts_with("namespace ") {
+                    let ns: str = line[10..line.len()].trim().replace(";", "")
+                    assert(namespace_allowed(ns, pkg_name))
+                    saw_ns = true
+                }
+            }
+            assert(saw_ns)
+
+            if !is_test_batch_file(name) {
+                assert(!src.contains("std.perf.Bencher"))
+                assert(!src.contains("pub fn bench_"))
+            }
+            checked_files += 1
+        }
+        assert(checked_files > 0)
+    }
+}
+
+test "external caps-free consumer installs, checks, and renders html_template via blood pkg add" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-html-template-ext-")?
+        defer td.close_quiet()
+
+        let repo_dir: str = td.join("repo")?
+        let consumer_dir: str = td.join("consumer")?
+        std.sys.Fs.make_dir_all(repo_dir)?
+        std.sys.Fs.make_dir_all(consumer_dir)?
+
+        // Snapshot current working tree `.blood` files into an offline local Git repo
+        // so uncommitted edits are verified before commit/push.
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(".")?
+        for entry in entries {
+            let name: str = entry.name.clone()
+            if !(entry.kind is .File) || name.starts_with(".") || !name.ends_with(".blood") || name == "workspace.blood" {
+                continue
+            }
+            let bytes: Vec<u8> = std.sys.Fs.read(name)?
+            std.sys.Fs.write(std.path.join(repo_dir, name), bytes)?
+        }
+
+        let git_bin: str = std.sys.Env.var("GIT") ?? "git"
+        let blood_bin: str = std.sys.Env.var("BLOOD") ?? "blood"
+
+        let _ = run_cmd_ok(git_bin, repo_dir, ["init", "-q"], move .Some(git_env_isolated()))?
+        let _ = run_cmd_ok(git_bin, repo_dir, ["add", "."], move .Some(git_env_isolated()))?
+        let _ = run_cmd_ok(git_bin, repo_dir, ["commit", "-q", "-m", "snapshot"], move .Some(git_env_isolated()))?
+        let rev_out: std.sys.Output = run_cmd_ok(git_bin, repo_dir, ["rev-parse", "HEAD"], move .Some(git_env_isolated()))?
+        let rev: str = rev_out.stdout.trim()
+        assert(rev.len() == 40)
+
+        std.sys.write_text(
+            std.path.join(consumer_dir, "package.blood"),
+            "Package {\n    name: \"consumer\"\n    caps: []\n}\n",
+        )?
+
+        let repo_url: str = "file://${repo_dir}"
+        let _ = run_cmd_ok(
+            blood_bin,
+            consumer_dir,
+            ["pkg", "add", repo_url, "--rev", rev, "--name", "html_template"],
+            move .None,
+        )?
+
+        let consumer_test_src: str = "namespace"
+        consumer_test_src.push(" consumer\n")
+        consumer_test_src.push("""
+
+test "external consumer renders via html_template public API" {
+    let t = html_template.Templates.new()
+    t.add("page", "<a href=\\"{{.url}}\\">{{.title}}</a><script>x={{.meta}};</script>")?
+    let sealed = t.seal()?
+
+    let b = html_template.Value.builder()
+    b.set_str("url", "javascript:alert(1)")
+    b.set_str("title", "Hello <Blood> & Friends")
+    b.set("meta", html_template.Value.map([("tag", html_template.Value.str("</script>"))]))
+    let rendered = sealed.render("page", b.finish())?
+    let out_str = rendered.as_str()
+    assert(out_str.contains("href=\\"#ZbloodZ\\""))
+    assert(out_str.contains("Hello &lt;Blood&gt; &amp; Friends"))
+    assert(out_str.contains("\\\\u003c") && !out_str.contains("\\"</script>\\""))
+
+    let scratch = html_template.RenderScratch.new()
+    let buf = std.bytes.Bytes.new()
+    let opts = html_template.RenderOptions { max_output_bytes: 64, strict_vars: true }
+    let s2 = html_template.compile("{{.}}")?
+    s2.render_into_with("main", html_template.Value.str("a&b"), opts, mut scratch, mut buf)?
+    assert(buf.into_str()? == "a&amp;b")
+
+    assert(html_template.html_text("<b>") == "&lt;b&gt;")
+    let schemes: [str; 0] = []
+    assert(html_template.is_safe_url("https://example.com", schemes))
+}
+""")
+        std.sys.write_text(
+            std.path.join(consumer_dir, "consumer_tests.blood"),
+            consumer_test_src,
+        )?
+
+        // Verify Blood's real external-package checks (`caps: []`, service wiring, namespace ownership).
+        let _ = run_cmd_ok(blood_bin, consumer_dir, ["check", "--all-errors"], move .None)?
+        // Verify end-to-end compilation and execution as an external dependency.
+        let _ = run_cmd_ok(blood_bin, consumer_dir, ["test", "--engine", "native"], move .None)?
+    }
+}

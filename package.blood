@@ -3,5 +3,5 @@ Package {
     name: "html_template"
     src: "."
     caps: []
-    test_caps: [.Fs, .Stdio, .Clock]
+    test_caps: [.Fs, .Stdio, .Clock, .Env, .Process]
 }

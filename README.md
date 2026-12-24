@@ -168,6 +168,7 @@ The package is intentionally capability-free (`caps: []`) with zero third-party 
 | `html_template.blood` | Public facade (`Templates`, `Sealed`, `compile`, `render*`, standalone escapers) |
 | `html_template_tests.blood` | Functional, Go `html/template` XSS corpus, error rollback, and `@budget(max_heap_allocs: 0)` tests |
 | `budget_tests.blood` / `audit_probe_tests.blood` | Render limits, buffer capacity, and context analysis regressions |
+| `package_contract_tests.blood` | External-package contract checks (manifest/namespace ownership, batch isolation, and offline `blood pkg add` + `blood check` + `blood test` in a `caps: []` consumer) |
 | `bench_template_tests.blood` / `ast_eval_tests.blood` | 4-race `blood bench` A/B harness (kept in the test batch so external dependents skip benchmark-only code) |
 
 ## Verification
@@ -177,7 +178,8 @@ The benchmark suite includes template compilation (`bench_compile_table`), a tit
 ```sh
 blood check --all-errors
 blood lint
+blood test
 blood test --engine native
-blood test --engine vm
+blood test html_template_tests.blood budget_tests.blood audit_probe_tests.blood --engine vm
 blood bench --samples 30
 ```
