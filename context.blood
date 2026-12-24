@@ -5,7 +5,7 @@
 /// calls (specializing `(template_id, entry_context)` pairs with cycle detection),
 /// strips HTML comments, enforces fail-closed security invariants, and produces a
 /// `SpecializedSet` consumed by both the bytecode compiler (`compile.blood`) and
-/// Race 1's AST walker baseline (`ast_eval.blood`).
+/// Race 1's AST walker baseline (`ast_eval_tests.blood`).
 namespace html_template
 
 priv const MAX_SPECIALIZATIONS: u32 = 1024u32

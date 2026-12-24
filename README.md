@@ -88,7 +88,7 @@ let out = profile.render_with("main", b.finish(), opts)?
 - Use trusted template source. Pass external data as ordinary values. Only construct a `Safe*` wrapper when the content is already safe for that specific context.
 - Put a whole untrusted URL in one action (`href="{{.URL}}"`), or append actions after an established path, query, or trusted scheme. An action that could form part of a URL scheme is rejected at `seal()`.
 - The analyzer rejects actions in `<meta content="…">` even for descriptions and social previews. The supported exception is a refresh URL with `http-equiv="refresh"` first and a literal `url=` prefix, as in `<meta http-equiv="refresh" content="0;url={{.URL}}">`.
-- The internal benchmark AST walker (`ast_eval.blood`) uses the same default output, iteration, and template call limits. Use `Sealed` for application rendering because the AST walker clones input values.
+- The internal benchmark AST walker (`ast_eval_tests.blood`) uses the same default output, iteration, and template call limits. Use `Sealed` for application rendering because the AST walker clones input values.
 
 ### Zero-Copy `std.json.Value` & Zero-Allocation `RenderScratch`
 
@@ -168,7 +168,7 @@ The package is intentionally capability-free (`caps: []`) with zero third-party 
 | `html_template.blood` | Public facade (`Templates`, `Sealed`, `compile`, `render*`, standalone escapers) |
 | `html_template_tests.blood` | Functional, Go `html/template` XSS corpus, error rollback, and `@budget(max_heap_allocs: 0)` tests |
 | `budget_tests.blood` / `audit_probe_tests.blood` | Render limits, buffer capacity, and context analysis regressions |
-| `bench_template.blood` / `ast_eval.blood` | 4-race `blood bench` A/B harness (can be excluded or moved under `bench/` when vendoring upstream) |
+| `bench_template_tests.blood` / `ast_eval_tests.blood` | 4-race `blood bench` A/B harness (kept in the test batch so external dependents skip benchmark-only code) |
 
 ## Verification
 
