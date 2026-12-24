@@ -5,11 +5,11 @@
 /// Every core escaper operates directly on `[u8]` slices (`*_bytes`) so 2-stage and
 /// 3-stage composed pipelines (e.g. `[UrlFilter, HtmlAttr]`, `[UrlFilter, CssText, HtmlAttr]`)
 /// run with **0 heap allocations** in steady state using pre-allocated scratch buffers.
-namespace html.template
+namespace html_template
 
-pub const SENTINEL_UNSAFE: str = "ZbloodZ"
-pub const SENTINEL_URL: str = "#ZbloodZ"
-pub const SENTINEL_CSS: str = "ZbloodZ"
+priv const SENTINEL_UNSAFE: str = "ZbloodZ"
+priv const SENTINEL_URL: str = "#ZbloodZ"
+priv const SENTINEL_CSS: str = "ZbloodZ"
 
 // ---------------------------------------------------------------------------
 // Nibble-swizzle tables for SIMD HTML escaping (`& < > " '` + NUL)
@@ -315,7 +315,7 @@ priv fn escape_html_dirty(mut out: std.bytes.Bytes, sb: [u8], first: u64) {
 
 @inline
 @overflow(wrap)
-pub fn escape_html_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
+priv fn escape_html_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
     let n: u64 = sb.len()
     if n == 0u64 { return }
     let first: u64 = std.bytes.find_stop_nibble(sb, 0u64, n, HTML_STOP_LO, HTML_STOP_HI)
@@ -334,7 +334,7 @@ pub fn escape_html_into(mut out: std.bytes.Bytes, s: str) {
 
 /// Alternate `u8x16` SIMD HTML escaper (kept for Race 2 A/B benchmarking against `find_stop_nibble`).
 @overflow(wrap)
-pub fn escape_html_u8x16_into(mut out: std.bytes.Bytes, s: str) {
+priv fn escape_html_u8x16_into(mut out: std.bytes.Bytes, s: str) {
     let sb: [u8] = s
     let n: u64 = sb.len()
     if n == 0u64 { return }
@@ -381,7 +381,7 @@ pub fn escape_html_u8x16_into(mut out: std.bytes.Bytes, s: str) {
 }
 
 /// Scalar HTML escaper baseline (for Race 2 A/B benchmarking).
-pub fn escape_html_scalar_into(mut out: std.bytes.Bytes, s: str) {
+priv fn escape_html_scalar_into(mut out: std.bytes.Bytes, s: str) {
     append_html_scalar(mut out, std.u64.MAX, s) ?? ()
 }
 
@@ -420,7 +420,7 @@ priv fn is_unquoted_attr_stop(b: u8) -> bool {
     b <= 32u8 || b == 34u8 || b == 38u8 || b == 39u8 || b == 43u8 || b == 60u8 || b == 61u8 || b == 62u8 || b == 96u8
 }
 
-pub fn escape_attr_unquoted_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
+priv fn escape_attr_unquoted_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
     append_unquoted(mut out, std.u64.MAX, sb) ?? ()
 }
 
@@ -499,7 +499,7 @@ priv fn is_safe_url_slow(sb: [u8], extra_schemes: [str]) -> bool {
 }
 
 @inline(always)
-pub fn is_safe_url_bytes(sb: [u8], extra_schemes: [str]) -> bool {
+priv fn is_safe_url_bytes(sb: [u8], extra_schemes: [str]) -> bool {
     let n: u64 = sb.len()
     if n == 0u64 { return true }
     let b0: u8 = sb[0u64]
@@ -537,7 +537,7 @@ priv fn push_pct(mut out: std.bytes.Bytes, b: u8) {
     out.push_byte(HEX_UPPER[(b & 15u8).to_u64()])
 }
 
-pub fn escape_url_norm_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
+priv fn escape_url_norm_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
     append_url_norm(mut out, std.u64.MAX, sb) ?? ()
 }
 
@@ -569,7 +569,7 @@ pub fn escape_url_norm_into(mut out: std.bytes.Bytes, s: str) {
     escape_url_norm_bytes(mut out, sb)
 }
 
-pub fn filter_url_bytes(mut out: std.bytes.Bytes, sb: [u8], extra_schemes: [str]) {
+priv fn filter_url_bytes(mut out: std.bytes.Bytes, sb: [u8], extra_schemes: [str]) {
     append_url(mut out, std.u64.MAX, sb, extra_schemes) ?? ()
 }
 
@@ -583,7 +583,7 @@ priv fn append_url(mut out: std.bytes.Bytes, limit: u64, sb: [u8], extra_schemes
 
 /// Fused single-pass `[UrlFilter, HtmlAttr]` escaper using a 256-byte branchless LUT
 /// (avoids intermediate scratch buffer AND 22-branch byte classification for `href="{{.url}}"`!).
-pub fn filter_url_html_attr_bytes(mut out: std.bytes.Bytes, sb: [u8], extra_schemes: [str]) {
+priv fn filter_url_html_attr_bytes(mut out: std.bytes.Bytes, sb: [u8], extra_schemes: [str]) {
     append_url_attr(mut out, std.u64.MAX, sb, extra_schemes) ?? ()
 }
 
@@ -640,7 +640,7 @@ pub fn filter_url_into(mut out: std.bytes.Bytes, s: str, extra_schemes: [str]) {
     filter_url_bytes(mut out, sb, extra_schemes)
 }
 
-pub fn escape_url_query_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
+priv fn escape_url_query_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
     append_url_query(mut out, std.u64.MAX, sb) ?? ()
 }
 
@@ -667,7 +667,7 @@ pub fn escape_url_query_into(mut out: std.bytes.Bytes, s: str) {
     escape_url_query_bytes(mut out, sb)
 }
 
-pub fn escape_srcset_bytes(mut out: std.bytes.Bytes, sb: [u8], extra_schemes: [str]) {
+priv fn escape_srcset_bytes(mut out: std.bytes.Bytes, sb: [u8], extra_schemes: [str]) {
     append_srcset(mut out, std.u64.MAX, sb, extra_schemes) ?? ()
 }
 
@@ -823,7 +823,7 @@ priv fn escape_js_str_dirty(mut out: std.bytes.Bytes, sb: [u8], first: u64) {
 /// SIMD `find_stop_nibble` (64B/iter) JS string escaper with single-swizzle bitmask draining into `SpareWriter`.
 @inline
 @overflow(wrap)
-pub fn escape_js_str_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
+priv fn escape_js_str_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
     let n: u64 = sb.len()
     if n == 0u64 { return }
     let first: u64 = std.bytes.find_stop_nibble(sb, 0u64, n, JS_STOP_LO_FULL, JS_STOP_HI_FULL)
@@ -836,7 +836,7 @@ pub fn escape_js_str_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
 
 /// Alternate `u8x16` SIMD JS string escaper (kept for Race 2 A/B benchmarking against `u8x32`).
 @overflow(wrap)
-pub fn escape_js_str_u8x16_into(mut out: std.bytes.Bytes, s: str) {
+priv fn escape_js_str_u8x16_into(mut out: std.bytes.Bytes, s: str) {
     let sb: [u8] = s
     let n: u64 = sb.len()
     if n == 0u64 { return }
@@ -895,7 +895,7 @@ pub fn escape_js_str_into(mut out: std.bytes.Bytes, s: str) {
 }
 
 /// Scalar LUT variant of `escape_js_str_into` for Race 2 A/B benchmarking.
-pub fn escape_js_str_scalar_into(mut out: std.bytes.Bytes, s: str) {
+priv fn escape_js_str_scalar_into(mut out: std.bytes.Bytes, s: str) {
     append_js_scalar(mut out, std.u64.MAX, s) ?? ()
 }
 
@@ -938,7 +938,7 @@ priv fn append_js_scalar(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails {
     if at < n { append_bytes(mut out, limit, sb[at..n])? }
 }
 
-pub fn escape_js_regexp_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
+priv fn escape_js_regexp_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
     append_js_regexp(mut out, std.u64.MAX, sb) ?? ()
 }
 
@@ -1108,7 +1108,7 @@ priv fn is_css_str_stop(b: u8) -> bool {
         || b == '{' || b == '}' || b == 127u8
 }
 
-pub fn escape_css_str_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
+priv fn escape_css_str_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
     append_css_string(mut out, std.u64.MAX, sb) ?? ()
 }
 
@@ -1150,7 +1150,7 @@ priv fn is_css_val_safe_byte(b: u8) -> bool {
         || b == '#' || b == '.' || b == '-' || b == '_' || b == '%' || b == ',' || b == ' '
 }
 
-pub fn filter_css_val_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
+priv fn filter_css_val_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
     append_css_value(mut out, std.u64.MAX, sb) ?? ()
 }
 
@@ -1209,7 +1209,7 @@ priv fn apply_step_bytes(mut out: std.bytes.Bytes, limit: u64, step: EscStep, sb
 }
 
 /// Apply an `EscPipeline` to `[u8]` using reusable `s1` / `s2` buffers with **0 heap allocations**.
-pub fn emit_bytes_with_pipeline(
+priv fn emit_bytes_with_pipeline(
     mut out: std.bytes.Bytes,
     mut s1: std.bytes.Bytes,
     mut s2: std.bytes.Bytes,
@@ -1254,7 +1254,7 @@ priv fn emit_bytes(
     apply_step_bytes(mut out, limit, pipe.s2, s2.view_of(), extra_schemes)?
 }
 
-pub fn emit_str_with_pipeline(
+priv fn emit_str_with_pipeline(
     mut out: std.bytes.Bytes,
     mut s1: std.bytes.Bytes,
     mut s2: std.bytes.Bytes,
@@ -1347,7 +1347,7 @@ priv fn emit_js_expression(mut out: std.bytes.Bytes, limit: u64, v: Value) fails
 }
 
 /// Apply an `EscPipeline` to a `std.json.Value` directly without cloning or intermediate `str` allocations.
-pub fn emit_json_with_pipeline(
+priv fn emit_json_with_pipeline(
     mut out: std.bytes.Bytes,
     mut s1: std.bytes.Bytes,
     mut s2: std.bytes.Bytes,
@@ -1403,7 +1403,7 @@ priv fn emit_json(
 }
 
 /// Apply an `EscPipeline` to a typed `Value` with **0 heap allocations** in steady state.
-pub fn emit_value_with_pipeline(
+priv fn emit_value_with_pipeline(
     mut out: std.bytes.Bytes,
     mut s1: std.bytes.Bytes,
     mut s2: std.bytes.Bytes,

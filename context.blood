@@ -6,16 +6,16 @@
 /// strips HTML comments, enforces fail-closed security invariants, and produces a
 /// `SpecializedSet` consumed by both the bytecode compiler (`compile.blood`) and
 /// Race 1's AST walker baseline (`ast_eval.blood`).
-namespace html.template
+namespace html_template
 
-pub const MAX_SPECIALIZATIONS: u32 = 1024u32
+priv const MAX_SPECIALIZATIONS: u32 = 1024u32
 
 // ---------------------------------------------------------------------------
 // Context State Machine Types
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Eq, Hash, Show)
-pub enum State {
+priv enum State {
     Text
     TagStart
     TagName
@@ -47,7 +47,7 @@ pub enum State {
 }
 
 @derive(Copy, Eq, Hash, Show)
-pub enum Delim {
+priv enum Delim {
     None
     DoubleQuote
     SingleQuote
@@ -55,7 +55,7 @@ pub enum Delim {
 }
 
 @derive(Copy, Eq, Hash, Show)
-pub enum UrlPart {
+priv enum UrlPart {
     None
     PreQuery
     QueryOrFrag
@@ -63,14 +63,14 @@ pub enum UrlPart {
 }
 
 @derive(Copy, Eq, Hash, Show)
-pub enum JsCtx {
+priv enum JsCtx {
     Regexp
     DivOp
     Unknown
 }
 
 @derive(Copy, Eq, Hash, Show)
-pub enum AttrKind {
+priv enum AttrKind {
     None
     Script
     Style
@@ -85,7 +85,7 @@ pub enum AttrKind {
 }
 
 @derive(Copy, Eq, Hash, Show)
-pub enum ElemKind {
+priv enum ElemKind {
     None
     Script
     Style
@@ -95,7 +95,7 @@ pub enum ElemKind {
 }
 
 @derive(Copy, Eq, Hash, Show)
-pub struct Context {
+priv struct Context {
     pub state: State = .Text
     pub delim: Delim = .None
     pub url_part: UrlPart = .None
@@ -115,7 +115,7 @@ pub struct Context {
     pub is_end_tag: bool = false
 }
 
-pub fn Context.initial() -> Context {
+priv fn Context.initial() -> Context {
     Context {}
 }
 
@@ -128,7 +128,7 @@ priv fn Context.dead() -> Context {
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Eq, Show)
-pub enum SpecNodeKind {
+priv enum SpecNodeKind {
     Lit { start: u32, len: u32 }
     Action { pipe_idx: u32, esc: EscPipeline, is_var_only: bool }
     If { pipe_idx: u32, then_start: u32, then_len: u32, else_start: u32, else_len: u32 }
@@ -140,13 +140,13 @@ pub enum SpecNodeKind {
 }
 
 @derive(Copy, Eq, Show)
-pub struct SpecNode {
+priv struct SpecNode {
     pub kind: SpecNodeKind
     pub line: u32
     pub col: u32
 }
 
-pub struct SpecTemplate {
+priv struct SpecTemplate {
     pub name: str
     pub orig_tmpl_id: u32
     pub entry_ctx: Context
@@ -155,7 +155,7 @@ pub struct SpecTemplate {
     pub root_len: u32
 }
 
-pub struct SpecializedSet {
+priv struct SpecializedSet {
     pub templates: Vec<SpecTemplate>
     pub entry_by_name: Map<str, u32>    // top-level template name -> spec_id at Context.initial()
     pub nodes: Vec<SpecNode>
@@ -1591,7 +1591,7 @@ priv fn specialize_template(
 }
 
 /// Analyze and specialize every registered template in `arena` starting from `Context.initial()`.
-pub fn analyze_and_specialize(arena: ParsedArena) -> SpecializedSet fails { Error } {
+priv fn analyze_and_specialize(arena: ParsedArena) -> SpecializedSet fails { Error } {
     let e = Escaper {
         spec: SpecializedSet {
             templates: Vec.with_capacity<SpecTemplate>(arena.templates.len()),

@@ -7,16 +7,16 @@
 /// - Interned field names (`u16`) + per-site PIC hint slot IDs (`u16`)
 /// - Compile-time lexical variable slot allocation (`u16`) and function resolution (`BuiltinId` / `u16`)
 /// - Per-template output size estimate (`est_bytes`) for single-allocation `render()`.
-namespace html.template
+namespace html_template
 
-pub const NO_VAR: u16 = 0xFFFFu16
+priv const NO_VAR: u16 = 0xFFFFu16
 
 // ---------------------------------------------------------------------------
 // Builtin Function IDs (resolved at `seal()` time)
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Eq, Show)
-pub enum BuiltinId {
+priv enum BuiltinId {
     And
     Or
     Not
@@ -66,7 +66,7 @@ priv fn resolve_builtin(name: str) -> Option<BuiltinId> {
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Eq, Show)
-pub enum Instr {
+priv enum Instr {
     // Direct-emit fast paths (zero eval-stack traffic!)
     EmitLit { start: u32, len: u32 }
     EmitLitField1Html { lit_start: u32, lit_len: u32, field_id: u16, pic_id: u16, allow_safe_html: bool }
@@ -114,7 +114,7 @@ pub enum Instr {
 }
 
 @derive(Copy, Eq, Show)
-pub struct CompiledTemplate {
+priv struct CompiledTemplate {
     pub entry_pc: u32
     pub var_count: u16
     pub est_bytes: u32
@@ -122,20 +122,20 @@ pub struct CompiledTemplate {
 
 /// Immutable, thread-safe, context-escaped, bytecode-compiled template set.
 pub struct Sealed {
-    pub entry_by_name: Map<str, u32>
-    pub main_entry_id: u32
-    pub templates: Vec<CompiledTemplate>
-    pub template_names: Vec<str>
-    pub code: Vec<Instr>
-    pub lit_slab: Vec<u8>
-    pub fields: Vec<str>
-    pub field_chains: Vec<u16>
-    pub const_ints: Vec<i64>
-    pub const_floats: Vec<f64>
-    pub const_strs: Vec<str>
-    pub funcs: Vec<Func>
-    pub extra_schemes: Vec<str>
-    pub pic_count: u16
+    priv entry_by_name: Map<str, u32>
+    priv main_entry_id: u32
+    priv templates: Vec<CompiledTemplate>
+    priv template_names: Vec<str>
+    priv code: Vec<Instr>
+    priv lit_slab: Vec<u8>
+    priv fields: Vec<str>
+    priv field_chains: Vec<u16>
+    priv const_ints: Vec<i64>
+    priv const_floats: Vec<f64>
+    priv const_strs: Vec<str>
+    priv funcs: Vec<Func>
+    priv extra_schemes: Vec<str>
+    priv pic_count: u16
 }
 
 // ---------------------------------------------------------------------------
@@ -720,7 +720,7 @@ priv fn compile_spec_list(
 }
 
 /// Compile a `SpecializedSet` + `ParsedArena` into a flat, immutable `Sealed` bytecode engine.
-pub fn compile_specialized(
+priv fn compile_specialized(
     arena: ParsedArena,
     move spec: SpecializedSet,
     func_names: Vec<str>,

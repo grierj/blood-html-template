@@ -2,17 +2,17 @@
 /// Zero `Box`/pointer indirection: all nodes, pipelines, commands, and arguments live
 /// in dense `Vec`s so both the context analyzer (`context.blood`) and Race 1's AST
 /// baseline walker operate on compact `u32` handles.
-namespace html.template
+namespace html_template
 
-pub const NO_NODE: u32 = 0xFFFF_FFFFu32
-pub const MAX_PARSE_DEPTH: u32 = 64u32
+priv const NO_NODE: u32 = 0xFFFF_FFFFu32
+priv const MAX_PARSE_DEPTH: u32 = 64u32
 
 // ---------------------------------------------------------------------------
 // AST Data Structures
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Eq, Show)
-pub enum ArgKind {
+priv enum ArgKind {
     Dot
     Nil
     Bool { value: bool }
@@ -27,7 +27,7 @@ pub enum ArgKind {
 }
 
 @derive(Copy, Eq, Show)
-pub struct Arg {
+priv struct Arg {
     pub kind: ArgKind
     pub line: u32
     pub col: u32
@@ -35,7 +35,7 @@ pub struct Arg {
 
 /// One stage in a pipeline: `arg0 arg1 ...` (`arg_start..arg_start+arg_len` in `ParsedSet.args`).
 @derive(Copy, Eq, Show)
-pub struct Cmd {
+priv struct Cmd {
     pub arg_start: u32
     pub arg_len: u16
     pub line: u32
@@ -45,7 +45,7 @@ pub struct Cmd {
 /// A pipeline: optional variable declaration (`$a := ...` or `$a, $b := ...` or `$a = ...`)
 /// followed by one or more commands separated by `|`.
 @derive(Copy, Eq, Show)
-pub struct Pipe {
+priv struct Pipe {
     pub is_assign: bool         // true for `=`, false for `:=`
     pub var1_idx: u32           // NO_NODE if no variable
     pub var2_idx: u32           // NO_NODE if <= 1 variable
@@ -56,7 +56,7 @@ pub struct Pipe {
 }
 
 @derive(Copy, Eq, Show)
-pub enum NodeKind {
+priv enum NodeKind {
     Text { str_idx: u32 }
     Action { pipe_idx: u32 }
     If { pipe_idx: u32, then_start: u32, then_len: u32, else_start: u32, else_len: u32 }
@@ -68,20 +68,20 @@ pub enum NodeKind {
 }
 
 @derive(Copy, Eq, Show)
-pub struct Node {
+priv struct Node {
     pub kind: NodeKind
     pub line: u32
     pub col: u32
 }
 
-pub struct ParsedTemplate {
+priv struct ParsedTemplate {
     pub name: str
     pub root_start: u32
     pub root_len: u32
 }
 
 /// Arena holding all parsed templates added to a `Templates` builder before `seal()`.
-pub struct ParsedArena {
+priv struct ParsedArena {
     pub templates: Vec<ParsedTemplate>
     pub by_name: Map<str, u32>
     pub nodes: Vec<Node>
@@ -93,7 +93,7 @@ pub struct ParsedArena {
     pub field_segs: Vec<u32>    // indices into `strings` for chained field access
 }
 
-pub fn ParsedArena.new() -> ParsedArena {
+priv fn new_parsed_arena() -> ParsedArena {
     ParsedArena {
         templates: [],
         by_name: Map.new(),
@@ -577,7 +577,7 @@ priv fn register_parsed_template(mut arena: ParsedArena, name: str, root_start: 
 }
 
 /// Parse `text` as template `name` (plus any `{{define}}` / `{{block}}` sub-templates) into `arena`.
-pub fn parse_into_arena(mut arena: ParsedArena, name: str, text: str) fails { Error } {
+priv fn parse_into_arena(mut arena: ParsedArena, name: str, text: str) fails { Error } {
     let toks = lex_template(name, text)?
     let est_nodes: u64 = std.num.max(toks.len() / 2u64, 8u64)
     arena.nodes.reserve(est_nodes)

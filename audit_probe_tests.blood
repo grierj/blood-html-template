@@ -1,4 +1,4 @@
-namespace html.template
+namespace html_template
 
 priv fn audit_reject(src: str) -> bool {
     match (try compile(src)) {

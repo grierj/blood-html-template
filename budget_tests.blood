@@ -1,4 +1,4 @@
-namespace html.template
+namespace html_template
 
 // Checking only the length would miss a large allocation hidden by rollback.
 test "budget bounds output capacity for literals, escaped fields and composite values" {
@@ -74,19 +74,19 @@ test "budget AST rolls back output and counts nested iterations and calls" {
     out.push_str("pre")
     let eng = build_ast_engine("[{{.}}]")?
     let opts = RenderOptions { max_output_bytes: 7 }
-    let .Err(e) = try eng.render_into_with(Value.str("&&"), opts, mut out) else { assert(false); return }
+    let .Err(e) = try ast_render_into_with(eng, Value.str("&&"), opts, mut out) else { assert(false); return }
     assert(e.kind is .OutputTooLarge && out.cap() <= 10 && out.to_str()? == "pre")
     let loops = build_ast_engine("{{range .}}a{{range .}}b{{end}}{{end}}")?
     let rows = Value.list([Value.list([Value.int(1), Value.int(2)])])
-    let .Err(i) = try loops.render_into_with(rows, RenderOptions { max_loop_iterations: 2 }, mut out) else { assert(false); return }
+    let .Err(i) = try ast_render_into_with(loops, rows, RenderOptions { max_loop_iterations: 2 }, mut out) else { assert(false); return }
     assert(i.kind is .IterationLimit && out.to_str()? == "pre")
     let calls = build_ast_engine("{{define \"inner\"}}ok{{end}}a{{template \"inner\" .}}")?
-    let .Err(c) = try calls.render_into_with(.Null, RenderOptions { max_call_depth: 0 }, mut out) else { assert(false); return }
+    let .Err(c) = try ast_render_into_with(calls, .Null, RenderOptions { max_call_depth: 0 }, mut out) else { assert(false); return }
     assert(c.kind is .RecursionLimit && out.to_str()? == "pre")
     let strict = build_ast_engine("{{.absent}}")?
-    let .Err(v) = try strict.render_into_with(.Null, RenderOptions { strict_vars: true }, mut out) else { assert(false); return }
+    let .Err(v) = try ast_render_into_with(strict, .Null, RenderOptions { strict_vars: true }, mut out) else { assert(false); return }
     assert(v.kind is .UnknownVar)
-    eng.render_into_with(Value.str("&"), opts, mut out)?
+    ast_render_into_with(eng, Value.str("&"), opts, mut out)?
     assert(out.to_str()? == "pre[&amp;]")
 }
 
@@ -109,14 +109,14 @@ test "budget bounds scratch buffers for composed escapes and serialized collecti
 test "budget AST default depth and explicit map and printf limits" {
     let out = std.bytes.Bytes.new()
     let recursive = build_ast_engine("{{define \"loop\"}}x{{template \"loop\" .}}{{end}}{{template \"loop\" .}}")?
-    let .Err(depth) = try recursive.render_into(.Null, mut out) else { assert(false); return }
+    let .Err(depth) = try ast_render_into(recursive, .Null, mut out) else { assert(false); return }
     assert(depth.kind is .RecursionLimit && out.len() == 0)
     let loop_map = build_ast_engine("{{range .}}x{{end}}")?
     let data = Value.map([("one", Value.int(1))])
-    let .Err(iter) = try loop_map.render_into_with(data, RenderOptions { max_loop_iterations: 0 }, mut out) else { assert(false); return }
+    let .Err(iter) = try ast_render_into_with(loop_map, data, RenderOptions { max_loop_iterations: 0 }, mut out) else { assert(false); return }
     assert(iter.kind is .IterationLimit && out.len() == 0)
     let formatter = build_ast_engine("{{printf . 1}}")?
-    let .Err(width) = try formatter.render_into_with(Value.str("%9999d"), RenderOptions { max_output_bytes: 3 }, mut out) else { assert(false); return }
+    let .Err(width) = try ast_render_into_with(formatter, Value.str("%9999d"), RenderOptions { max_output_bytes: 3 }, mut out) else { assert(false); return }
     assert(width.kind is .OutputTooLarge && out.len() == 0)
 }
 
@@ -305,7 +305,7 @@ test "budget standalone pipelines and AST discard partial serialization" {
     let schemes: [str; 0] = []
     out.push_str("keep")
     let eng = build_ast_engine("<script>f({{.}})</script>")?
-    let .Err(e) = try eng.render_into(v, mut out) else { assert(false); return }
+    let .Err(e) = try ast_render_into(eng, v, mut out) else { assert(false); return }
     assert(e.kind is .RecursionLimit && out.to_str()? == "keep")
     let pipe = esc_pipe1(.JsValue)
     emit_value_with_pipeline(mut out, mut first, mut second, pipe, v, schemes)

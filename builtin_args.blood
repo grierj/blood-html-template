@@ -1,6 +1,6 @@
 /// Views used while evaluating one call. A builtin can inspect its inputs
 /// without copying the data reachable from every slot on the VM stack.
-namespace html.template
+namespace html_template
 
 @derive(Copy)
 priv enum BuiltinArg {

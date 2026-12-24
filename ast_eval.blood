@@ -4,9 +4,9 @@
 /// evaluation model (no bytecode lowering, no fused opcodes, no PathSlot, no PIC).
 ///
 /// Kept isolated for apples-to-apples A/B benchmarking against the bytecode VM.
-namespace html.template
+namespace html_template
 
-pub struct AstEngine {
+priv struct AstEngine {
     pub arena: ParsedArena
     pub spec: SpecializedSet
     pub func_map: Map<str, u16>
@@ -14,8 +14,8 @@ pub struct AstEngine {
     pub extra_schemes: Vec<str>
 }
 
-pub fn build_ast_engine(text: str) -> AstEngine fails { Error } {
-    let arena = ParsedArena.new()
+priv fn build_ast_engine(text: str) -> AstEngine fails { Error } {
+    let arena = new_parsed_arena()
     parse_into_arena(mut arena, "main", text)?
     let spec: SpecializedSet = analyze_and_specialize(arena)?
     AstEngine {
@@ -246,7 +246,7 @@ priv fn ast_exec_list(
 /// Race 4 A/B Baseline: Exact same borrowed-row bytecode loop as `exec_fast_list_rows_val`,
 /// EXCEPT using linear field scan instead of the per-PC Monomorphic Row PIC (`pic_hints`).
 /// The original benchmark entry point has no error return. Discard a failed render.
-pub fn render_table_no_pic_into(s: Sealed, data: Value, mut scratch: RenderScratch, mut out: std.bytes.Bytes) {
+priv fn render_table_no_pic_into(s: Sealed, data: Value, mut scratch: RenderScratch, mut out: std.bytes.Bytes) {
     render_table_no_pic_into_with(s, data, RenderOptions.default(), mut scratch, mut out) ?? ()
 }
 
@@ -343,12 +343,12 @@ priv fn render_table_no_pic_into_with(s: Sealed, data: Value, options: RenderOpt
     }
 }
 
-pub fn AstEngine.render_into(eng: AstEngine, data: Value, mut out: std.bytes.Bytes) fails { Error } {
-    eng.render_into_with(data, RenderOptions.default(), mut out)?
+priv fn ast_render_into(eng: AstEngine, data: Value, mut out: std.bytes.Bytes) fails { Error } {
+    ast_render_into_with(eng, data, RenderOptions.default(), mut out)?
 }
 
 /// Render the benchmark AST with the same per-call budgets as Sealed.
-pub fn AstEngine.render_into_with(eng: AstEngine, data: Value, options: RenderOptions, mut out: std.bytes.Bytes) fails { Error } {
+priv fn ast_render_into_with(eng: AstEngine, data: Value, options: RenderOptions, mut out: std.bytes.Bytes) fails { Error } {
     let mark = out.len()
     errdefer out.truncate(mark)
     let sid: u32 = eng.spec.entry_by_name.lookup("main") ?? 0u32

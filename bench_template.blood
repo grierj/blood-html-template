@@ -1,9 +1,9 @@
-/// A/B Performance Races (`blood bench`) for `html.template`:
+/// A/B Performance Races (`blood bench`) for `html_template`:
 /// - Race 1: Compiled Bytecode VM (PathSlot + PIC + coalesced slab + fused opcodes) vs Flat Arena AST Walker
 /// - Race 2: SIMD Escapers (`find_stop_nibble` u8x32 vs `u8x16` vs scalar for HTML; `u8x16` vs `u8x32` vs scalar for JS)
 /// - Race 3: Steady-state `render_into_with_scratch` (0 allocs) vs `render()` (fresh buffers) vs `render_json_into_with_scratch` (0 allocs)
 /// - Race 4: Monomorphic Row PIC (warm vs cold/disabled) on 200-row x 10-column SSR table
-namespace html.template
+namespace html_template
 
 priv fn make_table_template() -> str {
     "<!DOCTYPE html><html><head><title>{{.title}}</title></head><body><h1>{{.title}}</h1><table><thead><tr><th>ID</th><th>Name</th><th>Email</th><th>Role</th><th>Dept</th><th>Status</th><th>Region</th><th>Plan</th><th>Score</th><th>Link</th></tr></thead><tbody>{{range .rows}}<tr><td>{{.id}}</td><td>{{.name}}</td><td>{{.email}}</td><td>{{.role}}</td><td>{{.dept}}</td><td class=\"{{.status}}\">{{.status}}</td><td>{{.region}}</td><td>{{.plan}}</td><td>{{.score}}</td><td><a href=\"{{.url}}\">view</a></td></tr>{{end}}</tbody></table><script>window.__INIT__={{.meta}};</script></body></html>"
@@ -90,7 +90,7 @@ pub fn bench_race1_ast_table_200(mut b: std.perf.Bencher) -> u64 {
     let acc: u64 = 0u64
     while b.step() {
         out.clear()
-        match (try eng.render_into(data, mut out)) {
+        match (try ast_render_into(eng, data, mut out)) {
             .Ok(_) => { acc += out.len() },
             .Err(_) => (),
         }

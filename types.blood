@@ -1,7 +1,7 @@
-/// Core public types for `html.template`: context-sealed `Safe*` wrappers,
+/// Core public types for `html_template`: context-sealed `Safe*` wrappers,
 /// zero-clone `Value` data model (with native `std.json.Value` bridge),
 /// custom function descriptors, and structured compile/render `Error`.
-namespace html.template
+namespace html_template
 
 // ---------------------------------------------------------------------------
 // Trusted context wrappers (exact `http.SafeHtml` companion API for easy merge)
@@ -260,7 +260,7 @@ pub fn RenderOptions.default() -> RenderOptions {
 
 /// Custom template function pointer (resolved to a `u16` index at `seal()`).
 @derive(Copy)
-pub enum Func {
+priv enum Func {
     Pure { f: fn([Value]) -> Value }
     Fallible { f: fn([Value]) -> Result<Value, str> }
 }
@@ -270,7 +270,7 @@ pub enum Func {
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Eq, Show)
-pub enum EscStep {
+priv enum EscStep {
     None
     HtmlText
     HtmlAttr
@@ -291,7 +291,7 @@ pub enum EscStep {
 
 /// Up to 3 composed escaping passes per interpolated action (e.g., `[UrlFilter, CssText, HtmlAttr]`).
 @derive(Copy, Eq, Show)
-pub struct EscPipeline {
+priv struct EscPipeline {
     pub s0: EscStep = .None
     pub s1: EscStep = .None
     pub s2: EscStep = .None

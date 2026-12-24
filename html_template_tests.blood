@@ -1,7 +1,7 @@
 /// Comprehensive functional, security (Go `html/template` XSS corpus),
 /// JSON zero-copy, error-rollback, and `@budget(max_heap_allocs: 0)` test suite
-/// for `html.template`.
-namespace html.template
+/// for `html_template`.
+namespace html_template
 
 priv fn render_one(src: str, data: Value) -> str fails { Error } {
     let s = compile(src)?

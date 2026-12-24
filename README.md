@@ -16,8 +16,8 @@ A pure-Blood (`caps: []`, zero external dependencies), context-aware HTML templa
 ```blood
 namespace app
 
-pub fn render_page() -> str fails { html.template.Error } {
-    let t = html.template.Templates.new()
+pub fn render_page() -> str fails { html_template.Error } {
+    let t = html_template.Templates.new()
     t.add("layout", """
         <!DOCTYPE html>
         <html>
@@ -31,20 +31,20 @@ pub fn render_page() -> str fails { html.template.Error } {
     """)?
     let sealed = t.seal()?
 
-    let data = html.template.Value.map([
-        ("Title", html.template.Value.str("Hello <Blood> & Friends")),
-        ("Links", html.template.Value.list([
-            html.template.Value.map([
-                ("URL", html.template.Value.str("https://example.com/?a=1&b=2")),
-                ("Label", html.template.Value.str("Safe Link")),
+    let data = html_template.Value.map([
+        ("Title", html_template.Value.str("Hello <Blood> & Friends")),
+        ("Links", html_template.Value.list([
+            html_template.Value.map([
+                ("URL", html_template.Value.str("https://example.com/?a=1&b=2")),
+                ("Label", html_template.Value.str("Safe Link")),
             ]),
-            html.template.Value.map([
-                ("URL", html.template.Value.str("javascript:alert(1)")),
-                ("Label", html.template.Value.str("Blocked Link")),
+            html_template.Value.map([
+                ("URL", html_template.Value.str("javascript:alert(1)")),
+                ("Label", html_template.Value.str("Blocked Link")),
             ]),
         ])),
-        ("Meta", html.template.Value.map([
-            ("tag", html.template.Value.str("</script>")),
+        ("Meta", html_template.Value.map([
+            ("tag", html_template.Value.str("</script>")),
         ])),
     ])
 
@@ -62,17 +62,17 @@ pub struct UserCard {
     pub profile_url: str
 }
 
-let s = html.template.compile("<a href=\"{{.profile_url}}\">{{.name}} ({{.score}})</a>")?
+let s = html_template.compile("<a href=\"{{.profile_url}}\">{{.name}} ({{.score}})</a>")?
 let card = UserCard { name: "Grace", score: 99, profile_url: "https://example.com" }
 let html = s.render_struct("main", card)?
 
 // Or mix @derive(std.Json) structs with trusted Safe* wrappers via Value.builder():
-let b = html.template.Value.builder()
-b.set_html("badge", html.template.SafeHtml.raw_trusted("<b>PRO</b>"))
+let b = html_template.Value.builder()
+b.set_html("badge", html_template.SafeHtml.raw_trusted("<b>PRO</b>"))
 b.set_json("user", card)?
 b.set_int("count", 7)
-let opts = html.template.RenderOptions { max_output_bytes: 65_536, max_loop_iterations: 10_000, strict_vars: true }
-let profile = html.template.compile("{{.badge}} {{.user.name}} ({{.count}})")?
+let opts = html_template.RenderOptions { max_output_bytes: 65_536, max_loop_iterations: 10_000, strict_vars: true }
+let profile = html_template.compile("{{.badge}} {{.user.name}} ({{.count}})")?
 let out = profile.render_with("main", b.finish(), opts)?
 ```
 
@@ -88,14 +88,14 @@ let out = profile.render_with("main", b.finish(), opts)?
 - Use trusted template source. Pass external data as ordinary values. Only construct a `Safe*` wrapper when the content is already safe for that specific context.
 - Put a whole untrusted URL in one action (`href="{{.URL}}"`), or append actions after an established path, query, or trusted scheme. An action that could form part of a URL scheme is rejected at `seal()`.
 - The analyzer rejects actions in `<meta content="…">` even for descriptions and social previews. The supported exception is a refresh URL with `http-equiv="refresh"` first and a literal `url=` prefix, as in `<meta http-equiv="refresh" content="0;url={{.URL}}">`.
-- The benchmark `AstEngine.render_into` uses the default output, iteration, and template call limits. Pass explicit options with `engine.render_into_with(data, options, mut out)`. Prefer `Sealed` for application rendering because the AST walker clones input values.
+- The internal benchmark AST walker (`ast_eval.blood`) uses the same default output, iteration, and template call limits. Use `Sealed` for application rendering because the AST walker clones input values.
 
 ### Zero-Copy `std.json.Value` & Zero-Allocation `RenderScratch`
 
 ```blood
-let sealed = html.template.compile("<ul>{{range .items}}<li>{{.name}}</li>{{end}}</ul>")?
+let sealed = html_template.compile("<ul>{{range .items}}<li>{{.name}}</li>{{end}}</ul>")?
 let json_val = std.json.decode<std.json.Value>("{\"items\":[{\"name\":\"A & B\"}]}")?
-let scratch = html.template.RenderScratch.new()
+let scratch = html_template.RenderScratch.new()
 let out = std.bytes.Bytes.with_capacity(4096)
 
 // The first render sizes the buffers. Clear the output before reusing it for a new page.

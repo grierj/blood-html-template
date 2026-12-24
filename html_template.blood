@@ -1,4 +1,4 @@
-/// Public API facade for `html.template`: Go `html/template`-style, context-aware
+/// Public API facade for `html_template`: Go `html/template`-style, context-aware
 /// HTML templating engine for Blood (`caps: []`, zero external dependencies).
 ///
 /// Designed for drop-in upstream integration with `anomalyco/blood#517` + `#2562`:
@@ -8,7 +8,7 @@
 /// - `Sealed.render_into_with_scratch(name, data, mut scratch, mut out)` (reusable buffers)
 /// - `Sealed.render_json(name, json)` / `render_json_into` / `render_json_into_with_scratch` (zero-copy `std.json.Value`)
 /// - Standalone escapers (`html_text`, `html_attr`, `url_filter`, `url_query`, `js_text`, `js_value`, `css_text`, `css_value`).
-namespace html.template
+namespace html_template
 
 // ---------------------------------------------------------------------------
 // Builder (`Templates`)
@@ -23,7 +23,7 @@ pub struct Templates {
 
 pub fn Templates.new() -> Templates {
     Templates {
-        arena: ParsedArena.new(),
+        arena: new_parsed_arena(),
         func_names: [],
         funcs: [],
         extra_schemes: [],

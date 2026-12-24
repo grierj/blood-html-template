@@ -1,6 +1,6 @@
 /// Bounded output for both renderers. Limits are absolute buffer lengths so
 /// existing caller bytes are never counted against the new render.
-namespace html.template
+namespace html_template
 
 // Keep the hot write path free of allocated diagnostics. Translate this
 // marker to a public Error at the renderer boundary.

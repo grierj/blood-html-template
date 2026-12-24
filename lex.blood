@@ -1,9 +1,9 @@
 /// Lexer for Go `html/template` syntax (`{{ ... }}`, `{{- ... -}}`, `{{/* ... */}}`,
 /// pipelines, variables `$x`, dot chains `.A.B`, strings, raw strings, numbers, keywords).
-namespace html.template
+namespace html_template
 
 @derive(Copy, Eq, Show)
-pub enum TokKind {
+priv enum TokKind {
     Text
     LeftDelim
     RightDelim
@@ -36,7 +36,7 @@ pub enum TokKind {
     Eof
 }
 
-pub struct Token {
+priv struct Token {
     pub kind: TokKind
     pub text: str
     pub int_val: i64
@@ -106,7 +106,7 @@ priv fn make_tok(kind: TokKind, move text: str, line: u32, col: u32, start: u64,
 }
 
 /// Lex `src` (named `tmpl_name`) into a flat stream of `Token`s ending with `TokKind.Eof`.
-pub fn lex_template(tmpl_name: str, src: str) -> Vec<Token> fails { Error } {
+priv fn lex_template(tmpl_name: str, src: str) -> Vec<Token> fails { Error } {
     let sb: [u8] = src
     let n: u64 = sb.len()
     let toks: Vec<Token> = Vec.with_capacity<Token>(64u64)

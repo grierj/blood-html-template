@@ -8,17 +8,17 @@
 /// - Reusable `RenderScratch` achieves 0 heap allocations in steady-state `render_into`
 /// - Full Go `html/template` builtin library (`and`, `or`, `not`, `len`, `index`, `slice`,
 ///   `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `print`, `printf`, `println`, `html`, `js`, `urlquery`).
-namespace html.template
+namespace html_template
 
-pub const MAX_CALL_DEPTH: u64 = 64u64
-pub const NO_TEMP: u32 = 0xFFFF_FFFFu32
+priv const MAX_CALL_DEPTH: u64 = 64u64
+priv const NO_TEMP: u32 = 0xFFFF_FFFFu32
 
 // ---------------------------------------------------------------------------
 // `@derive(Copy)` Path-Index Slot Representation
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Eq)
-pub struct PathSlot {
+priv struct PathSlot {
     pub temp_idx: u32     // NO_TEMP -> root Value/Json; else index into scratch.temps
     pub depth: u8
     pub p0: u32
@@ -71,7 +71,7 @@ priv fn path_push(p: PathSlot, mut spill: Vec<u32>, child_idx: u32) -> PathSlot 
 }
 
 @derive(Copy)
-pub enum Slot {
+priv enum Slot {
     Null
     Bool { value: bool }
     Int { value: i64 }
@@ -352,7 +352,7 @@ priv fn is_truthy_json(v: std.json.Value) -> bool {
     }
 }
 
-pub fn is_truthy_val(v: Value) -> bool {
+priv fn is_truthy_val(v: Value) -> bool {
     match v {
         .Null => false,
         .Bool { value } => value,
@@ -571,7 +571,7 @@ priv fn slot_truthy(
 // Builtin Implementations (Go `html/template` standard library)
 // ---------------------------------------------------------------------------
 
-pub fn value_to_plain_str(v: Value) -> str {
+priv fn value_to_plain_str(v: Value) -> str {
     match v {
         .Null => "",
         .Bool { value } => if value { "true" } else { "false" },
@@ -869,7 +869,7 @@ priv fn slice_bound(args: [BuiltinArg], i: u64, fallback: u64) -> u64 {
     }
 }
 
-pub fn eval_builtin_values(id: BuiltinId, args: [Value], tmpl_name: str) -> Value fails { Error } {
+priv fn eval_builtin_values(id: BuiltinId, args: [Value], tmpl_name: str) -> Value fails { Error } {
     eval_builtin_with_limit(id, args, tmpl_name, RenderOptions.default())?
 }
 
@@ -1958,7 +1958,7 @@ priv fn vm_call_user_func(
 /// Execute compiled template `entry_tmpl_id` into `out` using reusable `scratch`.
 /// Supports either a `Value` root (`is_json == false`) or a `std.json.Value` root (`is_json == true`)
 /// with borrowed field traversal. General function calls materialize their arguments.
-pub fn exec_vm(
+priv fn exec_vm(
     sealed: Sealed,
     entry_tmpl_id: u32,
     is_json: bool,
