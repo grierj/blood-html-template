@@ -960,7 +960,7 @@ priv fn append_js_regexp(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails {
         if b < 32u8 || b == 127u8 || b == '<' || b == '>' || b == '&' || b == '"' || b == '\'' || b == '`' {
             append_js_u4(mut out, limit, b)?
         } else if b == '/' || b == '\\' || b == '.' || b == '*' || b == '+' || b == '?'
-            || b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}'
+            || b == '[' || b == ']' || b == '{' || b == '}'
             || b == '^' || b == '$' || b == '|' || b == '-' {
             append_byte(mut out, limit, '\\')?
             append_byte(mut out, limit, b)?

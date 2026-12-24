@@ -102,6 +102,9 @@ pub struct Context {
     pub url_has_prefix: bool = false
     pub url_after_action: bool = false
     pub js_ctx: JsCtx = .Regexp
+    pub js_paren_depth: u32 = 0
+    pub js_control_paren_depth: u32 = 0
+    pub js_control_pending: bool = false
     pub attr: AttrKind = .None
     pub elem: ElemKind = .None
     pub attr_nonempty: bool = false
@@ -272,6 +275,15 @@ priv fn is_js_regexp_keyword(buf: [u8], s: u64, e: u64) -> bool {
         || eq_ci(buf, s, e, "of")
 }
 
+priv fn is_js_control_keyword(buf: [u8], s: u64, e: u64) -> bool {
+    eq_ci(buf, s, e, "if")
+        || eq_ci(buf, s, e, "while")
+        || eq_ci(buf, s, e, "for")
+        || eq_ci(buf, s, e, "switch")
+        || eq_ci(buf, s, e, "catch")
+        || eq_ci(buf, s, e, "with")
+}
+
 priv fn is_close_tag_at(buf: [u8], pos: u64, tag: str) -> bool {
     let n: u64 = tag.len()
     if pos + 2u64 + n > buf.len() { return false }
@@ -306,6 +318,9 @@ priv fn enter_attr_value_state(mut ctx: Context) {
     ctx.js_in_charclass = false
     ctx.js_tmpl_has_dollar = false
     ctx.js_tmpl_expr_open = false
+    ctx.js_paren_depth = 0u32
+    ctx.js_control_paren_depth = 0u32
+    ctx.js_control_pending = false
     match ctx.attr {
         .Url => {
             ctx.state = .Url
@@ -337,6 +352,9 @@ priv fn leave_attr_to_tag(mut ctx: Context, ended_by_gt: bool) {
     ctx.js_in_charclass = false
     ctx.js_tmpl_has_dollar = false
     ctx.js_tmpl_expr_open = false
+    ctx.js_paren_depth = 0u32
+    ctx.js_control_paren_depth = 0u32
+    ctx.js_control_pending = false
     if ended_by_gt {
         enter_after_tag_close(mut ctx)
     } else {
@@ -355,6 +373,9 @@ priv fn enter_after_tag_close(mut ctx: Context) {
     ctx.js_in_charclass = false
     ctx.js_tmpl_has_dollar = false
     ctx.js_tmpl_expr_open = false
+    ctx.js_paren_depth = 0u32
+    ctx.js_control_paren_depth = 0u32
+    ctx.js_control_pending = false
     ctx.meta_is_refresh = false
     ctx.meta_is_content_type = false
     ctx.is_end_tag = false
@@ -846,10 +867,16 @@ priv fn transition_static_text(
                         out_lit.push(sb[i])
                         i += 1u64
                     }
-                    if is_js_regexp_keyword(sb, start, i) {
+                    if is_js_control_keyword(sb, start, i) {
+                        ctx.js_control_pending = true
                         ctx.js_ctx = .Regexp
                     } else {
-                        ctx.js_ctx = .DivOp
+                        ctx.js_control_pending = false
+                        if is_js_regexp_keyword(sb, start, i) {
+                            ctx.js_ctx = .Regexp
+                        } else {
+                            ctx.js_ctx = .DivOp
+                        }
                     }
                 } else if b >= '0' && b <= '9' {
                     while i < n && ((sb[i] >= '0' && sb[i] <= '9') || sb[i] == '.' || is_ascii_alpha(sb[i])) {
@@ -860,9 +887,34 @@ priv fn transition_static_text(
                 } else if is_html_space(b) {
                     out_lit.push(b)
                     i += 1u64
-                } else if b == ')' || b == ']' {
+                } else if b == '(' {
+                    out_lit.push(b)
+                    ctx.js_paren_depth += 1u32
+                    if ctx.js_control_pending {
+                        ctx.js_control_paren_depth = ctx.js_paren_depth
+                    }
+                    ctx.js_control_pending = false
+                    ctx.js_ctx = .Regexp
+                    i += 1u64
+                } else if b == ')' {
+                    out_lit.push(b)
+                    if ctx.js_control_paren_depth == ctx.js_paren_depth
+                        && ctx.js_control_paren_depth > 0u32
+                    {
+                        ctx.js_control_paren_depth = 0u32
+                        ctx.js_ctx = .Regexp
+                    } else {
+                        ctx.js_ctx = .DivOp
+                    }
+                    if ctx.js_paren_depth > 0u32 {
+                        ctx.js_paren_depth -= 1u32
+                    }
+                    ctx.js_control_pending = false
+                    i += 1u64
+                } else if b == ']' {
                     out_lit.push(b)
                     ctx.js_ctx = .DivOp
+                    ctx.js_control_pending = false
                     i += 1u64
                 } else if (b == '+' || b == '-') && i + 1u64 < n && sb[i + 1u64] == b {
                     // `++` / `--` could be postfix or prefix
@@ -1308,6 +1360,9 @@ priv fn join_contexts(a: Context, b: Context, tmpl_name: str, line: u32, col: u3
     if a.delim != b.delim || a.elem != b.elem
         || a.js_in_charclass != b.js_in_charclass
         || a.js_tmpl_expr_open != b.js_tmpl_expr_open
+        || a.js_paren_depth != b.js_paren_depth
+        || a.js_control_paren_depth != b.js_control_paren_depth
+        || a.js_control_pending != b.js_control_pending
         || a.meta_is_refresh != b.meta_is_refresh
         || a.meta_is_content_type != b.meta_is_content_type
         || a.script_is_disallowed != b.script_is_disallowed
@@ -1333,6 +1388,9 @@ priv fn join_contexts(a: Context, b: Context, tmpl_name: str, line: u32, col: u3
         url_has_prefix: a.url_has_prefix || b.url_has_prefix,
         url_after_action: a.url_after_action || b.url_after_action,
         js_ctx: jc,
+        js_paren_depth: a.js_paren_depth,
+        js_control_paren_depth: a.js_control_paren_depth,
+        js_control_pending: a.js_control_pending,
         attr: joined_attr,
         elem: a.elem,
         attr_nonempty: a.attr_nonempty && b.attr_nonempty,
