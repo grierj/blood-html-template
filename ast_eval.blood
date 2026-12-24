@@ -113,7 +113,7 @@ priv fn ast_eval_arg(eng: AstEngine, mut st: AstState, dot: Value, arg: Arg) -> 
             let fname: str = eng.arena.strings[str_idx.to_u64()].clone()
             let empty: [Value; 0] = []
             match resolve_builtin(fname) {
-                .Some(id) => eval_builtin_with_limit(id, empty, "main", st.options.max_output_bytes)?,
+                .Some(id) => eval_builtin_with_limit(id, empty, "main", st.options)?,
                 .None => .Null,
             }
         },
@@ -138,7 +138,7 @@ priv fn ast_eval_pipe(eng: AstEngine, mut st: AstState, dot: Value, pipe_idx: u3
             }
             if ci > 0u16 { args.push(cur.clone()) }
             cur = match resolve_builtin(fname) {
-                .Some(id) => eval_builtin_with_limit(id, args.view_of(), "main", st.options.max_output_bytes)?,
+                .Some(id) => eval_builtin_with_limit(id, args.view_of(), "main", st.options)?,
                 .None => .Null,
             }
         } else {
@@ -155,7 +155,7 @@ priv fn ast_exec_list(
     list_start: u32,
     list_len: u32,
     mut out: std.bytes.Bytes,
-) fails { Error, OutputFull } {
+) fails { Error, RenderLimit } {
     let mark = st.vars.len()
     defer st.vars.truncate(mark)
     let lit = eng.spec.lit_bytes.view_of()
@@ -250,7 +250,7 @@ pub fn render_table_no_pic_into(s: Sealed, data: Value, mut scratch: RenderScrat
     render_table_no_pic_into_with(s, data, RenderOptions.default(), mut scratch, mut out) ?? ()
 }
 
-priv fn render_table_no_pic_into_with(s: Sealed, data: Value, options: RenderOptions, mut scratch: RenderScratch, mut out: std.bytes.Bytes) fails { Error, OutputFull } {
+priv fn render_table_no_pic_into_with(s: Sealed, data: Value, options: RenderOptions, mut scratch: RenderScratch, mut out: std.bytes.Bytes) fails { Error, RenderLimit } {
     let mark = out.len()
     errdefer out.truncate(mark)
     let limit = output_end(mark, options.max_output_bytes)
@@ -354,7 +354,8 @@ pub fn AstEngine.render_into_with(eng: AstEngine, data: Value, options: RenderOp
     let rs: u32 = eng.spec.templates[sid.to_u64()].root_start
     let rl: u32 = eng.spec.templates[sid.to_u64()].root_len
     ast_exec_list(eng, mut st, data, rs, rl, mut out) catch {
-        OutputFull {} => fail output_error("main"),
+        RenderLimit.OutputBytes => fail output_error("main"),
+        RenderLimit.DataDepth => fail data_depth_error("main"),
         _ => ?,
     }
 }

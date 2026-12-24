@@ -119,3 +119,222 @@ test "budget AST default depth and explicit map and printf limits" {
     let .Err(width) = try formatter.render_into_with(Value.str("%9999d"), RenderOptions { max_output_bytes: 3 }, mut out) else { assert(false); return }
     assert(width.kind is .OutputTooLarge && out.len() == 0)
 }
+
+priv fn nested_lists(depth: u64) -> Value {
+    let v: Value = .Null
+    for _ in 0..depth { v = Value.list([move v]) }
+    v
+}
+
+priv fn nested_json(depth: u64) -> std.json.Value {
+    let v: std.json.Value = .Null
+    for _ in 0..depth {
+        let items = std.buf.new<std.json.Value>()
+        items.push(move v)
+        v = .List { items }
+    }
+    v
+}
+
+test "budget serialization depth counts containers across Value and JSON" {
+    let s = compile("{{.}}")?
+    let exact = RenderOptions { max_call_depth: 0, max_output_bytes: MAX_DATA_DEPTH * 2 + 4 }
+    let v = nested_lists(MAX_DATA_DEPTH)
+    let j = nested_json(MAX_DATA_DEPTH)
+    let expected = s.render_with("main", v, exact)?.into_str()
+    assert(expected.len() == exact.max_output_bytes)
+    assert(s.render_json_with("main", j, exact)?.into_str() == expected)
+
+    // The bridge must continue counting at the enclosing map's depth.
+    let mixed = Value.map([("key", Value.json(move j))])
+    let .Err(e) = try s.render("main", mixed) else { assert(false); return }
+    assert(e.kind is .RecursionLimit && e.template == "main")
+    assert(js_value(mixed) == "null")
+    let keys = std.buf.new<str>()
+    keys.push("k")
+    let values = std.buf.new<std.json.Value>()
+    values.push(nested_json(MAX_DATA_DEPTH))
+    let object: std.json.Value = .Object { keys, values }
+    let .Err(jerr) = try s.render_json("main", object) else { assert(false); return }
+    assert(jerr.kind is .RecursionLimit)
+}
+
+test "budget deep serialization rolls back script, composed, HTML and builtin output" {
+    let v = nested_lists(1024)
+    let j = nested_json(1024)
+    let out = std.bytes.Bytes.new()
+    out.push_str("keep")
+    let scratch = RenderScratch.new()
+    let opts = RenderOptions { max_call_depth: std.u64.MAX }
+    for src in ["<script>x={{.}}</script>", "<button onclick=\"f({{.}})\">", "a{{.}}", "a{{print .}}"] {
+        let s = compile(src)?
+        let .Err(e) = try s.render_into_with("main", v, opts, mut scratch, mut out) else { assert(false); return }
+        assert(e.kind is .RecursionLimit && out.to_str()? == "keep")
+        let .Err(je) = try s.render_json_into_with("main", j, opts, mut scratch, mut out) else { assert(false); return }
+        assert(je.kind is .RecursionLimit && out.to_str()? == "keep")
+    }
+    escape_js_json_into(mut out, j)
+    assert(out.to_str()? == "keepnull")
+    let s = compile("{{.}}")?
+    s.render_into_with("main", Value.int(7), opts, mut scratch, mut out)?
+    assert(out.to_str()? == "keepnull7")
+}
+
+// A single clone of the collection fixtures would allocate at least 128
+// child buffers. Count allocations inside the render, including on failure.
+@budget(max_heap_allocs: 32)
+priv fn render_small_builtin(s: Sealed, data: Value, json: std.json.Value, is_json: bool, opts: RenderOptions, mut scratch: RenderScratch, mut out: std.bytes.Bytes) fails { Error } {
+    if is_json {
+        s.render_json_into_with("main", json, opts, mut scratch, mut out)?
+    } else {
+        s.render_into_with("main", data, opts, mut scratch, mut out)?
+    }
+}
+
+priv fn check_builtin_memory(src: str, data: Value, json: std.json.Value, expected: Result<str, ErrorKind>) fails { Error, std.Malformed } {
+    let s = compile(src)?
+    let opts = RenderOptions { max_output_bytes: 8, max_loop_iterations: 2 }
+    let scratch = RenderScratch.new()
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_str("keep")
+    for is_json in [false, true] {
+        out.truncate(4)
+        let result = try render_small_builtin(s, data, json, is_json, opts, mut scratch, mut out)
+        match expected {
+            .Err(kind) => {
+                let .Err(e) = result else { assert(false); return }
+                assert(e.kind == kind && out.to_str()? == "keep")
+            },
+            .Ok(text) => assert(result.is_ok() && out.to_str()? == "keep$text"),
+        }
+    }
+}
+
+test "budget builtin views avoid whole input clones before output checks" {
+    let large: str = ""
+    for _ in 0..2048 { large.push("0123456789abcdef") }
+    let items: Vec<Value> = [Value.str("x"), Value.str(large.clone())]
+    let extra: str = ""
+    for _ in 0..128 {
+        items.push(Value.list([Value.int(1)]))
+        extra.push(",[1]")
+    }
+    let data = Value.map([("items", Value.list(move items)), ("text", Value.str(large.clone()))])
+    let j = std.json.decode<std.json.Value>("{\"items\":[\"x\",\"$large\"$extra],\"text\":\"$large\"}")?
+    for src in ["{{len (slice .text)}}", "{{len (index .items 1)}}", "{{print .}}", "{{println .items}}", "{{printf \"%s\" .}}", "{{html .}}", "{{js .}}", "{{urlquery .}}", "{{index . .items}}"] {
+        check_builtin_memory(src, data, j, .Err(.OutputTooLarge))?
+    }
+    check_builtin_memory("{{len (index . \"items\")}}", data, j, .Err(.IterationLimit))?
+    check_builtin_memory("{{slice .text 1 3}}", data, j, .Ok("12"))?
+    check_builtin_memory("{{index . \"items\" 0}}", data, j, .Ok("x"))?
+    check_builtin_memory("{{eq . .}}", data, j, .Ok("false"))?
+    check_builtin_memory("{{eq .text .text}}", data, j, .Ok("true"))?
+    check_builtin_memory("{{printf \"ok\" .}}", data, j, .Ok("ok"))?
+}
+
+test "budget slice checks only selected items, including nested payloads" {
+    let s = compile("{{len (slice .)}}")?
+    let opts = RenderOptions { max_output_bytes: 4, max_loop_iterations: 2 }
+    let many: Vec<Value> = []
+    for i in 0..128 { many.push(Value.list([Value.uint(i)])) }
+    let data = Value.list(move many)
+    let scratch = RenderScratch.new()
+    let out = std.bytes.Bytes.new()
+    out.push_str("prefix")
+    let .Err(e) = try render_small_builtin(s, data, .Null, false, opts, mut scratch, mut out) else { assert(false); return }
+    assert(e.kind is .IterationLimit && out.to_str()? == "prefix")
+    let small = compile("{{len (slice . 1 2)}}")?
+    render_small_builtin(small, data, .Null, false, opts, mut scratch, mut out)?
+    assert(out.to_str()? == "prefix1")
+    let zero = RenderOptions { max_output_bytes: 0, max_loop_iterations: 0 }
+    let empty = compile("{{$$x := slice . 0 0}}")?
+    assert(empty.render_with("main", data, zero)?.into_str() == "")
+    assert(empty.render_with("main", Value.str("abc"), zero)?.into_str() == "")
+
+    assert(s.render_with("main", Value.str("abcd"), opts)?.into_str() == "4")
+    assert(s.render_with("main", Value.list([Value.str("ab"), Value.str("cd")]), opts)?.into_str() == "2")
+    let exact = Value.list([Value.map([("k", Value.str("abc"))])])
+    assert(s.render_with("main", exact, opts)?.into_str() == "1")
+    let wide = Value.list([Value.list([Value.int(1), Value.int(2)])])
+    let .Err(i) = try s.render_with("main", wide, opts) else { assert(false); return }
+    assert(i.kind is .IterationLimit)
+    let mixed = Value.list([Value.json(std.json.decode<std.json.Value>("{\"k\":\"abcd\"}")?)])
+    let .Err(bytes) = try s.render_with("main", mixed, opts) else { assert(false); return }
+    assert(bytes.kind is .OutputTooLarge)
+    let .Err(deep) = try s.render("main", nested_lists(MAX_DATA_DEPTH + 1)) else { assert(false); return }
+    assert(deep.kind is .RecursionLimit)
+}
+
+priv fn count_args(args: [Value]) -> Value {
+    Value.uint(args.len())
+}
+
+priv fn make_list(args: [Value]) -> Result<Value, str> {
+    .Ok(Value.list([Value.uint(args.len()), Value.int(2)]))
+}
+
+test "budget includes VM copies for custom calls and range key variables" {
+    let t = Templates.new()
+    t.add_fn("count", count_args)
+    t.add_try_fn("makeList", make_list)
+    t.add("main", "{{count . .}}")?
+    t.add("result", "{{len (makeList .)}}")?
+    let s = t.seal()?
+    let opts = RenderOptions { max_output_bytes: 4, max_loop_iterations: 1 }
+    assert(s.render_with("main", Value.str("ab"), opts)?.into_str() == "2")
+    let .Err(bytes) = try s.render_with("main", Value.str("abc"), opts) else { assert(false); return }
+    assert(bytes.kind is .OutputTooLarge)
+    let j = std.json.decode<std.json.Value>("[1]")?
+    let .Err(items) = try s.render_json_with("main", j, opts) else { assert(false); return }
+    assert(items.kind is .IterationLimit)
+    let .Err(result) = try s.render_with("result", .Null, opts) else { assert(false); return }
+    assert(result.kind is .IterationLimit)
+
+    let keys = "{{range $$k, $$v := .}}{{len $$k}}{{end}}"
+    let data = Value.map([("a", .Null), ("long key here", .Null)])
+    let json = std.json.decode<std.json.Value>("{\"a\":null,\"long key here\":null}")?
+    check_builtin_memory(keys, data, json, .Err(.OutputTooLarge))?
+}
+
+test "budget standalone pipelines and AST discard partial serialization" {
+    let v = nested_lists(MAX_DATA_DEPTH + 1)
+    let j = nested_json(MAX_DATA_DEPTH + 1)
+    let out = std.bytes.Bytes.new()
+    let first = std.bytes.Bytes.new()
+    let second = std.bytes.Bytes.new()
+    let schemes: [str; 0] = []
+    out.push_str("keep")
+    let eng = build_ast_engine("<script>f({{.}})</script>")?
+    let .Err(e) = try eng.render_into(v, mut out) else { assert(false); return }
+    assert(e.kind is .RecursionLimit && out.to_str()? == "keep")
+    let pipe = esc_pipe1(.JsValue)
+    emit_value_with_pipeline(mut out, mut first, mut second, pipe, v, schemes)
+    emit_json_with_pipeline(mut out, mut first, mut second, pipe, j, schemes)
+    assert(out.to_str()? == "keepnullnull")
+}
+
+test "budget comparison borrows strings and collections after scratch warmup" {
+    let s = compile("{{eq .text .text}}/{{ne .items .items}}")?
+    let text = "a string long enough for a separate allocation"
+    let data = Value.map([("text", Value.str(text.clone())), ("items", Value.list([Value.str(text.clone())]))])
+    let json = std.json.decode<std.json.Value>("{\"text\":\"$text\",\"items\":[\"$text\"]}")?
+    let out = std.bytes.Bytes.with_capacity(32)
+    let scratch = RenderScratch.new()
+    s.render_into_with_scratch("main", data, mut scratch, mut out)?
+    assert(out.to_str()? == "true/true")
+    assert(render_zero_alloc_val(s, data, mut scratch, mut out) == 9)
+    assert(render_zero_alloc_json(s, json, mut scratch, mut out) == 9)
+    let many = compile("{{eq .text \"a\" \"b\" \"c\" .text}}")?
+    assert(many.render_json("main", json)?.into_str() == "true")
+}
+
+test "budget index key depth allows the boundary and rejects one more" {
+    let src: str = "{{index ."
+    for _ in 0..MAX_DATA_DEPTH { src.push(" 0") }
+    let s = compile("$src}}")?
+    let data = nested_lists(MAX_DATA_DEPTH)
+    assert(s.render("main", data)?.into_str() == "")
+    let deep = compile("$src 0}}")?
+    let .Err(e) = try deep.render("main", data) else { assert(false); return }
+    assert(e.kind is .RecursionLimit)
+}

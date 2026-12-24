@@ -221,7 +221,7 @@ priv fn emit_at_depth_json(
     mut sb2: std.bytes.Bytes,
     esc: EscPipeline,
     extra: [str],
-) fails { OutputFull } {
+) fails { RenderLimit } {
     if d == path.depth {
         emit_json(mut out, limit, mut sb, mut sb2, esc, cur, extra)?
         return
@@ -255,7 +255,7 @@ priv fn emit_at_depth_val(
     mut sb2: std.bytes.Bytes,
     esc: EscPipeline,
     extra: [str],
-) fails { OutputFull } {
+) fails { RenderLimit } {
     if d == path.depth {
         emit_value(mut out, limit, mut sb, mut sb2, esc, cur, extra)?
         return
@@ -456,74 +456,20 @@ priv fn slot_collection(
     }
 }
 
-priv fn map_key_at_depth_json(cur: std.json.Value, path: PathSlot, spill: [u32], d: u8, kidx: u64) -> str {
-    if d == path.depth {
-        return match cur {
-            .Object { keys, values: _ } => if kidx < keys.len() { keys.get(kidx).clone() } else { "" },
-            _ => "",
-        }
+// Map key variables become VM temporaries before a builtin can see them.
+priv fn range_key(container: BuiltinArg, i: u64, limit: u64) -> str fails { RenderLimit } {
+    match container {
+        .Typed { value } => if value is .Map { entries } && i < entries.len() {
+            if entries[i].0.len() > limit { fail .OutputBytes }
+            return entries[i].0.clone()
+        },
+        .Json { value } => if value is .Object { keys, .. } && i < keys.len() {
+            if keys.get(i).len() > limit { fail .OutputBytes }
+            return keys.get(i).clone()
+        },
+        _ => (),
     }
-    let idx: u64 = path_step(path, spill, d).to_u64()
-    match cur {
-        .List { items } => if idx < items.len() { map_key_at_depth_json(items.get(idx), path, spill, d + 1u8, kidx) } else { "" },
-        .Object { keys: _, values } => if idx < values.len() { map_key_at_depth_json(values.get(idx), path, spill, d + 1u8, kidx) } else { "" },
-        _ => "",
-    }
-}
-
-priv fn map_key_at_depth_val(cur: Value, path: PathSlot, spill: [u32], d: u8, kidx: u64) -> str {
-    if d == path.depth {
-        return match cur {
-            .Map { entries } => if kidx < entries.len() { entries[kidx].0.clone() } else { "" },
-            .Json { value } => map_key_at_depth_json(value, path, spill, d, kidx),
-            _ => "",
-        }
-    }
-    let idx: u64 = path_step(path, spill, d).to_u64()
-    match cur {
-        .List { items } => if idx < items.len() { map_key_at_depth_val(items[idx], path, spill, d + 1u8, kidx) } else { "" },
-        .Map { entries } => if idx < entries.len() { map_key_at_depth_val(entries[idx].1, path, spill, d + 1u8, kidx) } else { "" },
-        .Json { value } => map_key_at_depth_json(value, path, spill, d, kidx),
-        _ => "",
-    }
-}
-
-priv fn materialize_at_depth_json(cur: std.json.Value, path: PathSlot, spill: [u32], d: u8) -> Value {
-    if d == path.depth {
-        return match cur {
-            .Null => .Null,
-            .Bool { value } => .Bool { value },
-            .Str { value } => .Str { value: value.clone() },
-            .Number { value } => {
-                let signed: Option<i64> = try std.num.parse_i64(value.text)
-                if signed is .Some(n) { return .Int { value: n } }
-                let unsigned: Option<u64> = try std.num.parse_u64(value.text)
-                if unsigned is .Some(n) { return .Uint { value: n } }
-                match (try std.num.parse_f64(value.text)) {
-                    .Ok(fv) => .Float { value: fv },
-                    .Err(_) => .Str { value: value.text.clone() },
-                }
-            },
-            _ => .Json { value: cur.clone() },
-        }
-    }
-    let idx: u64 = path_step(path, spill, d).to_u64()
-    match cur {
-        .List { items } => if idx < items.len() { materialize_at_depth_json(items.get(idx), path, spill, d + 1u8) } else { .Null },
-        .Object { keys: _, values } => if idx < values.len() { materialize_at_depth_json(values.get(idx), path, spill, d + 1u8) } else { .Null },
-        _ => .Null,
-    }
-}
-
-priv fn materialize_at_depth_val(cur: Value, path: PathSlot, spill: [u32], d: u8) -> Value {
-    if d == path.depth { return cur.clone() }
-    let idx: u64 = path_step(path, spill, d).to_u64()
-    match cur {
-        .List { items } => if idx < items.len() { materialize_at_depth_val(items[idx], path, spill, d + 1u8) } else { .Null },
-        .Map { entries } => if idx < entries.len() { materialize_at_depth_val(entries[idx].1, path, spill, d + 1u8) } else { .Null },
-        .Json { value } => materialize_at_depth_json(value, path, spill, d),
-        _ => .Null,
-    }
+    ""
 }
 
 // ---------------------------------------------------------------------------
@@ -540,7 +486,7 @@ priv fn slot_emit(
     limit: u64,
     mut out: std.bytes.Bytes,
     esc: EscPipeline,
-) fails { OutputFull } {
+) fails { RenderLimit } {
     let extra = sealed.extra_schemes.view_of()
     match slot {
         .Null => emit_missing(mut out, limit, esc)?,
@@ -621,33 +567,6 @@ priv fn slot_truthy(
     }
 }
 
-priv fn slot_materialize(
-    slot: Slot,
-    sealed: Sealed,
-    is_json: bool,
-    root_val: Value,
-    root_json: std.json.Value,
-    scratch: RenderScratch,
-) -> Value {
-    match slot {
-        .Null => .Null,
-        .Bool { value } => .Bool { value },
-        .Int { value } => .Int { value },
-        .Uint { value } => .Uint { value },
-        .Float { value } => .Float { value },
-        .ConstStr { idx } => .Str { value: sealed.const_strs[idx.to_u64()].clone() },
-        .Path { path } => {
-            if path.temp_idx != NO_TEMP {
-                materialize_at_depth_val(scratch.temps[path.temp_idx.to_u64()], path, scratch.path_spill.view_of(), 0u8)
-            } else if is_json {
-                materialize_at_depth_json(root_json, path, scratch.path_spill.view_of(), 0u8)
-            } else {
-                materialize_at_depth_val(root_val, path, scratch.path_spill.view_of(), 0u8)
-            }
-        },
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Builtin Implementations (Go `html/template` standard library)
 // ---------------------------------------------------------------------------
@@ -680,7 +599,7 @@ pub fn value_to_plain_str(v: Value) -> str {
     }
 }
 
-priv fn val_as_f64(v: Value) -> Option<f64> {
+priv fn val_as_f64(v: BuiltinArg) -> Option<f64> {
     match v {
         .Int { value } => .Some(value.to_f64()),
         .Uint { value } => .Some(value.to_f64()),
@@ -689,7 +608,7 @@ priv fn val_as_f64(v: Value) -> Option<f64> {
     }
 }
 
-priv fn val_eq(a: Value, b: Value) -> bool {
+priv fn val_eq(a: BuiltinArg, b: BuiltinArg) -> bool {
     match (a, b) {
         (.Null, .Null) => true,
         (.Bool { value: x }, .Bool { value: y }) => x == y,
@@ -707,7 +626,7 @@ priv fn val_eq(a: Value, b: Value) -> bool {
     }
 }
 
-priv fn val_cmp(a: Value, b: Value) -> Option<i32> {
+priv fn val_cmp(a: BuiltinArg, b: BuiltinArg) -> Option<i32> {
     match (a, b) {
         (.Int { value: x }, .Int { value: y }) => .Some(if x < y { -1i32 } else if x > y { 1i32 } else { 0i32 }),
         (.Uint { value: x }, .Uint { value: y }) => .Some(if x < y { -1i32 } else if x > y { 1i32 } else { 0i32 }),
@@ -729,47 +648,74 @@ priv fn val_cmp(a: Value, b: Value) -> Option<i32> {
     }
 }
 
-priv fn val_len(v: Value) -> i64 {
+priv fn arg_truthy(v: BuiltinArg) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Int { value } => value != 0,
+        .Uint { value } => value != 0,
+        .Float { value } => value != 0.0,
+        .Str { value } => !value.is_empty(),
+        .Typed { value } => is_truthy_val(value),
+        .Json { value } => is_truthy_json(value),
+    }
+}
+
+priv fn val_len(v: BuiltinArg) -> i64 {
     match v {
         .Str { value } => value.len().to_i64(),
-        .List { items } => items.len().to_i64(),
-        .Map { entries } => entries.len().to_i64(),
+        .Typed { value } => match value {
+            .List { items } => items.len().to_i64(),
+            .Map { entries } => entries.len().to_i64(),
+            _ => 0,
+        },
         .Json { value } => match value {
             .Str { value: s } => s.len().to_i64(),
             .List { items } => items.len().to_i64(),
             .Object { keys, values: _ } => keys.len().to_i64(),
-            _ => 0i64,
+            _ => 0,
         },
-        _ => 0i64,
+        _ => 0,
     }
 }
 
 // Borrow strings and bound collection serialization before escaping builtin output.
-priv fn append_plain(mut out: std.bytes.Bytes, limit: u64, v: Value, step: EscStep) fails { OutputFull } {
+priv fn append_plain(mut out: std.bytes.Bytes, limit: u64, v: BuiltinArg, step: EscStep) fails { RenderLimit } {
     let extra: [str; 0] = []
     match v {
+        .Null => (),
+        .Bool { value } => apply_step_bytes(mut out, limit, step, if value { "true" } else { "false" }, extra)?,
+        .Int { value } => apply_step_bytes(mut out, limit, step, std.text.show(value), extra)?,
+        .Uint { value } => apply_step_bytes(mut out, limit, step, std.text.show(value), extra)?,
+        .Float { value } => apply_step_bytes(mut out, limit, step, std.text.show(value), extra)?,
         .Str { value } => apply_step_bytes(mut out, limit, step, value, extra)?,
-        .Html { value } => apply_step_bytes(mut out, limit, step, value.text, extra)?,
-        .Attr { value } => apply_step_bytes(mut out, limit, step, value.text, extra)?,
-        .Css { value } => apply_step_bytes(mut out, limit, step, value.text, extra)?,
-        .Js { value } => apply_step_bytes(mut out, limit, step, value.text, extra)?,
-        .JsStr { value } => apply_step_bytes(mut out, limit, step, value.text, extra)?,
-        .Url { value } => apply_step_bytes(mut out, limit, step, value.text, extra)?,
-        .Srcset { value } => apply_step_bytes(mut out, limit, step, value.text, extra)?,
-        .Json { .. } | .List { .. } | .Map { .. } => {
-            if step is .None {
-                append_js_value(mut out, limit, v)?
+        .Typed { value } => match value {
+            .Html { value: x } => apply_step_bytes(mut out, limit, step, x.text, extra)?,
+            .Attr { value: x } => apply_step_bytes(mut out, limit, step, x.text, extra)?,
+            .Css { value: x } => apply_step_bytes(mut out, limit, step, x.text, extra)?,
+            .Js { value: x } => apply_step_bytes(mut out, limit, step, x.text, extra)?,
+            .JsStr { value: x } => apply_step_bytes(mut out, limit, step, x.text, extra)?,
+            .Url { value: x } => apply_step_bytes(mut out, limit, step, x.text, extra)?,
+            .Srcset { value: x } => apply_step_bytes(mut out, limit, step, x.text, extra)?,
+            _ => if step is .None {
+                append_js_value(mut out, limit, value, 0)?
             } else {
                 let b = std.bytes.Bytes.new()
-                append_js_value(mut b, limit - out.len(), v)?
+                append_js_value(mut b, limit - out.len(), value, 0)?
                 apply_step_bytes(mut out, limit, step, b.view_of(), extra)?
-            }
+            },
         },
-        _ => apply_step_bytes(mut out, limit, step, value_to_plain_str(v), extra)?,
+        .Json { value } => if step is .None {
+            append_js_json(mut out, limit, value, 0)?
+        } else {
+            let b = std.bytes.Bytes.new()
+            append_js_json(mut b, limit - out.len(), value, 0)?
+            apply_step_bytes(mut out, limit, step, b.view_of(), extra)?
+        },
     }
 }
 
-priv fn format_printf(fmt: str, args: [Value], tmpl_name: str, limit: u64) -> str fails { Error, OutputFull } {
+priv fn format_printf(fmt: str, args: [BuiltinArg], tmpl_name: str, limit: u64) -> str fails { Error, RenderLimit } {
     let out = std.bytes.Bytes.with_capacity(std.num.min(fmt.len(), limit))
     let sb: [u8] = fmt
     let n: u64 = sb.len()
@@ -853,7 +799,7 @@ priv fn format_printf(fmt: str, args: [Value], tmpl_name: str, limit: u64) -> st
     out.into_str() ?? ""
 }
 
-priv fn list_index(arg: Value, len: u64, tmpl_name: str) -> u64 fails { Error } {
+priv fn list_index(arg: BuiltinArg, len: u64, tmpl_name: str) -> u64 fails { Error } {
     let idx = match arg {
         .Int { value } => if value < 0 { len } else { value.to_u64() },
         .Uint { value } => value,
@@ -863,119 +809,125 @@ priv fn list_index(arg: Value, len: u64, tmpl_name: str) -> u64 fails { Error } 
     idx
 }
 
-pub fn eval_builtin_values(id: BuiltinId, args: [Value], tmpl_name: str) -> Value fails { Error } {
-    eval_builtin_with_limit(id, args, tmpl_name, RenderOptions.default().max_output_bytes)?
+// String keys are already available by view. Only a computed non-string
+// key needs a temporary buffer (with the same limit as print).
+priv fn index_key(key: BuiltinArg, limit: u64) -> str fails { RenderLimit } {
+    let b = std.bytes.Bytes.new()
+    append_plain(mut b, limit, key, .None)?
+    b.into_str() ?? ""
 }
 
-priv fn eval_builtin_with_limit(id: BuiltinId, args: [Value], tmpl_name: str, limit: u64) -> Value fails { Error } {
-    eval_builtin_with_limit_inner(id, args, tmpl_name, limit) catch {
-        OutputFull {} => fail output_error(tmpl_name),
+priv fn index_arg(cur: view BuiltinArg, key: BuiltinArg, tmpl_name: str, limit: u64) -> BuiltinArg from { cur } fails { Error, RenderLimit } {
+    let hint: u16 = 0
+    match cur {
+        .Typed { value } => match value {
+            .List { items } => {
+                let i = list_index(key, items.len(), tmpl_name)?
+                builtin_arg(items[i])
+            },
+            .Map { entries } => {
+                let i = if key is .Str { value: name } {
+                    find_map_field(entries.view_of(), name, mut hint)
+                } else {
+                    find_map_field(entries.view_of(), index_key(key, limit)?, mut hint)
+                }
+                if i is .Some(j) { builtin_arg(entries[j.to_u64()].1) } else { .Null }
+            },
+            _ => .Null,
+        },
+        .Json { value } => match value {
+            .List { items } => {
+                let i = list_index(key, items.len(), tmpl_name)?
+                .Json { value: items.get(i) }
+            },
+            .Object { keys, values } => {
+                let i = if key is .Str { value: name } {
+                    find_json_field(keys, name, mut hint)
+                } else {
+                    find_json_field(keys, index_key(key, limit)?, mut hint)
+                }
+                if i is .Some(j) { .Json { value: values.get(j.to_u64()) } } else { .Null }
+            },
+            _ => .Null,
+        },
+        _ => .Null,
+    }
+}
+
+priv fn index_result(cur: BuiltinArg, keys: [BuiltinArg], name: str, mut budget: CopyBudget) -> Value fails { Error, RenderLimit } {
+    if keys.len() == 0 { return materialize(mut budget, name, cur)? }
+    let next = index_arg(cur, keys[0], name, budget.bytes)?
+    index_result(next, keys[1..keys.len()], name, mut budget)?
+}
+
+priv fn slice_bound(args: [BuiltinArg], i: u64, fallback: u64) -> u64 {
+    if i >= args.len() { return fallback }
+    match args[i] {
+        .Int { value } => if value < 0 { 0 } else { value.to_u64() },
+        .Uint { value } => value,
+        _ => fallback,
+    }
+}
+
+pub fn eval_builtin_values(id: BuiltinId, args: [Value], tmpl_name: str) -> Value fails { Error } {
+    eval_builtin_with_limit(id, args, tmpl_name, RenderOptions.default())?
+}
+
+priv fn eval_builtin_with_limit(id: BuiltinId, args: [Value], tmpl_name: str, options: RenderOptions) -> Value fails { Error } {
+    let views = Vec.with_capacity<BuiltinArg>(args.len())
+    for i in 0..args.len() { views.push(builtin_arg(args[i])) }
+    eval_builtin(id, views.view_of(), tmpl_name, options)?
+}
+
+priv fn eval_builtin(id: BuiltinId, args: [BuiltinArg], tmpl_name: str, options: RenderOptions) -> Value fails { Error } {
+    eval_builtin_inner(id, args, tmpl_name, options) catch {
+        RenderLimit.OutputBytes => fail output_error(tmpl_name),
+        RenderLimit.DataDepth => fail data_depth_error(tmpl_name),
         _ => ?,
     }
 }
 
-priv fn eval_builtin_with_limit_inner(id: BuiltinId, args: [Value], tmpl_name: str, limit: u64) -> Value fails { Error, OutputFull } {
+priv fn eval_builtin_inner(id: BuiltinId, args: [BuiltinArg], tmpl_name: str, options: RenderOptions) -> Value fails { Error, RenderLimit } {
     let n = args.len()
+    let limit = options.max_output_bytes
+    let budget = copy_budget(options)
     match id {
         .Not => {
-            if n != 1u64 { fail make_err(.Runtime, tmpl_name, 0u32, 0u32, "`not` expects 1 argument") }
-            .Bool { value: !is_truthy_val(args[0u64]) }
+            if n != 1 { fail make_err(.Runtime, tmpl_name, 0, 0, "`not` expects 1 argument") }
+            .Bool { value: !arg_truthy(args[0]) }
         },
-        .And => {
-            if n == 0u64 { fail make_err(.Runtime, tmpl_name, 0u32, 0u32, "`and` expects at least 1 argument") }
-            for i in 0u64..n {
-                if !is_truthy_val(args[i]) { return args[i].clone() }
+        .And | .Or => {
+            if n == 0 { fail make_err(.Runtime, tmpl_name, 0, 0, "logical builtin expects at least 1 argument") }
+            for i in 0..n {
+                if arg_truthy(args[i]) == (id is .Or) { return materialize(mut budget, tmpl_name, args[i])? }
             }
-            args[n - 1u64].clone()
-        },
-        .Or => {
-            if n == 0u64 { fail make_err(.Runtime, tmpl_name, 0u32, 0u32, "`or` expects at least 1 argument") }
-            for i in 0u64..n {
-                if is_truthy_val(args[i]) { return args[i].clone() }
-            }
-            args[n - 1u64].clone()
+            materialize(mut budget, tmpl_name, args[n - 1])?
         },
         .Len => {
-            if n != 1u64 { fail make_err(.Runtime, tmpl_name, 0u32, 0u32, "`len` expects 1 argument") }
-            .Int { value: val_len(args[0u64]) }
+            if n != 1 { fail make_err(.Runtime, tmpl_name, 0, 0, "`len` expects 1 argument") }
+            .Int { value: val_len(args[0]) }
         },
         .Index => {
-            if n < 1u64 { fail make_err(.Runtime, tmpl_name, 0u32, 0u32, "`index` expects at least 1 argument") }
-            let cur: Value = args[0u64].clone()
-            for k in 1u64..n {
-                let next: Value = match cur {
-                    .List { items } => {
-                        let idx = list_index(args[k], items.len(), tmpl_name)?
-                        items[idx].clone()
-                    },
-                    .Map { entries } => {
-                        let key: str = value_to_plain_str(args[k])
-                        let found: Value = .Null
-                        for j in 0u64..entries.len() {
-                            if entries[j].0 == key { found = entries[j].1.clone(); break }
-                        }
-                        found
-                    },
-                    .Json { value } => match value {
-                        .List { items } => {
-                            let idx = list_index(args[k], items.len(), tmpl_name)?
-                            .Json { value: items.get(idx).clone() }
-                        },
-                        .Object { keys, values } => {
-                            let key: str = value_to_plain_str(args[k])
-                            let found: Value = .Null
-                            for j in 0u64..keys.len() {
-                                if keys.get(j) == key { found = .Json { value: values.get(j).clone() }; break }
-                            }
-                            found
-                        },
-                        _ => .Null,
-                    },
-                    _ => .Null,
-                }
-                cur = next
-            }
-            cur
+            if n < 1 { fail make_err(.Runtime, tmpl_name, 0, 0, "`index` expects at least 1 argument") }
+            if n - 1 > MAX_DATA_DEPTH { fail data_depth_error(tmpl_name) }
+            index_result(args[0], args[1..n], tmpl_name, mut budget)?
         },
         .Slice => {
-            if n < 1u64 || n > 3u64 { fail make_err(.Runtime, tmpl_name, 0u32, 0u32, "`slice` expects 1 to 3 arguments") }
-            let lo: u64 = if n >= 2u64 {
-                match args[1u64] {
-                    .Int { value } => if value < 0i64 { 0u64 } else { value.to_u64() },
-                    .Uint { value } => value,
-                    _ => 0u64,
-                }
-            } else { 0u64 }
-            match args[0u64] {
+            if n < 1 || n > 3 { fail make_err(.Runtime, tmpl_name, 0, 0, "`slice` expects 1 to 3 arguments") }
+            let len = val_len(args[0]).to_u64()
+            let lo = std.num.min(slice_bound(args, 1, 0), len)
+            let hi = std.num.clamp(slice_bound(args, 2, len), lo, len)
+            match args[0] {
                 .Str { value } => {
-                    let hi: u64 = if n >= 3u64 {
-                        match args[2u64] {
-                            .Int { value: v } => if v < 0i64 { 0u64 } else { v.to_u64() },
-                            .Uint { value: v } => v,
-                            _ => value.len(),
-                        }
-                    } else { value.len() }
-                    let lo_c: u64 = if lo > value.len() { value.len() } else { lo }
-                    let hi_c: u64 = if hi > value.len() { value.len() } else if hi < lo_c { lo_c } else { hi }
-                    let b = std.bytes.Bytes.with_capacity(hi_c - lo_c)
+                    check_copy_bytes(mut budget, tmpl_name, hi - lo)?
                     let sb: [u8] = value
-                    b.push_bytes(sb[lo_c..hi_c])
-                    .Str { value: b.into_str() ?? "" }
+                    .Str { value: std.text.from_utf8_slice(sb[lo..hi]) ?? "" }
                 },
-                .List { items } => {
-                    let hi: u64 = if n >= 3u64 {
-                        match args[2u64] {
-                            .Int { value: v } => if v < 0i64 { 0u64 } else { v.to_u64() },
-                            .Uint { value: v } => v,
-                            _ => items.len(),
-                        }
-                    } else { items.len() }
-                    let lo_c: u64 = if lo > items.len() { items.len() } else { lo }
-                    let hi_c: u64 = if hi > items.len() { items.len() } else if hi < lo_c { lo_c } else { hi }
-                    let out: Vec<Value> = Vec.with_capacity<Value>(hi_c - lo_c)
-                    for i in lo_c..hi_c { out.push(items[i].clone()) }
-                    .List { items: out }
-                },
+                .Typed { value } => if value is .List { items } {
+                    let selected = items.view_of()[lo..hi]
+                    check_list_copy(mut budget, tmpl_name, selected, 0)?
+                    .List { items: selected.to_vec() }
+                } else { .Null },
                 _ => .Null,
             }
         },
@@ -1061,7 +1013,7 @@ priv fn emit_val_html_cold(
     v: Value,
     allow_safe_html: bool,
     extra: [str],
-) fails { OutputFull } {
+) fails { RenderLimit } {
     match v {
         .Html { value } => {
             if allow_safe_html {
@@ -1087,7 +1039,7 @@ priv fn emit_val_html_direct(
     v: Value,
     allow_safe_html: bool,
     extra: [str],
-) fails { OutputFull } {
+) fails { RenderLimit } {
     match v {
         .Str { value } => {
             let sb: [u8] = value
@@ -1109,7 +1061,7 @@ priv fn emit_json_html_cold(
     mut s2: std.bytes.Bytes,
     v: std.json.Value,
     extra: [str],
-) fails { OutputFull } {
+) fails { RenderLimit } {
     emit_json(mut out, limit, mut s1, mut s2, esc_pipe1(.HtmlText), v, extra)?
 }
 
@@ -1121,7 +1073,7 @@ priv fn emit_json_html_direct(
     mut s2: std.bytes.Bytes,
     v: std.json.Value,
     extra: [str],
-) fails { OutputFull } {
+) fails { RenderLimit } {
     match v {
         .Str { value } => {
             let sb: [u8] = value
@@ -1144,7 +1096,7 @@ priv fn pic_miss_html_val(
     mut scratch: RenderScratch,
     limit: u64,
     mut out: std.bytes.Bytes,
-) fails { OutputFull } {
+) fails { RenderLimit } {
     let pic: u16 = scratch.pic_hints[pic_id.to_u64()]
     match find_map_field(ent, fname, mut pic) {
         .Some(fi) => {
@@ -1165,7 +1117,7 @@ priv fn pic_miss_esc_val(
     mut scratch: RenderScratch,
     limit: u64,
     mut out: std.bytes.Bytes,
-) fails { OutputFull } {
+) fails { RenderLimit } {
     let pic: u16 = scratch.pic_hints[pic_id.to_u64()]
     match find_map_field(ent, fname, mut pic) {
         .Some(fi) => {
@@ -1179,7 +1131,7 @@ priv fn pic_miss_esc_val(
 }
 
 // Emit the optional literal and decode a field instruction for the general VM.
-priv fn emit_field_prefix(ins: Instr, slab: [u8], limit: u64, mut out: std.bytes.Bytes) -> (u16, u16, EscPipeline) fails { OutputFull } {
+priv fn emit_field_prefix(ins: Instr, slab: [u8], limit: u64, mut out: std.bytes.Bytes) -> (u16, u16, EscPipeline) fails { RenderLimit } {
     match ins {
         .EmitLitField1Html { lit_start, lit_len, field_id, pic_id, allow_safe_html } => {
             let start = lit_start.to_u64()
@@ -1211,7 +1163,7 @@ priv fn exec_other_row(
     mut scratch: RenderScratch,
     limit: u64,
     mut out: std.bytes.Bytes,
-) fails { OutputFull } {
+) fails { RenderLimit } {
     for ins in body_code {
         match ins {
             .EmitLit { start, len } => append_bytes(mut out, limit, slab[start.to_u64()..(start + len).to_u64()])?,
@@ -1247,7 +1199,7 @@ priv fn exec_fast_list_rows_val(
     rem_iters: u64,
     mut scratch: RenderScratch,
     mut out: std.bytes.Bytes,
-) -> u64 fails { Error, OutputFull } {
+) -> u64 fails { Error, RenderLimit } {
     if items.len() > rem_iters {
         fail make_err(.IterationLimit, "", 0u32, 0u32, "loop iteration limit exceeded")
     }
@@ -1341,7 +1293,7 @@ priv fn pic_miss_html_json(
     mut scratch: RenderScratch,
     limit: u64,
     mut out: std.bytes.Bytes,
-) fails { OutputFull } {
+) fails { RenderLimit } {
     let pic: u16 = scratch.pic_hints[pic_id.to_u64()]
     match find_json_field(keys, fname, mut pic) {
         .Some(fi) => {
@@ -1363,7 +1315,7 @@ priv fn pic_miss_esc_json(
     mut scratch: RenderScratch,
     limit: u64,
     mut out: std.bytes.Bytes,
-) fails { OutputFull } {
+) fails { RenderLimit } {
     let pic: u16 = scratch.pic_hints[pic_id.to_u64()]
     match find_json_field(keys, fname, mut pic) {
         .Some(fi) => {
@@ -1387,7 +1339,7 @@ priv fn exec_fast_list_rows_json(
     rem_iters: u64,
     mut scratch: RenderScratch,
     mut out: std.bytes.Bytes,
-) -> u64 fails { Error, OutputFull } {
+) -> u64 fails { Error, RenderLimit } {
     if items.len() > rem_iters {
         fail make_err(.IterationLimit, "", 0u32, 0u32, "loop iteration limit exceeded")
     }
@@ -1481,7 +1433,7 @@ priv fn try_fast_list_at_depth_json(
     rem_iters: u64,
     mut scratch: RenderScratch,
     mut out: std.bytes.Bytes,
-) -> (u8, u64) fails { Error, OutputFull } {
+) -> (u8, u64) fails { Error, RenderLimit } {
     if d == path.depth {
         return match cur {
             .List { items } => {
@@ -1514,7 +1466,7 @@ priv fn try_fast_list_at_depth_val(
     rem_iters: u64,
     mut scratch: RenderScratch,
     mut out: std.bytes.Bytes,
-) -> (u8, u64) fails { Error, OutputFull } {
+) -> (u8, u64) fails { Error, RenderLimit } {
     if d == path.depth {
         return match cur {
             .List { items } => {
@@ -1545,7 +1497,7 @@ priv fn try_fast_list_at_depth_val(
 @inline(never)
 priv fn vm_call_builtin(
     id: BuiltinId,
-    limit: u64,
+    options: RenderOptions,
     argc: u16,
     cur_tmpl_id: u32,
     sealed: Sealed,
@@ -1567,18 +1519,29 @@ priv fn vm_call_builtin(
         return
     }
     if (id is .And || id is .Or) && a64 == 1 { return }
-    scratch.call_args.clear()
-    for i in 0u64..a64 {
-        scratch.call_args.push(slot_materialize(scratch.stack[base_sp + i], sealed, is_json, root_val, root_json, scratch))
+    // Views expire before scratch is mutated. Keep common calls on the stack.
+    let name = sealed.template_names[cur_tmpl_id.to_u64()]
+    let rval = if a64 <= 4 {
+        let args: [BuiltinArg; 4] = [.Null, .Null, .Null, .Null]
+        for i in 0..a64 {
+            args[i] = slot_arg(scratch.stack[base_sp + i], sealed, is_json, root_val, root_json, scratch)
+        }
+        eval_builtin(id, args[0..a64], name, options)?
+    } else {
+        let args = Vec.with_capacity<BuiltinArg>(a64)
+        for i in base_sp..scratch.stack.len() {
+            args.push(slot_arg(scratch.stack[i], sealed, is_json, root_val, root_json, scratch))
+        }
+        eval_builtin(id, args.view_of(), name, options)?
     }
     scratch.stack.truncate(base_sp)
-    let rval = eval_builtin_with_limit(id, scratch.call_args.view_of(), sealed.template_names[cur_tmpl_id.to_u64()], limit)?
     scratch.push_result(move rval)
 }
 
 @inline(never)
 priv fn vm_call_user_func(
     fn_id: u16,
+    options: RenderOptions,
     argc: u16,
     cur_tmpl_id: u32,
     sealed: Sealed,
@@ -1589,17 +1552,24 @@ priv fn vm_call_user_func(
 ) fails { Error } {
     let a64: u64 = argc.to_u64()
     let base_sp: u64 = scratch.stack.len() - a64
+    let tmpl_name = sealed.template_names[cur_tmpl_id.to_u64()]
+    let budget = copy_budget(options)
     scratch.call_args.clear()
     for i in 0u64..a64 {
-        scratch.call_args.push(slot_materialize(scratch.stack[base_sp + i], sealed, is_json, root_val, root_json, scratch))
+        let arg = slot_arg(scratch.stack[base_sp + i], sealed, is_json, root_val, root_json, scratch)
+        let value = materialize(mut budget, tmpl_name, arg)?
+        scratch.call_args.push(move value)
     }
     scratch.stack.truncate(base_sp)
     let func: Func = sealed.funcs[fn_id.to_u64()]
+    // A function pointer may return a borrow. Check the result separately
+    // before copying it into the VM's temporary storage.
+    let result_budget = copy_budget(options)
     let rval: Value = match func {
-        .Pure { f } => f(scratch.call_args.view_of()).clone(),
+        .Pure { f } => materialize(mut result_budget, tmpl_name, builtin_arg(f(scratch.call_args.view_of())))?,
         .Fallible { f } => match f(scratch.call_args.view_of()) {
-            .Ok(v) => v.clone(),
-            .Err(msg) => fail make_err(.FuncError, sealed.template_names[cur_tmpl_id.to_u64()], 0, 0, msg.clone()),
+            .Ok(v) => materialize(mut result_budget, tmpl_name, builtin_arg(v))?,
+            .Err(msg) => fail make_err(.FuncError, tmpl_name, 0, 0, msg.clone()),
         },
     }
     scratch.push_result(move rval)
@@ -1625,7 +1595,8 @@ pub fn exec_vm(
     let mark = out.len()
     errdefer out.truncate(mark)
     exec_vm_inner(sealed, entry_tmpl_id, is_json, root_val, root_json, options, mut scratch, mut out) catch {
-        OutputFull {} => fail output_error(sealed.template_names[entry_tmpl_id.to_u64()]),
+        RenderLimit.OutputBytes => fail output_error(sealed.template_names[entry_tmpl_id.to_u64()]),
+        RenderLimit.DataDepth => fail data_depth_error(sealed.template_names[entry_tmpl_id.to_u64()]),
         _ => ?,
     }
 }
@@ -1639,7 +1610,7 @@ priv fn exec_vm_inner(
     options: RenderOptions,
     mut scratch: RenderScratch,
     mut out: std.bytes.Bytes,
-) fails { Error, OutputFull } {
+) fails { Error, RenderLimit } {
     scratch.reset(sealed.pic_count)
 
     let limit = output_end(out.len(), options.max_output_bytes)
@@ -1736,10 +1707,10 @@ priv fn exec_vm_inner(
                 }
             },
             .CallBuiltin { id, argc } => {
-                vm_call_builtin(id, options.max_output_bytes, argc, cur_tmpl_id, sealed, is_json, root_val, root_json, mut scratch)?
+                vm_call_builtin(id, options, argc, cur_tmpl_id, sealed, is_json, root_val, root_json, mut scratch)?
             },
             .CallUserFunc { fn_id, argc } => {
-                vm_call_user_func(fn_id, argc, cur_tmpl_id, sealed, is_json, root_val, root_json, mut scratch)?
+                vm_call_user_func(fn_id, options, argc, cur_tmpl_id, sealed, is_json, root_val, root_json, mut scratch)?
             },
             .Jump { target } => {
                 pc = target
@@ -1818,13 +1789,8 @@ priv fn exec_vm_inner(
                                 let kslot: Slot = if kind == 1u8 {
                                     .Int { value: 0i64 }
                                 } else {
-                                    let kstr: str = if path.temp_idx != NO_TEMP {
-                                        map_key_at_depth_val(scratch.temps[path.temp_idx.to_u64()], path, scratch.path_spill.view_of(), 0u8, 0u64)
-                                    } else if is_json {
-                                        map_key_at_depth_json(root_json, path, scratch.path_spill.view_of(), 0u8, 0u64)
-                                    } else {
-                                        map_key_at_depth_val(root_val, path, scratch.path_spill.view_of(), 0u8, 0u64)
-                                    }
+                                    let container = slot_arg(iter_s, sealed, is_json, root_val, root_json, scratch)
+                                    let kstr = range_key(container, 0, options.max_output_bytes)?
                                     scratch.push_temp(.Str { value: kstr })
                                 }
                                 scratch.vars[(var_base + key_var.to_u32()).to_u64()] = kslot
@@ -1860,13 +1826,8 @@ priv fn exec_vm_inner(
                             .Int { value: next_idx.to_i64() }
                         } else {
                             let cp: PathSlot = scratch.ranges[top_i].container_path
-                            let kstr: str = if cp.temp_idx != NO_TEMP {
-                                map_key_at_depth_val(scratch.temps[cp.temp_idx.to_u64()], cp, scratch.path_spill.view_of(), 0u8, next_idx)
-                            } else if is_json {
-                                map_key_at_depth_json(root_json, cp, scratch.path_spill.view_of(), 0u8, next_idx)
-                            } else {
-                                map_key_at_depth_val(root_val, cp, scratch.path_spill.view_of(), 0u8, next_idx)
-                            }
+                            let container = slot_arg(.Path { path: cp }, sealed, is_json, root_val, root_json, scratch)
+                            let kstr = range_key(container, next_idx, options.max_output_bytes)?
                             scratch.push_temp(.Str { value: kstr })
                         }
                         scratch.vars[(var_base + kv.to_u32()).to_u64()] = kslot

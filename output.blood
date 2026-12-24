@@ -5,7 +5,18 @@ namespace html.template
 // Keep the hot write path free of allocated diagnostics. Translate this
 // marker to a public Error at the renderer boundary.
 @derive(Copy)
-priv struct OutputFull {}
+priv enum RenderLimit {
+    OutputBytes
+    DataDepth
+}
+
+// Count nested containers, independent of the template call stack. Keep this
+// ceiling fixed even when callers raise their output or template call limits.
+priv const MAX_DATA_DEPTH: u64 = 128
+
+priv fn data_depth_error(name: str) -> Error {
+    make_err(.RecursionLimit, name, 0, 0, "data exceeds $MAX_DATA_DEPTH nested collections")
+}
 
 priv fn output_error(name: str) -> Error {
     make_err(.OutputTooLarge, name, 0, 0, "rendered output exceeds max_output_bytes")
@@ -29,26 +40,26 @@ priv fn grow_output(mut out: std.bytes.Bytes, limit: u64, want: u64) {
 }
 
 @inline(always)
-priv fn require_room(mut out: std.bytes.Bytes, limit: u64, count: u64) fails { OutputFull } {
-    if count > limit - out.len() { fail OutputFull {} }
+priv fn require_room(mut out: std.bytes.Bytes, limit: u64, count: u64) fails { RenderLimit } {
+    if count > limit - out.len() { fail .OutputBytes }
     let want = out.len() + count
     if want > out.cap() { grow_output(mut out, limit, want) }
 }
 
 @inline(always)
-priv fn append_bytes(mut out: std.bytes.Bytes, limit: u64, data: [u8]) fails { OutputFull } {
+priv fn append_bytes(mut out: std.bytes.Bytes, limit: u64, data: [u8]) fails { RenderLimit } {
     require_room(mut out, limit, data.len())?
     out.push_bytes(data)
 }
 
 @inline(always)
-priv fn append_byte(mut out: std.bytes.Bytes, limit: u64, b: u8) fails { OutputFull } {
+priv fn append_byte(mut out: std.bytes.Bytes, limit: u64, b: u8) fails { RenderLimit } {
     require_room(mut out, limit, 1)?
     out.push_byte(b)
 }
 
 @inline(always)
-priv fn append_i64(mut out: std.bytes.Bytes, limit: u64, n: i64) fails { OutputFull } {
+priv fn append_i64(mut out: std.bytes.Bytes, limit: u64, n: i64) fails { RenderLimit } {
     if std.num.min(limit, out.cap()) - out.len() < 20 {
         require_room(mut out, limit, std.text.i64_len(n))?
     }
@@ -56,7 +67,7 @@ priv fn append_i64(mut out: std.bytes.Bytes, limit: u64, n: i64) fails { OutputF
 }
 
 @inline(always)
-priv fn append_u64(mut out: std.bytes.Bytes, limit: u64, n: u64) fails { OutputFull } {
+priv fn append_u64(mut out: std.bytes.Bytes, limit: u64, n: u64) fails { RenderLimit } {
     if std.num.min(limit, out.cap()) - out.len() < 20 {
         require_room(mut out, limit, std.text.decimal_len(n))?
     }
@@ -75,7 +86,7 @@ priv fn can_escape_direct(out: std.bytes.Bytes, limit: u64, n: u64) -> bool {
 }
 
 @inline(always)
-priv fn append_html(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails { OutputFull } {
+priv fn append_html(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails { RenderLimit } {
     if can_escape_direct(out, limit, sb.len()) {
         escape_html_bytes(mut out, sb)
     } else {
@@ -83,7 +94,7 @@ priv fn append_html(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails { Outp
     }
 }
 
-priv fn append_js_string(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails { OutputFull } {
+priv fn append_js_string(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails { RenderLimit } {
     if can_escape_direct(out, limit, sb.len()) {
         escape_js_str_bytes(mut out, sb)
     } else {
@@ -91,12 +102,12 @@ priv fn append_js_string(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails {
     }
 }
 
-priv fn append_pct(mut out: std.bytes.Bytes, limit: u64, b: u8) fails { OutputFull } {
+priv fn append_pct(mut out: std.bytes.Bytes, limit: u64, b: u8) fails { RenderLimit } {
     require_room(mut out, limit, 3)?
     push_pct(mut out, b)
 }
 
-priv fn append_js_u4(mut out: std.bytes.Bytes, limit: u64, b: u8) fails { OutputFull } {
+priv fn append_js_u4(mut out: std.bytes.Bytes, limit: u64, b: u8) fails { RenderLimit } {
     require_room(mut out, limit, 6)?
     push_js_u4(mut out, b)
 }

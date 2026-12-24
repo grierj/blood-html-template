@@ -1,0 +1,189 @@
+/// Views used while evaluating one call. A builtin can inspect its inputs
+/// without copying the data reachable from every slot on the VM stack.
+namespace html.template
+
+@derive(Copy)
+priv enum BuiltinArg {
+    Null
+    Bool { value: bool }
+    Int { value: i64 }
+    Uint { value: u64 }
+    Float { value: f64 }
+    Str { value: view str }
+    Typed { value: view Value }
+    Json { value: view std.json.Value }
+}
+
+priv fn builtin_arg(v: Value) -> BuiltinArg {
+    match v {
+        .Null => .Null,
+        .Bool { value } => .Bool { value },
+        .Int { value } => .Int { value },
+        .Uint { value } => .Uint { value },
+        .Float { value } => .Float { value },
+        .Str { value } => .Str { value },
+        .Json { value } => .Json { value },
+        _ => .Typed { value: v },
+    }
+}
+
+priv fn arg_at_depth_json(cur: view std.json.Value, path: PathSlot, spill: [u32], d: u8) -> BuiltinArg from { cur } {
+    if d == path.depth {
+        return match cur {
+            .Null => .Null,
+            .Bool { value } => .Bool { value },
+            .Str { value } => .Str { value },
+            .Number { value } => {
+                let signed: Option<i64> = try std.num.parse_i64(value.text)
+                if signed is .Some(n) { return .Int { value: n } }
+                let unsigned: Option<u64> = try std.num.parse_u64(value.text)
+                if unsigned is .Some(n) { return .Uint { value: n } }
+                match (try std.num.parse_f64(value.text)) {
+                    .Ok(fv) => .Float { value: fv },
+                    .Err(_) => .Str { value: value.text },
+                }
+            },
+            _ => .Json { value: cur },
+        }
+    }
+    let idx = path_step(path, spill, d).to_u64()
+    match cur {
+        .List { items } => if idx < items.len() { arg_at_depth_json(items.get(idx), path, spill, d + 1) } else { .Null },
+        .Object { values, .. } => if idx < values.len() { arg_at_depth_json(values.get(idx), path, spill, d + 1) } else { .Null },
+        _ => .Null,
+    }
+}
+
+priv fn arg_at_depth_val(cur: view Value, path: PathSlot, spill: [u32], d: u8) -> BuiltinArg from { cur } {
+    if d == path.depth { return builtin_arg(cur) }
+    let idx = path_step(path, spill, d).to_u64()
+    match cur {
+        .List { items } => if idx < items.len() { arg_at_depth_val(items[idx], path, spill, d + 1) } else { .Null },
+        .Map { entries } => if idx < entries.len() { arg_at_depth_val(entries[idx].1, path, spill, d + 1) } else { .Null },
+        .Json { value } => arg_at_depth_json(value, path, spill, d),
+        _ => .Null,
+    }
+}
+
+priv fn slot_arg(
+    slot: Slot,
+    sealed: Sealed,
+    is_json: bool,
+    root_val: Value,
+    root_json: std.json.Value,
+    scratch: RenderScratch,
+) -> BuiltinArg from { sealed, root_val, root_json, scratch } {
+    match slot {
+        .Null => .Null,
+        .Bool { value } => .Bool { value },
+        .Int { value } => .Int { value },
+        .Uint { value } => .Uint { value },
+        .Float { value } => .Float { value },
+        .ConstStr { idx } => .Str { value: sealed.const_strs[idx.to_u64()] },
+        .Path { path } => {
+            let spill = scratch.path_spill.view_of()
+            if path.temp_idx != NO_TEMP {
+                arg_at_depth_val(scratch.temps[path.temp_idx.to_u64()], path, spill, 0)
+            } else if is_json {
+                arg_at_depth_json(root_json, path, spill, 0)
+            } else {
+                arg_at_depth_val(root_val, path, spill, 0)
+            }
+        },
+    }
+}
+
+// Only copied results (and the owned [Value] ABI for custom functions)
+// need a preflight. Count the entire selected subtree before cloning, so a
+// one-element list cannot hide an arbitrarily large string or inner list.
+@derive(Copy)
+priv struct CopyBudget {
+    pub bytes: u64
+    pub items: u64
+}
+
+priv fn copy_budget(options: RenderOptions) -> CopyBudget {
+    CopyBudget { bytes: options.max_output_bytes, items: options.max_loop_iterations }
+}
+
+priv fn check_copy_bytes(mut b: CopyBudget, name: str, size: u64) fails { Error } {
+    if size > b.bytes {
+        fail make_err(.OutputTooLarge, name, 0, 0, "temporary data exceeds max_output_bytes")
+    }
+    b.bytes -= size
+}
+
+priv fn CopyBudget.collection(mut b: CopyBudget, name: str, depth: u64, count: u64) fails { Error } {
+    if depth >= MAX_DATA_DEPTH { fail data_depth_error(name) }
+    if count > b.items {
+        fail make_err(.IterationLimit, name, 0, 0, "temporary collection exceeds max_loop_iterations")
+    }
+    b.items -= count
+}
+
+priv fn CopyBudget.json(mut b: CopyBudget, name: str, v: std.json.Value, depth: u64) fails { Error } {
+    match v {
+        .Str { value } => check_copy_bytes(mut b, name, value.len())?,
+        .Number { value } => check_copy_bytes(mut b, name, value.text.len())?,
+        .List { items } => {
+            b.collection(name, depth, items.len())?
+            for i in 0..items.len() { b.json(name, items.get(i), depth + 1)? }
+        },
+        .Object { keys, values } => {
+            b.collection(name, depth, std.num.max(keys.len(), values.len()))?
+            for i in 0..keys.len() { check_copy_bytes(mut b, name, keys.get(i).len())? }
+            for i in 0..values.len() { b.json(name, values.get(i), depth + 1)? }
+        },
+        _ => (),
+    }
+}
+
+priv fn check_list_copy(mut b: CopyBudget, name: str, items: [Value], depth: u64) fails { Error } {
+    b.collection(name, depth, items.len())?
+    for item in items { b.check(name, item, depth + 1)? }
+}
+
+priv fn CopyBudget.check(mut b: CopyBudget, name: str, v: Value, depth: u64) fails { Error } {
+    match v {
+        .Str { value } => check_copy_bytes(mut b, name, value.len())?,
+        .Html { value } => check_copy_bytes(mut b, name, value.text.len())?,
+        .Attr { value } => check_copy_bytes(mut b, name, value.text.len())?,
+        .Css { value } => check_copy_bytes(mut b, name, value.text.len())?,
+        .Js { value } => check_copy_bytes(mut b, name, value.text.len())?,
+        .JsStr { value } => check_copy_bytes(mut b, name, value.text.len())?,
+        .Url { value } => check_copy_bytes(mut b, name, value.text.len())?,
+        .Srcset { value } => check_copy_bytes(mut b, name, value.text.len())?,
+        .Json { value } => b.json(name, value, depth)?,
+        .List { items } => check_list_copy(mut b, name, items.view_of(), depth)?,
+        .Map { entries } => {
+            b.collection(name, depth, entries.len())?
+            for entry in entries {
+                check_copy_bytes(mut b, name, entry.0.len())?
+                b.check(name, entry.1, depth + 1)?
+            }
+        },
+        .Null | .Int | .Uint | .Float | .Bool => (),
+    }
+}
+
+priv fn materialize(mut b: CopyBudget, name: str, arg: BuiltinArg) -> Value fails { Error } {
+    match arg {
+        .Null => .Null,
+        .Bool { value } => .Bool { value },
+        .Int { value } => .Int { value },
+        .Uint { value } => .Uint { value },
+        .Float { value } => .Float { value },
+        .Str { value } => {
+            check_copy_bytes(mut b, name, value.len())?
+            .Str { value: value.to_owned() }
+        },
+        .Typed { value } => {
+            b.check(name, value, 0)?
+            value.to_owned()
+        },
+        .Json { value } => {
+            b.json(name, value, 0)?
+            .Json { value: value.to_owned() }
+        },
+    }
+}

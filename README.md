@@ -82,6 +82,8 @@ let out = profile.render_with("main", b.finish(), opts)?
 - Within a named template, `$` refers to the argument passed to that template. A `with` or `range` inside it changes `.` and preserves `$`.
 - `max_output_bytes` counts new bytes per render, including escaping and literal markup. An exact fit succeeds. Zero permits only empty output. An oversized write fails with `OutputTooLarge` before the buffer grows past the limit, and a failed render restores the caller's original bytes.
 - Each escape scratch buffer is bounded by the remaining output allowance. Each formatting or escaping builtin (`print`, `println`, `printf`, `html`, `js`, `urlquery`) also bounds its result by `max_output_bytes`. An oversized intermediate result can therefore fail even if a later pipeline stage would shorten it.
+- VM builtins borrow their arguments. Before copying a `slice` or `index` result, the VM checks the selected data, including nested values. Text, keys and JSON number text together must fit `max_output_bytes` (`OutputTooLarge`). Collection entries together must fit `max_loop_iterations` (`IterationLimit`). These limits apply separately to each result, each bound range key, and each custom function's argument list and return value.
+- Serialization and checked copies allow up to 128 nested containers, including across `Value.Json` boundaries. An `index` call accepts up to 128 keys. Exceeding either limit returns `RecursionLimit` and rolls back the render. These limits are independent of `max_call_depth`, which controls template calls. Infallible JavaScript escapers substitute `null` for an over-deep value.
 - These are per-buffer limits. Total memory also includes input values, temporary values, existing buffer capacity, and any allocations made by custom functions. Cap input sizes separately when memory usage matters.
 - Use trusted template source. Pass external data as ordinary values. Only construct a `Safe*` wrapper when the content is already safe for that specific context.
 - Put a whole untrusted URL in one action (`href="{{.URL}}"`), or append actions after an established path, query, or trusted scheme. An action that could form part of a URL scheme is rejected at `seal()`.
@@ -161,6 +163,7 @@ The package is intentionally capability-free (`caps: []`) with zero third-party 
 | `context.blood` | Compile-time HTML/JS/CSS/URL/RCDATA/Srcset/Meta-Refresh state machine, comment stripper, branch join lattice, and `(tmpl_id, entry_ctx)` specialization |
 | `compile.blood` | Lowering to immutable `Sealed` bytecode (`lit_slab` coalescing, `EmitLitField1Html` fusion, lexical var slots, function binding, `est_bytes` pre-sizing) |
 | `vm.blood` | Zero-clone `PathSlot` + direct borrowed-row VM, Monomorphic Row PIC, reusable `RenderScratch`, full Go builtin library |
+| `builtin_args.blood` | Borrowed VM arguments and size checks before copying selected data |
 | `html_template.blood` | Public facade (`Templates`, `Sealed`, `compile`, `render*`, standalone escapers) |
 | `html_template_tests.blood` | Functional, Go `html/template` XSS corpus, error rollback, and `@budget(max_heap_allocs: 0)` tests |
 | `budget_tests.blood` / `audit_probe_tests.blood` | Render limits, buffer capacity, and context analysis regressions |

@@ -220,7 +220,7 @@ pub fn escape_html_scalar_into(mut out: std.bytes.Bytes, s: str) {
 }
 
 @overflow(wrap)
-priv fn append_html_scalar(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails { OutputFull } {
+priv fn append_html_scalar(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails { RenderLimit } {
     let n: u64 = sb.len()
     let at: u64 = 0u64
     let i: u64 = 0u64
@@ -259,7 +259,7 @@ pub fn escape_attr_unquoted_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
 }
 
 @overflow(wrap)
-priv fn append_unquoted(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails { OutputFull } {
+priv fn append_unquoted(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails { RenderLimit } {
     let n: u64 = sb.len()
     if n == 0u64 { return }
     let at: u64 = 0u64
@@ -363,7 +363,7 @@ pub fn escape_url_norm_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
 }
 
 @overflow(wrap)
-priv fn append_url_norm(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails { OutputFull } {
+priv fn append_url_norm(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails { RenderLimit } {
     let n: u64 = sb.len()
     let at: u64 = 0u64
     let i: u64 = 0u64
@@ -394,7 +394,7 @@ pub fn filter_url_bytes(mut out: std.bytes.Bytes, sb: [u8], extra_schemes: [str]
     append_url(mut out, std.u64.MAX, sb, extra_schemes) ?? ()
 }
 
-priv fn append_url(mut out: std.bytes.Bytes, limit: u64, sb: [u8], extra_schemes: [str]) fails { OutputFull } {
+priv fn append_url(mut out: std.bytes.Bytes, limit: u64, sb: [u8], extra_schemes: [str]) fails { RenderLimit } {
     if !is_safe_url_bytes(sb, extra_schemes) {
         append_bytes(mut out, limit, SENTINEL_URL)?
         return
@@ -409,7 +409,7 @@ pub fn filter_url_html_attr_bytes(mut out: std.bytes.Bytes, sb: [u8], extra_sche
 }
 
 @overflow(wrap)
-priv fn append_url_attr(mut out: std.bytes.Bytes, limit: u64, sb: [u8], extra_schemes: [str]) fails { OutputFull } {
+priv fn append_url_attr(mut out: std.bytes.Bytes, limit: u64, sb: [u8], extra_schemes: [str]) fails { RenderLimit } {
     if !is_safe_url_bytes(sb, extra_schemes) {
         append_bytes(mut out, limit, SENTINEL_URL)?
         return
@@ -452,7 +452,7 @@ pub fn escape_url_query_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
 }
 
 @overflow(wrap)
-priv fn append_url_query(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails { OutputFull } {
+priv fn append_url_query(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails { RenderLimit } {
     let n: u64 = sb.len()
     let at: u64 = 0u64
     let i: u64 = 0u64
@@ -479,7 +479,7 @@ pub fn escape_srcset_bytes(mut out: std.bytes.Bytes, sb: [u8], extra_schemes: [s
 }
 
 @overflow(wrap)
-priv fn append_srcset(mut out: std.bytes.Bytes, limit: u64, sb: [u8], extra_schemes: [str]) fails { OutputFull } {
+priv fn append_srcset(mut out: std.bytes.Bytes, limit: u64, sb: [u8], extra_schemes: [str]) fails { RenderLimit } {
     if !is_safe_url_bytes(sb, extra_schemes) {
         append_bytes(mut out, limit, SENTINEL_URL)?
         return
@@ -720,7 +720,7 @@ pub fn escape_js_str_scalar_into(mut out: std.bytes.Bytes, s: str) {
 }
 
 @overflow(wrap)
-priv fn append_js_scalar(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails { OutputFull } {
+priv fn append_js_scalar(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails { RenderLimit } {
     let n: u64 = sb.len()
     if n == 0u64 { return }
     let at: u64 = 0u64
@@ -763,7 +763,7 @@ pub fn escape_js_regexp_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
 }
 
 @overflow(wrap)
-priv fn append_js_regexp(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails { OutputFull } {
+priv fn append_js_regexp(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails { RenderLimit } {
     let n: u64 = sb.len()
     if n == 0u64 {
         append_bytes(mut out, limit, b"(?:)")?
@@ -797,14 +797,18 @@ pub fn escape_js_regexp_into(mut out: std.bytes.Bytes, s: str) {
 }
 
 pub fn escape_js_json_into(mut out: std.bytes.Bytes, v: std.json.Value) {
-    append_js_json(mut out, std.u64.MAX, v) ?? ()
+    let mark = out.len()
+    if (try append_js_json(mut out, std.u64.MAX, v, 0)) is .Err(_) {
+        out.truncate(mark)
+        out.push_str("null")
+    }
 }
 
-priv fn append_js_key(mut out: std.bytes.Bytes, limit: u64, key: str) fails { OutputFull } {
+priv fn append_js_key(mut out: std.bytes.Bytes, limit: u64, key: str) fails { RenderLimit } {
     append_js_string(mut out, limit, key)?
 }
 
-priv fn append_js_json(mut out: std.bytes.Bytes, limit: u64, v: std.json.Value) fails { OutputFull } {
+priv fn append_js_json(mut out: std.bytes.Bytes, limit: u64, v: std.json.Value, depth: u64) fails { RenderLimit } {
     match v {
         .Null => append_bytes(mut out, limit, b"null")?,
         .Bool { value } => append_bytes(mut out, limit, if value { "true" } else { "false" })?,
@@ -815,21 +819,23 @@ priv fn append_js_json(mut out: std.bytes.Bytes, limit: u64, v: std.json.Value) 
             append_byte(mut out, limit, '"')?
         },
         .List { items } => {
+            if depth >= MAX_DATA_DEPTH { fail .DataDepth }
             append_byte(mut out, limit, '[')?
             for i in 0u64..items.len() {
                 if i > 0u64 { append_byte(mut out, limit, ',')? }
-                append_js_json(mut out, limit, items.get(i))?
+                append_js_json(mut out, limit, items.get(i), depth + 1)?
             }
             append_byte(mut out, limit, ']')?
         },
         .Object { keys, values } => {
+            if depth >= MAX_DATA_DEPTH { fail .DataDepth }
             append_byte(mut out, limit, '{')?
             for i in 0u64..keys.len() {
                 if i > 0u64 { append_byte(mut out, limit, ',')? }
                 append_byte(mut out, limit, '"')?
                 append_js_key(mut out, limit, keys.get(i))?
                 append_bytes(mut out, limit, b"\":")?
-                append_js_json(mut out, limit, values.get(i))?
+                append_js_json(mut out, limit, values.get(i), depth + 1)?
             }
             append_byte(mut out, limit, '}')?
         },
@@ -837,10 +843,14 @@ priv fn append_js_json(mut out: std.bytes.Bytes, limit: u64, v: std.json.Value) 
 }
 
 pub fn escape_js_val_into(mut out: std.bytes.Bytes, v: Value) {
-    append_js_value(mut out, std.u64.MAX, v) ?? ()
+    let mark = out.len()
+    if (try append_js_value(mut out, std.u64.MAX, v, 0)) is .Err(_) {
+        out.truncate(mark)
+        out.push_str("null")
+    }
 }
 
-priv fn append_js_value(mut out: std.bytes.Bytes, limit: u64, v: Value) fails { OutputFull } {
+priv fn append_js_value(mut out: std.bytes.Bytes, limit: u64, v: Value, depth: u64) fails { RenderLimit } {
     match v {
         .Null => append_bytes(mut out, limit, b"null")?,
         .Bool { value } => append_bytes(mut out, limit, if value { "true" } else { "false" })?,
@@ -883,23 +893,25 @@ priv fn append_js_value(mut out: std.bytes.Bytes, limit: u64, v: Value) fails { 
             append_js_string(mut out, limit, value.text)?
             append_byte(mut out, limit, '"')?
         },
-        .Json { value } => append_js_json(mut out, limit, value)?,
+        .Json { value } => append_js_json(mut out, limit, value, depth)?,
         .List { items } => {
+            if depth >= MAX_DATA_DEPTH { fail .DataDepth }
             append_byte(mut out, limit, '[')?
             for i in 0u64..items.len() {
                 if i > 0u64 { append_byte(mut out, limit, ',')? }
-                append_js_value(mut out, limit, items[i])?
+                append_js_value(mut out, limit, items[i], depth + 1)?
             }
             append_byte(mut out, limit, ']')?
         },
         .Map { entries } => {
+            if depth >= MAX_DATA_DEPTH { fail .DataDepth }
             append_byte(mut out, limit, '{')?
             for i in 0u64..entries.len() {
                 if i > 0u64 { append_byte(mut out, limit, ',')? }
                 append_byte(mut out, limit, '"')?
                 append_js_string(mut out, limit, entries[i].0)?
                 append_bytes(mut out, limit, b"\":")?
-                append_js_value(mut out, limit, entries[i].1)?
+                append_js_value(mut out, limit, entries[i].1, depth + 1)?
             }
             append_byte(mut out, limit, '}')?
         },
@@ -921,7 +933,7 @@ pub fn escape_css_str_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
 }
 
 @overflow(wrap)
-priv fn append_css_string(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails { OutputFull } {
+priv fn append_css_string(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails { RenderLimit } {
     let n: u64 = sb.len()
     if n == 0u64 { return }
     let at: u64 = 0u64
@@ -962,7 +974,7 @@ pub fn filter_css_val_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
     append_css_value(mut out, std.u64.MAX, sb) ?? ()
 }
 
-priv fn append_css_value(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails { OutputFull } {
+priv fn append_css_value(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails { RenderLimit } {
     let n: u64 = sb.len()
     if n == 0u64 { return }
     for i in 0u64..n {
@@ -991,7 +1003,7 @@ pub fn filter_css_val_into(mut out: std.bytes.Bytes, s: str) {
 // 6. Zero-Allocation Composed Pipeline Execution (`[u8]` -> `Bytes`)
 // ---------------------------------------------------------------------------
 
-priv fn apply_step_bytes(mut out: std.bytes.Bytes, limit: u64, step: EscStep, sb: [u8], extra_schemes: [str]) fails { OutputFull } {
+priv fn apply_step_bytes(mut out: std.bytes.Bytes, limit: u64, step: EscStep, sb: [u8], extra_schemes: [str]) fails { RenderLimit } {
     match step {
         .None => append_bytes(mut out, limit, sb)?,
         .HtmlText | .HtmlAttr | .Rcdata => append_html(mut out, limit, sb)?,
@@ -1036,7 +1048,7 @@ priv fn emit_bytes(
     pipe: EscPipeline,
     sb: [u8],
     extra_schemes: [str],
-) fails { OutputFull } {
+) fails { RenderLimit } {
     if pipe.s0 is .Drop { return }
     if pipe.standalone_unquoted && sb.len() == 0u64 {
         append_bytes(mut out, limit, SENTINEL_UNSAFE)?
@@ -1081,12 +1093,12 @@ priv fn emit_str(
     pipe: EscPipeline,
     s: str,
     extra_schemes: [str],
-) fails { OutputFull } {
+) fails { RenderLimit } {
     let sb: [u8] = s
     emit_bytes(mut out, limit, mut s1, mut s2, pipe, sb, extra_schemes)?
 }
 
-priv fn emit_missing(mut out: std.bytes.Bytes, limit: u64, esc: EscPipeline) fails { OutputFull } {
+priv fn emit_missing(mut out: std.bytes.Bytes, limit: u64, esc: EscPipeline) fails { RenderLimit } {
     if esc.s0 is .JsValue {
         append_bytes(mut out, limit, "null")?
     } else if esc.s0 is .JsRegexp {
@@ -1105,7 +1117,7 @@ priv fn emit_buffered(
     mut s2: std.bytes.Bytes,
     pipe: EscPipeline,
     extra: [str],
-) fails { OutputFull } {
+) fails { RenderLimit } {
     if pipe.s1 is .None {
         apply_step_bytes(mut out, limit, pipe.s0, s2.view_of(), extra)?
         return
@@ -1121,18 +1133,18 @@ priv fn emit_buffered(
     apply_step_bytes(mut out, limit, pipe.s2, s2.view_of(), extra)?
 }
 
-priv fn emit_js_json_expression(mut out: std.bytes.Bytes, limit: u64, v: std.json.Value) fails { OutputFull } {
+priv fn emit_js_json_expression(mut out: std.bytes.Bytes, limit: u64, v: std.json.Value) fails { RenderLimit } {
     match v {
         .Number { value } if value.text.starts_with("-") => {
             append_byte(mut out, limit, '(')?
             append_bytes(mut out, limit, value.text)?
             append_byte(mut out, limit, ')')?
         },
-        _ => append_js_json(mut out, limit, v)?,
+        _ => append_js_json(mut out, limit, v, 0)?,
     }
 }
 
-priv fn emit_js_expression(mut out: std.bytes.Bytes, limit: u64, v: Value) fails { OutputFull } {
+priv fn emit_js_expression(mut out: std.bytes.Bytes, limit: u64, v: Value) fails { RenderLimit } {
     match v {
         .Json { value } => emit_js_json_expression(mut out, limit, value)?,
         .Int { value } if value < 0 => {
@@ -1150,7 +1162,7 @@ priv fn emit_js_expression(mut out: std.bytes.Bytes, limit: u64, v: Value) fails
                 append_bytes(mut out, limit, text)?
             }
         },
-        _ => append_js_value(mut out, limit, v)?,
+        _ => append_js_value(mut out, limit, v, 0)?,
     }
 }
 
@@ -1163,7 +1175,11 @@ pub fn emit_json_with_pipeline(
     v: std.json.Value,
     extra_schemes: [str],
 ) {
-    emit_json(mut out, std.u64.MAX, mut s1, mut s2, pipe, v, extra_schemes) ?? ()
+    let mark = out.len()
+    if (try emit_json(mut out, std.u64.MAX, mut s1, mut s2, pipe, v, extra_schemes)) is .Err(_) {
+        out.truncate(mark)
+        emit_missing(mut out, std.u64.MAX, pipe) ?? ()
+    }
 }
 
 priv fn emit_json(
@@ -1174,7 +1190,7 @@ priv fn emit_json(
     pipe: EscPipeline,
     v: std.json.Value,
     extra_schemes: [str],
-) fails { OutputFull } {
+) fails { RenderLimit } {
     if pipe.s0 is .Drop { return }
     if pipe.s0 is .JsValue {
         if pipe.s1 is .None {
@@ -1200,7 +1216,7 @@ priv fn emit_json(
         },
         _ => {
             s2.clear()
-            append_js_json(mut s2, limit - out.len(), v)?
+            append_js_json(mut s2, limit - out.len(), v, 0)?
             emit_buffered(mut out, limit, mut s1, mut s2, pipe, extra_schemes)?
         },
     }
@@ -1215,7 +1231,11 @@ pub fn emit_value_with_pipeline(
     v: Value,
     extra_schemes: [str],
 ) {
-    emit_value(mut out, std.u64.MAX, mut s1, mut s2, pipe, v, extra_schemes) ?? ()
+    let mark = out.len()
+    if (try emit_value(mut out, std.u64.MAX, mut s1, mut s2, pipe, v, extra_schemes)) is .Err(_) {
+        out.truncate(mark)
+        emit_missing(mut out, std.u64.MAX, pipe) ?? ()
+    }
 }
 
 priv fn emit_value(
@@ -1226,7 +1246,7 @@ priv fn emit_value(
     pipe: EscPipeline,
     v: Value,
     extra_schemes: [str],
-) fails { OutputFull } {
+) fails { RenderLimit } {
     if pipe.s0 is .Drop { return }
     if pipe.s0 is .JsValue {
         if pipe.s1 is .None {
@@ -1321,7 +1341,7 @@ priv fn emit_value(
         .Json { value } => emit_json(mut out, limit, mut s1, mut s2, pipe, value, extra_schemes)?,
         .List { .. } | .Map { .. } => {
             s2.clear()
-            append_js_value(mut s2, limit - out.len(), v)?
+            append_js_value(mut s2, limit - out.len(), v, 0)?
             emit_buffered(mut out, limit, mut s1, mut s2, pipe, extra_schemes)?
         },
     }
