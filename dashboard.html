@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="description" content="Benchmark workbench, SIMD bitmask inspector, and live context-aware XSS sandbox for blood-html-template vs Go 1.27.5 html/template.">
-<title>blood-html-template: Context-Aware HTML Engine for Blood v0.0.19</title>
+<title>blood-html-template: Context-Aware HTML Engine for Blood v0.0.20</title>
 <style>
 /* Hallmark · shape: app screen · genre: modern-minimal · theme: Precision Telemetry Bench (custom) · contrast: pass · v2.0.0
  * critique: single-file static benchmark workbench with interactive XSS context sandbox, live AVX2 nibble-swizzle bitmask inspector, and opt-in Slop Mode easter egg
@@ -942,7 +942,7 @@ td.mono {
 <main class="wrap" id="top">
 
   <div class="slop-banner" role="status" id="slopBanner">
-    <span>Certified AI Slop Mode active: 35.9× zero-alloc AVX2 engine</span>
+    <span>Certified AI Slop Mode active: 72.7× zero-alloc AVX2 engine</span>
     <button type="button" class="btn btn-sm" id="slopExit">Exit slop mode</button>
   </div>
 
@@ -955,8 +955,8 @@ td.mono {
   <section class="hero" aria-labelledby="hero-title">
     <div class="hero-top">
       <div>
-        <h1 id="hero-title">35.9× faster than Go html/template, with zero heap allocations.</h1>
-        <p class="hero-lead">A pure-Blood, capability-free context-aware HTML template engine modeled on Go’s html/template and ready for upstream merge.</p>
+        <h1 id="hero-title">72.7× faster than Go html/template, with zero heap allocations.</h1>
+        <p class="hero-lead">A pure-Blood, capability-free context-aware HTML template engine modeled on Go’s html/template, security-hardened with bounded output/copy budgets, and ready for upstream merge.</p>
         <div class="hero-actions">
           <a class="btn btn-primary" href="#xss-lab">Try the XSS context lab</a>
           <a class="btn" href="#races">Inspect all 4 A/B races</a>
@@ -964,18 +964,18 @@ td.mono {
         </div>
       </div>
       <div class="hero-meta">
-        <div><strong>Runtime:</strong> Blood v0.0.19 (-O3) vs Go 1.27.5</div>
+        <div><strong>Runtime:</strong> Blood v0.0.20 (-O3) vs Go 1.27.5</div>
         <div><strong>Hardware:</strong> AMD Ryzen 9 3900X (Linux x86-64-v3)</div>
         <div><strong>Capabilities:</strong> caps: [] (0 OS deps, 0 lint findings)</div>
-        <div><strong>Verification:</strong> 17/17 native &amp; VM tests, @budget(0 allocs)</div>
+        <div><strong>Verification:</strong> 60/60 native &amp; VM tests, @budget(0 allocs)</div>
       </div>
     </div>
 
     <div class="kpi-strip">
       <div class="kpi-item">
         <div class="kpi-label">200-row table (std.json.Value)</div>
-        <div class="kpi-val">63.2 µs</div>
-        <div class="kpi-sub">vs 2,265 µs Go struct (35.9×)</div>
+        <div class="kpi-val">31.2 µs</div>
+        <div class="kpi-sub">vs 2,265 µs Go struct (72.7×, ~1.41 GB/s)</div>
       </div>
       <div class="kpi-item">
         <div class="kpi-label">Steady-state heap allocations</div>
@@ -983,9 +983,9 @@ td.mono {
         <div class="kpi-sub">vs 17,914 allocs in Go map</div>
       </div>
       <div class="kpi-item">
-        <div class="kpi-label">Clean 1 KB HTML SIMD scan</div>
-        <div class="kpi-val">37.25 ns</div>
-        <div class="kpi-sub">27.5 GB/s (21.5× over scalar)</div>
+        <div class="kpi-label">Clean 1 KB HTML &amp; JS SIMD scan</div>
+        <div class="kpi-val">36.6 ns</div>
+        <div class="kpi-sub">28.0 GB/s HTML · 27.7 GB/s JS</div>
       </div>
       <div class="kpi-item">
         <div class="kpi-label">Real Fold Go template parity</div>
@@ -1020,7 +1020,7 @@ td.mono {
       </div>
       <div class="calc-metric">
         <div class="calc-metric-label">Blood CPU time / sec</div>
-        <div class="calc-metric-val" id="calcBloodCpu">0.63 cores</div>
+        <div class="calc-metric-val" id="calcBloodCpu">0.31 cores</div>
       </div>
       <div class="calc-metric">
         <div class="calc-metric-label">Go struct CPU time / sec</div>
@@ -1061,6 +1061,7 @@ td.mono {
             <option value="cssurl">CSS url() 3-stage: &lt;div style="background: url('{{.}}')"&gt;&lt;/div&gt;</option>
             <option value="rcdata">RCDATA textarea: &lt;textarea&gt;{{.}}&lt;/textarea&gt;</option>
             <option value="fail-tag">Fail-closed seal(): &lt;{{.}}&gt;hi&lt;/p&gt;</option>
+            <option value="fail-cond-attr">Fail-closed seal(): &lt;a {{if .X}}href{{else}}title{{end}}="{{.}}"&gt;</option>
             <option value="fail-srcdoc">Fail-closed seal(): &lt;iframe srcdoc="{{.}}"&gt;&lt;/iframe&gt;</option>
             <option value="fail-script">Fail-closed seal(): &lt;script&gt;var s = "&lt;/script&gt;";&lt;/script&gt;</option>
             <option value="fail-branch">Fail-closed seal(): &lt;a href="{{if .A}}x"{{end}}"&gt;&lt;/a&gt;</option>
@@ -1091,18 +1092,18 @@ td.mono {
     </div>
   </section>
 
-  <!-- SECTION 3: 5-ROUND HILL-CLIMBING TRAJECTORY -->
+  <!-- SECTION 3: HILL-CLIMBING TRAJECTORY -->
   <section class="panel" id="hill-climb" aria-labelledby="climb-title">
     <div class="panel-head">
       <div>
-        <h2 id="climb-title">Profile-guided hill climbing: 724.1 µs down to 63.2 µs</h2>
-        <p class="panel-note">Every round was driven by blood profile --static findings and verified with blood bench before keeping.</p>
+        <h2 id="climb-title">Profile-guided hill climbing: 724.1 µs down to 31.2 µs</h2>
+        <p class="panel-note">Every round was driven by assembly/hardware-counter inspection and verified with blood bench and all 60 security &amp; budget tests.</p>
       </div>
     </div>
 
     <div class="climb-grid">
       <div class="climb-svg-wrap">
-        <svg viewBox="0 0 560 270" role="img" aria-label="Hill-climbing latency curve from 724 microseconds down to 63 microseconds">
+        <svg viewBox="0 0 560 270" role="img" aria-label="Hill-climbing latency curve from 724 microseconds down to 31.2 microseconds">
           <line x1="56" y1="30" x2="56" y2="225" stroke="var(--border-strong)" stroke-width="1"/>
           <line x1="56" y1="225" x2="540" y2="225" stroke="var(--border-strong)" stroke-width="1"/>
           <line x1="56" y1="176" x2="540" y2="176" stroke="var(--border)" stroke-dasharray="4 4"/>
@@ -1115,26 +1116,26 @@ td.mono {
           <text x="48" y="82" text-anchor="end" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">600</text>
           <text x="48" y="34" text-anchor="end" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">800µs</text>
 
-          <polyline fill="none" stroke="var(--blood)" stroke-width="3" points="86,48 174,194 262,205 350,208 438,209 520,210"/>
+          <polyline fill="none" stroke="var(--blood)" stroke-width="3" points="86,48 174,194 262,205 350,210 438,217 520,217"/>
 
           <circle cx="86" cy="48" r="5" fill="var(--border-strong)"/>
           <circle cx="174" cy="194" r="5" fill="var(--blood)"/>
           <circle cx="262" cy="205" r="5" fill="var(--blood)"/>
-          <circle cx="350" cy="208" r="5" fill="var(--blood)"/>
-          <circle cx="438" cy="209" r="5" fill="var(--blood)"/>
-          <circle cx="520" cy="210" r="6" fill="var(--ok)"/>
+          <circle cx="350" cy="210" r="5" fill="var(--blood)"/>
+          <circle cx="438" cy="217" r="5" fill="var(--blood)"/>
+          <circle cx="520" cy="217" r="6" fill="var(--ok)"/>
 
           <text x="86" y="38" text-anchor="middle" fill="var(--ink)" font-size="11" font-family="var(--font-mono)" font-weight="700">724µs</text>
           <text x="174" y="184" text-anchor="middle" fill="var(--ink)" font-size="11" font-family="var(--font-mono)" font-weight="700">128µs</text>
           <text x="262" y="194" text-anchor="middle" fill="var(--ink)" font-size="11" font-family="var(--font-mono)" font-weight="700">81.5µs</text>
-          <text x="350" y="197" text-anchor="middle" fill="var(--ink)" font-size="11" font-family="var(--font-mono)" font-weight="700">68.0µs</text>
-          <text x="438" y="198" text-anchor="middle" fill="var(--ink)" font-size="11" font-family="var(--font-mono)" font-weight="700">64.4µs</text>
-          <text x="520" y="196" text-anchor="middle" fill="var(--ok)" font-size="11" font-family="var(--font-mono)" font-weight="700">63.2µs</text>
+          <text x="350" y="199" text-anchor="middle" fill="var(--ink)" font-size="11" font-family="var(--font-mono)" font-weight="700">63.2µs</text>
+          <text x="438" y="206" text-anchor="middle" fill="var(--ink)" font-size="11" font-family="var(--font-mono)" font-weight="700">33.3µs</text>
+          <text x="520" y="203" text-anchor="middle" fill="var(--ok)" font-size="11" font-family="var(--font-mono)" font-weight="700">31.2µs</text>
 
           <text x="86" y="246" text-anchor="middle" fill="var(--ink-muted)" font-size="11">AST</text>
           <text x="174" y="246" text-anchor="middle" fill="var(--ink-muted)" font-size="11">VM v0</text>
           <text x="262" y="246" text-anchor="middle" fill="var(--ink-muted)" font-size="11">Round 2</text>
-          <text x="350" y="246" text-anchor="middle" fill="var(--ink-muted)" font-size="11">Round 3</text>
+          <text x="350" y="246" text-anchor="middle" fill="var(--ink-muted)" font-size="11">Round 5</text>
           <text x="438" y="246" text-anchor="middle" fill="var(--ink-muted)" font-size="11">Value</text>
           <text x="520" y="246" text-anchor="middle" fill="var(--ink-muted)" font-size="11">JSON</text>
         </svg>
@@ -1192,12 +1193,12 @@ td.mono {
             </tr>
           </thead>
           <tbody>
-            <tr><td class="mono">types.blood</td><td>Safe* wrappers (http.SafeHtml parity), Value, Func, Error</td><td class="num">[]</td></tr>
-            <tr><td class="mono">escape.blood</td><td>AVX2 u8x32 escapers, URL LUT, 0-alloc 3-stage pipelines</td><td class="num">[]</td></tr>
-            <tr><td class="mono">lex.blood / ast.blood</td><td>Full Go syntax lexer + Box-free flat ParsedArena</td><td class="num">[]</td></tr>
-            <tr><td class="mono">context.blood</td><td>HTML/JS/CSS/URL/RCDATA automaton + specialization</td><td class="num">[]</td></tr>
-            <tr><td class="mono">compile.blood / vm.blood</td><td>Coalesced slab, fused ops, borrowed-row loop, Row PIC</td><td class="num">[]</td></tr>
-            <tr><td class="mono">html_template.blood</td><td>Templates / Sealed / RenderScratch facade (#517)</td><td class="num">[]</td></tr>
+            <tr><td class="mono">types.blood / output.blood</td><td>Safe* wrappers, Value, RenderOptions, exact-capacity output limits</td><td class="num">[]</td></tr>
+            <tr><td class="mono">escape.blood</td><td>AVX2 u8x32 HTML/JS/URL escapers, 0-alloc 3-stage pipelines</td><td class="num">[]</td></tr>
+            <tr><td class="mono">lex.blood / ast.blood</td><td>SIMD Go syntax lexer + Box-free flat ParsedArena</td><td class="num">[]</td></tr>
+            <tr><td class="mono">context.blood</td><td>Hardened HTML/JS/CSS/URL/RCDATA automaton + specialization</td><td class="num">[]</td></tr>
+            <tr><td class="mono">compile.blood / vm.blood</td><td>Coalesced slab, fused ops, chunked SpareWriter rows, Row PIC</td><td class="num">[]</td></tr>
+            <tr><td class="mono">builtin_args.blood / html_template.blood</td><td>Borrowed builtin views + CopyBudget, Templates / Sealed facade</td><td class="num">[]</td></tr>
           </tbody>
         </table>
       </div>
@@ -1207,7 +1208,7 @@ td.mono {
 </main>
 
 <footer class="footer">
-  <div>blood-html-template (Blood v0.0.19, caps: [], 0 lint findings, commit 163bbb8)</div>
+  <div>blood-html-template (Blood v0.0.20, caps: [], 0 lint findings, 60/60 tests)</div>
   <div class="footer-hint">Shortcuts: press s for slop mode, type zbloodz for sentinel check</div>
 </footer>
 
@@ -1222,33 +1223,33 @@ td.mono {
     go: [
       { name: "Go 1.27.5 html/template (map[string]any)", sub: "17,914 allocs/op, 374 KB/op", val: 2289116, unit: "ns", fmt: "2,289.1 µs", ratio: "1.0× baseline", tone: "go" },
       { name: "Go 1.27.5 html/template (typed struct)", sub: "15,707 allocs/op, 337 KB/op", val: 2264974, unit: "ns", fmt: "2,265.0 µs", ratio: "1.01×", tone: "go" },
-      { name: "Blood Race 1 baseline: Flat AST walker", sub: "Same SpecializedSet, recursive walker", val: 724138, unit: "ns", fmt: "724.1 µs", ratio: "3.1× faster", tone: "muted" },
-      { name: "Blood Bytecode VM render() (fresh SafeHtml)", sub: "Allocates fresh output + scratch", val: 70341, unit: "ns", fmt: "70.3 µs", ratio: "32.2× faster", tone: "blood" },
-      { name: "Blood Bytecode VM (Value, RenderScratch)", sub: "0 heap allocs/op (@budget proven)", val: 64446, unit: "ns", fmt: "64.4 µs", ratio: "35.1× faster", tone: "ok" },
-      { name: "Blood Bytecode VM (std.json.Value, zero-copy)", sub: "0 heap allocs/op (@budget proven)", val: 63178, unit: "ns", fmt: "63.2 µs", ratio: "35.9× faster", tone: "ok" }
+      { name: "Blood Race 1 baseline: Flat AST walker", sub: "Same SpecializedSet, recursive walker", val: 733802, unit: "ns", fmt: "733.8 µs", ratio: "3.1× faster", tone: "muted" },
+      { name: "Blood Bytecode VM render() (fresh SafeHtml)", sub: "Allocates fresh output + scratch, bounded budgets", val: 34957, unit: "ns", fmt: "35.0 µs", ratio: "64.8× faster", tone: "blood" },
+      { name: "Blood Bytecode VM (Value, RenderScratch)", sub: "0 heap allocs/op (@budget proven, ~1.32 GB/s)", val: 33258, unit: "ns", fmt: "33.3 µs", ratio: "68.1× faster", tone: "ok" },
+      { name: "Blood Bytecode VM (std.json.Value, zero-copy)", sub: "0 heap allocs/op (@budget proven, ~1.41 GB/s)", val: 31168, unit: "ns", fmt: "31.2 µs", ratio: "72.7× faster", tone: "ok" }
     ],
     engine: [
-      { name: "Race 1B: Flat Arena AST recursive walker", sub: "Cloning Value eval, no bytecode", val: 724138, unit: "ns", fmt: "724.1 µs", ratio: "1.0×", tone: "muted" },
-      { name: "Race 4B: Bytecode VM without Row PIC", sub: "Linear 10-field map scan per row", val: 85721, unit: "ns", fmt: "85.7 µs", ratio: "8.4× vs AST", tone: "go" },
-      { name: "Race 3B: Bytecode VM render() (fresh SafeHtml)", sub: "Single-call ergonomic API", val: 70341, unit: "ns", fmt: "70.3 µs", ratio: "10.3× vs AST", tone: "blood" },
-      { name: "Race 1A / 4A: Bytecode VM + Row PIC (Value)", sub: "0 allocs, borrowed-row fast path", val: 64446, unit: "ns", fmt: "64.4 µs", ratio: "11.2× vs AST", tone: "ok" },
-      { name: "Race 3A: Bytecode VM + Row PIC (std.json.Value)", sub: "0 allocs, zero-copy JSON traversal", val: 63178, unit: "ns", fmt: "63.2 µs", ratio: "11.5× vs AST", tone: "ok" }
+      { name: "Race 1B: Flat Arena AST recursive walker", sub: "Cloning Value eval, no bytecode", val: 733802, unit: "ns", fmt: "733.8 µs", ratio: "1.0×", tone: "muted" },
+      { name: "Race 4B: Bytecode VM without Row PIC", sub: "Linear 10-field map scan per row", val: 74363, unit: "ns", fmt: "74.4 µs", ratio: "9.9× vs AST", tone: "go" },
+      { name: "Race 3B: Bytecode VM render() (fresh SafeHtml)", sub: "Single-call ergonomic API, bounded budgets", val: 34957, unit: "ns", fmt: "35.0 µs", ratio: "21.0× vs AST", tone: "blood" },
+      { name: "Race 1A / 4A: Bytecode VM + Row PIC (Value)", sub: "0 allocs, chunked SpareWriter fast path", val: 33258, unit: "ns", fmt: "33.3 µs", ratio: "22.1× vs AST", tone: "ok" },
+      { name: "Race 3A: Bytecode VM + Row PIC (std.json.Value)", sub: "0 allocs, zero-copy JSON + SpareWriter", val: 31168, unit: "ns", fmt: "31.2 µs", ratio: "23.5× vs AST", tone: "ok" }
     ],
     "simd-html": [
-      { name: "HTML dirty 1 KB: scalar loop", sub: "Byte-by-byte branch check", val: 1898.6, unit: "ns", fmt: "1,898.6 ns", ratio: "0.54 GB/s", tone: "muted" },
-      { name: "HTML dirty 1 KB: u8x16 SIMD (pkg/http style)", sub: "16-byte shuffle + push_bytes", val: 1163.1, unit: "ns", fmt: "1,163.1 ns", ratio: "1.63× vs scalar", tone: "go" },
-      { name: "HTML dirty 1 KB: Hybrid u8x32 + SpareWriter", sub: "32B bitmask drain (blsr), 0 cap checks", val: 581.8, unit: "ns", fmt: "581.8 ns", ratio: "3.26× vs scalar", tone: "blood" },
-      { name: "HTML clean 1 KB: scalar loop", sub: "Byte-by-byte clean scan", val: 802.2, unit: "ns", fmt: "802.2 ns", ratio: "1.28 GB/s", tone: "muted" },
-      { name: "HTML clean 1 KB: u8x16 SIMD", sub: "16-byte stride", val: 67.52, unit: "ns", fmt: "67.5 ns", ratio: "15.2 GB/s", tone: "go" },
-      { name: "HTML clean 1 KB: Hybrid find_stop_nibble (2×u8x32)", sub: "64-byte stride + single memcpy", val: 37.25, unit: "ns", fmt: "37.25 ns", ratio: "27.5 GB/s (21.5×)", tone: "ok" }
+      { name: "HTML dirty 1 KB: scalar loop", sub: "Byte-by-byte branch check", val: 1636.6, unit: "ns", fmt: "1,636.6 ns", ratio: "0.63 GB/s", tone: "muted" },
+      { name: "HTML dirty 1 KB: u8x16 SIMD (pkg/http style)", sub: "16-byte shuffle + push_bytes", val: 1252.4, unit: "ns", fmt: "1,252.4 ns", ratio: "1.31× vs scalar", tone: "go" },
+      { name: "HTML dirty 1 KB: Hybrid u8x32 + SpareWriter", sub: "32B bitmask drain (blsr), 0 cap checks", val: 563.5, unit: "ns", fmt: "563.5 ns", ratio: "2.90× vs scalar", tone: "blood" },
+      { name: "HTML clean 1 KB: scalar loop", sub: "Byte-by-byte clean scan", val: 587.0, unit: "ns", fmt: "587.0 ns", ratio: "1.74 GB/s", tone: "muted" },
+      { name: "HTML clean 1 KB: u8x16 SIMD", sub: "16-byte stride", val: 65.28, unit: "ns", fmt: "65.3 ns", ratio: "15.7 GB/s", tone: "go" },
+      { name: "HTML clean 1 KB: Hybrid find_stop_nibble (2×u8x32)", sub: "64-byte stride + single memcpy", val: 36.60, unit: "ns", fmt: "36.60 ns", ratio: "28.0 GB/s (16.0×)", tone: "ok" }
     ],
     "simd-js": [
-      { name: "JS dirty 1 KB: scalar loop", sub: "Branch check + U+2028/U+2029", val: 2647.2, unit: "ns", fmt: "2,647.2 ns", ratio: "0.39 GB/s", tone: "muted" },
-      { name: "JS dirty 1 KB: u8x16 SIMD", sub: "16-byte nibble swizzle", val: 1909.6, unit: "ns", fmt: "1,909.6 ns", ratio: "1.39× vs scalar", tone: "go" },
-      { name: "JS dirty 1 KB: u8x32 bitmask drain + SpareWriter", sub: "32-byte AVX2 + blsr drain", val: 955.4, unit: "ns", fmt: "955.4 ns", ratio: "2.77× vs scalar", tone: "blood" },
-      { name: "JS clean 1 KB: scalar loop", sub: "Byte-by-byte clean scan", val: 1013.2, unit: "ns", fmt: "1,013.2 ns", ratio: "1.01 GB/s", tone: "muted" },
-      { name: "JS clean 1 KB: u8x16 SIMD", sub: "16-byte stride", val: 94.36, unit: "ns", fmt: "94.4 ns", ratio: "10.9 GB/s", tone: "go" },
-      { name: "JS clean 1 KB: u8x32 AVX2 fast path", sub: "32-byte stride + single memcpy", val: 53.32, unit: "ns", fmt: "53.32 ns", ratio: "19.2 GB/s (19.0×)", tone: "ok" }
+      { name: "JS dirty 1 KB: scalar loop", sub: "Branch check + U+2028/U+2029", val: 2382.8, unit: "ns", fmt: "2,382.8 ns", ratio: "0.43 GB/s", tone: "muted" },
+      { name: "JS dirty 1 KB: u8x16 SIMD", sub: "16-byte nibble swizzle", val: 1837.3, unit: "ns", fmt: "1,837.3 ns", ratio: "1.30× vs scalar", tone: "go" },
+      { name: "JS dirty 1 KB: Single-table u8x32 + SpareWriter", sub: "32-byte AVX2 7-bit table + blsr drain", val: 917.4, unit: "ns", fmt: "917.4 ns", ratio: "2.60× vs scalar", tone: "blood" },
+      { name: "JS clean 1 KB: scalar loop", sub: "Byte-by-byte clean scan", val: 900.8, unit: "ns", fmt: "900.8 ns", ratio: "1.14 GB/s", tone: "muted" },
+      { name: "JS clean 1 KB: u8x16 SIMD", sub: "16-byte stride", val: 93.08, unit: "ns", fmt: "93.1 ns", ratio: "11.0 GB/s", tone: "go" },
+      { name: "JS clean 1 KB: Single-table find_stop_nibble (2×u8x32)", sub: "64-byte stride + single memcpy", val: 37.03, unit: "ns", fmt: "37.03 ns", ratio: "27.7 GB/s (24.3×)", tone: "ok" }
     ]
   };
 
@@ -1287,7 +1288,7 @@ td.mono {
   function updateCalc() {
     var rps = Number(rpsSlider.value);
     document.getElementById("rpsVal").textContent = rps.toLocaleString();
-    var bloodCores = (rps * 63178) / 1e9;
+    var bloodCores = (rps * 31168) / 1e9;
     var goCores = (rps * 2264974) / 1e9;
     var savedAllocsM = (rps * 15707) / 1e6;
     document.getElementById("calcBloodCpu").textContent = bloodCores.toFixed(2) + " cores";
@@ -1507,6 +1508,12 @@ td.mono {
       explain: "Rejected at seal() time: dynamic HTML tag names (<{{.}}>) and attribute names (<div {{.}}=\"1\">) fail closed before any request runs.",
       run: function () { return 'Error { kind: DynamicTagOrAttr, template: "main", line: 1, col: 2, message: "action inside HTML tag name is not allowed" }'; }
     },
+    "fail-cond-attr": {
+      steps: ["seal() FAIL", "ErrorKind.DynamicTagOrAttr"],
+      status: "warn",
+      explain: "Rejected at seal() time: conditional branches that disagree on attribute name/kind before `=` cannot pick a single safe escaper, so tag-space joins mark the attribute ambiguous and reject `=`.",
+      run: function () { return 'Error { kind: DynamicTagOrAttr, template: "main", line: 1, col: 36, message: "ambiguous HTML attribute name before `=` is not allowed" }'; }
+    },
     "fail-srcdoc": {
       steps: ["seal() FAIL", "ErrorKind.UnsupportedSrcdoc"],
       status: "warn",
@@ -1572,22 +1579,22 @@ td.mono {
       detail: "5.7× faster than AST walker. blood profile --static revealed exec_vm was 17.2 KB with 488 spills and 59 loop traps."
     },
     {
-      title: "Round 1 & 2: Hybrid u8x32 + Borrowed-Row Loop",
-      ns: "81.5 µs",
-      desc: "Added EmitLitField1Html super-op, direct borrowed-row list fast path, @inline(never) cold outlining, and u8x32 bitmask-draining escapers.",
-      detail: "Cut 2,000 root-to-row path traversals to 1 and halved bytecode dispatches per row. Dirty HTML SIMD jumped 3.4×."
-    },
-    {
-      title: "Round 3: URL LUT + Zero-CoW PIC Outlining",
+      title: "Rounds 1–3: Hybrid u8x32 + Borrowed-Row Loop + URL LUT",
       ns: "68.0 µs",
-      desc: "Replaced 22-branch URL byte classifier with 256-byte URL_HTML_SAFE_LUT; outlined PIC misses to eliminate __blood_buf_cow_t_Buf_u16 in hot loop.",
-      detail: "exec_fast_list_rows_val shrank from 5.4 KB / 168 spills down to 2.9 KB / 103 spills with zero CoW guards."
+      desc: "EmitLitField1Html super-op, direct borrowed-row list fast path, 256-byte URL_HTML_SAFE_LUT, zero-CoW PIC miss outlining.",
+      detail: "Cut 2,000 root-to-row path traversals to 1 and eliminated __blood_buf_cow_t_Buf_u16 in the hot loop."
     },
     {
-      title: "Rounds 4 & 5: @inline Hot HTML + Direct URL",
+      title: "Rounds 4–5 + Hardening: @inline Hot HTML + Budgets",
       ns: "63.2 µs",
-      desc: "Resolved EvictedLeafInLoop on emit_val_html_direct / emit_json_html_direct and fast-pathed http/https URL scheme matching.",
-      detail: "Final 30-sample median: 64.4 µs (Value) and 63.2 µs (std.json.Value), ~696 MB/s and 35.9× faster than Go html/template."
+      desc: "Inlined hot HTML direct emitters, added RenderOptions output/iteration/depth/copy budgets and split-scheme/meta hardening.",
+      detail: "Hardened all writes and builtin copies before buffer growth while keeping ~65–71 µs steady-state rendering."
+    },
+    {
+      title: "Round 6: Chunked SpareWriter Rows + Single-Table AVX2",
+      ns: "31.2 µs",
+      desc: "Bounded SpareWriter row windows (inline <=32B copies, immutable PIC slice, buf.view_of()), EmitLitField1UrlAttr, single-table JS & URL SIMD.",
+      detail: "30-sample median: 33.3 µs (Value, 68.1× Go) and 31.2 µs (std.json.Value, 72.7× Go, ~1.41 GB/s) with all budgets intact."
     }
   ];
 
@@ -1646,7 +1653,7 @@ td.mono {
     laneGrid.innerHTML = html;
     var hexMask = "0x" + mask.toString(16).toUpperCase().padStart(8, "0");
     var pathMsg = hits.length === 0
-      ? "Clean fast path: 1 single out.push_bytes(sb) (37.25 ns / 1 KB)"
+      ? "Clean fast path: 1 single out.push_bytes(sb) (36.60 ns / 1 KB)"
       : "blsr drain (" + hits.length + " hits at lanes [" + hits.join(", ") + "]) straight into SpareWriter";
     maskReadout.innerHTML =
       '<span><strong>u32 bitmask:</strong> ' + hexMask + '</span>' +

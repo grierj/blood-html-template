@@ -82,18 +82,184 @@ priv const HTML_STOP_HI32: [u8; 32] = [
     0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
 ]
 
+priv const URL_HTML_STOP_LO: [u8; 16] = [
+    0x35u8, 0x30u8, 0x31u8, 0x30u8,
+    0x30u8, 0x31u8, 0x31u8, 0x31u8,
+    0x31u8, 0x31u8, 0x30u8, 0x38u8,
+    0x3Au8, 0x38u8, 0x32u8, 0x38u8,
+]
+priv const URL_HTML_STOP_HI: [u8; 16] = [
+    0x10u8, 0x10u8, 0x01u8, 0x02u8,
+    0x00u8, 0x02u8, 0x04u8, 0x08u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8,
+]
+
+priv const URL_HTML_STOP_LO32: [u8; 32] = [
+    0x35u8, 0x30u8, 0x31u8, 0x30u8, 0x30u8, 0x31u8, 0x31u8, 0x31u8,
+    0x31u8, 0x31u8, 0x30u8, 0x38u8, 0x3Au8, 0x38u8, 0x32u8, 0x38u8,
+    0x35u8, 0x30u8, 0x31u8, 0x30u8, 0x30u8, 0x31u8, 0x31u8, 0x31u8,
+    0x31u8, 0x31u8, 0x30u8, 0x38u8, 0x3Au8, 0x38u8, 0x32u8, 0x38u8,
+]
+priv const URL_HTML_STOP_HI32: [u8; 32] = [
+    0x10u8, 0x10u8, 0x01u8, 0x02u8, 0x00u8, 0x02u8, 0x04u8, 0x08u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x10u8, 0x10u8, 0x01u8, 0x02u8, 0x00u8, 0x02u8, 0x04u8, 0x08u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+]
+
+priv const JS_STOP_LO_FULL: [u8; 16] = [
+    0x18u8, 0x10u8, 0x51u8, 0x10u8,
+    0x11u8, 0x10u8, 0x11u8, 0x11u8,
+    0x10u8, 0x10u8, 0x10u8, 0x11u8,
+    0x16u8, 0x12u8, 0x12u8, 0x31u8,
+]
+priv const JS_STOP_HI_FULL: [u8; 16] = [
+    0x10u8, 0x10u8, 0x01u8, 0x02u8,
+    0x00u8, 0x04u8, 0x08u8, 0x20u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x40u8, 0x00u8,
+]
+
 priv const JS_STOP_LO32: [u8; 32] = [
-    0x08u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x01u8,
-    0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x06u8, 0x02u8, 0x02u8, 0x01u8,
-    0x08u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x01u8,
-    0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x06u8, 0x02u8, 0x02u8, 0x01u8,
+    0x18u8, 0x10u8, 0x51u8, 0x10u8, 0x11u8, 0x10u8, 0x11u8, 0x11u8,
+    0x10u8, 0x10u8, 0x10u8, 0x11u8, 0x16u8, 0x12u8, 0x12u8, 0x31u8,
+    0x18u8, 0x10u8, 0x51u8, 0x10u8, 0x11u8, 0x10u8, 0x11u8, 0x11u8,
+    0x10u8, 0x10u8, 0x10u8, 0x11u8, 0x16u8, 0x12u8, 0x12u8, 0x31u8,
 ]
 priv const JS_STOP_HI32: [u8; 32] = [
-    0x00u8, 0x00u8, 0x01u8, 0x02u8, 0x00u8, 0x04u8, 0x08u8, 0x00u8,
-    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
-    0x00u8, 0x00u8, 0x01u8, 0x02u8, 0x00u8, 0x04u8, 0x08u8, 0x00u8,
-    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x10u8, 0x10u8, 0x01u8, 0x02u8, 0x00u8, 0x04u8, 0x08u8, 0x20u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x40u8, 0x00u8,
+    0x10u8, 0x10u8, 0x01u8, 0x02u8, 0x00u8, 0x04u8, 0x08u8, 0x20u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x40u8, 0x00u8,
 ]
+
+// 64-bit bitmask of HTML stop bytes in 0..63: NUL(0), '"'(34), '&'(38), '\''(39), '<'(60), '>'(62).
+priv const HTML_STOP_MASK64: u64 = (1u64 << 0u64) | (1u64 << 34u64) | (1u64 << 38u64) | (1u64 << 39u64) | (1u64 << 60u64) | (1u64 << 62u64)
+
+@inline(never)
+@overflow(wrap)
+priv fn find_html_stop_long(sb: [u8]) -> u64 {
+    std.bytes.find_stop_nibble(sb, 0u64, sb.len(), HTML_STOP_LO, HTML_STOP_HI)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn find_html_stop(sb: [u8]) -> u64 {
+    let n: u64 = sb.len()
+    if n < 16u64 {
+        let i: u64 = 0u64
+        while i < n {
+            let b: u8 = sb[i]
+            if b <= 62u8 && ((HTML_STOP_MASK64 >> b.to_u64()) & 1u64) != 0u64 {
+                return i
+            }
+            i += 1u64
+        }
+        return n
+    }
+    if n <= 32u64 {
+        let lo16: simd<u8, 16> = std.simd.u8x16.from_array(HTML_STOP_LO)
+        let hi16: simd<u8, 16> = std.simd.u8x16.from_array(HTML_STOP_HI)
+        let nib16: simd<u8, 16> = std.simd.u8x16.splat(15u8)
+        let sh4: simd<u8, 16> = std.simd.u8x16.splat(4u8)
+        let v0: simd<u8, 16> = std.simd.u8x16.load(sb, 0u64)
+        let m0: u32 = ((std.simd.u8x16.swizzle(lo16, v0 & nib16) & std.simd.u8x16.swizzle(hi16, v0 >> sh4)) != 0u8).bitmask() & 0xFFFFu32
+        if m0 != 0u32 { return m0.trailing_zeros().to_u64() }
+        if n == 16u64 { return 16u64 }
+        let off: u64 = n - 16u64
+        let v1: simd<u8, 16> = std.simd.u8x16.load(sb, off)
+        let m1: u32 = ((std.simd.u8x16.swizzle(lo16, v1 & nib16) & std.simd.u8x16.swizzle(hi16, v1 >> sh4)) != 0u8).bitmask() & 0xFFFFu32
+        if m1 != 0u32 { return off + m1.trailing_zeros().to_u64() }
+        return n
+    }
+    find_html_stop_long(sb)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn is_url_html_clean_long(sb: [u8]) -> bool {
+    let n: u64 = sb.len()
+    std.bytes.find_stop_nibble(sb, 0u64, n, URL_HTML_STOP_LO, URL_HTML_STOP_HI) == n
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn is_url_html_clean_fast(sb: [u8]) -> bool {
+    let n: u64 = sb.len()
+    if n >= 32u64 && n <= 64u64 {
+        let lo32: simd<u8, 32> = std.simd.u8x32.from_array(URL_HTML_STOP_LO32)
+        let hi32: simd<u8, 32> = std.simd.u8x32.from_array(URL_HTML_STOP_HI32)
+        let nib32: simd<u8, 32> = std.simd.u8x32.splat(15u8)
+        let sh4: simd<u8, 32> = std.simd.u8x32.splat(4u8)
+        let v0: simd<u8, 32> = std.simd.u8x32.load(sb, 0u64)
+        let m0: u32 = ((std.simd.u8x32.swizzle(lo32, v0 & nib32) & std.simd.u8x32.swizzle(hi32, v0 >> sh4)) != 0u8).bitmask()
+        if m0 != 0u32 { return false }
+        if n == 32u64 { return true }
+        let v1: simd<u8, 32> = std.simd.u8x32.load(sb, n - 32u64)
+        let m1: u32 = ((std.simd.u8x32.swizzle(lo32, v1 & nib32) & std.simd.u8x32.swizzle(hi32, v1 >> sh4)) != 0u8).bitmask()
+        return m1 == 0u32
+    }
+    if n < 16u64 {
+        let i: u64 = 0u64
+        while i < n {
+            if URL_HTML_SAFE_LUT[sb[i].to_u64()] == 0u8 { return false }
+            i += 1u64
+        }
+        return true
+    }
+    is_url_html_clean_long(sb)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn spare_push_html_dirty(mut w: std.bytes.SpareWriter, sb: [u8], first: u64) {
+    let n: u64 = sb.len()
+    let at: u64 = 0u64
+    let i: u64 = first
+    if n - i >= 32u64 {
+        let lo32: simd<u8, 32> = std.simd.u8x32.from_array(HTML_STOP_LO32)
+        let hi32: simd<u8, 32> = std.simd.u8x32.from_array(HTML_STOP_HI32)
+        let nib32: simd<u8, 32> = std.simd.u8x32.splat(15u8)
+        let sh4: simd<u8, 32> = std.simd.u8x32.splat(4u8)
+        while n - i >= 32u64 {
+            let v: simd<u8, 32> = std.simd.u8x32.load(sb, i)
+            let rem: u32 = ((std.simd.u8x32.swizzle(lo32, v & nib32) & std.simd.u8x32.swizzle(hi32, v >> sh4)) != 0u8).bitmask()
+            while rem != 0u32 {
+                let hit: u64 = i + rem.trailing_zeros().to_u64()
+                if at < hit { w.push_bytes(sb[at..hit]) }
+                match sb[hit] {
+                    38u8 => w.push_bytes(b"&amp;"),
+                    60u8 => w.push_bytes(b"&lt;"),
+                    62u8 => w.push_bytes(b"&gt;"),
+                    34u8 => w.push_bytes(b"&quot;"),
+                    39u8 => w.push_bytes(b"&#39;"),
+                    _ => w.push_bytes(b"\xEF\xBF\xBD"),
+                }
+                at = hit + 1u64
+                rem = rem & (rem - 1u32)
+            }
+            i += 32u64
+        }
+    }
+    while i < n {
+        let b: u8 = sb[i]
+        if b <= 62u8 && ((HTML_STOP_MASK64 >> b.to_u64()) & 1u64) != 0u64 {
+            if at < i { w.push_bytes(sb[at..i]) }
+            match b {
+                38u8 => w.push_bytes(b"&amp;"),
+                60u8 => w.push_bytes(b"&lt;"),
+                62u8 => w.push_bytes(b"&gt;"),
+                34u8 => w.push_bytes(b"&quot;"),
+                39u8 => w.push_bytes(b"&#39;"),
+                _ => w.push_bytes(b"\xEF\xBF\xBD"),
+            }
+            at = i + 1u64
+        }
+        i += 1u64
+    }
+    if at < n { w.push_bytes(sb[at..n]) }
+}
 
 @inline(never)
 priv fn escape_html_dirty(mut out: std.bytes.Bytes, sb: [u8], first: u64) {
@@ -307,7 +473,8 @@ pub fn escape_attr_unquoted_into(mut out: std.bytes.Bytes, s: str) {
 // 3. URL Filtering, Normalization, Query Encoding & Srcset Escaping
 // ---------------------------------------------------------------------------
 
-pub fn is_safe_url_bytes(sb: [u8], extra_schemes: [str]) -> bool {
+@inline(never)
+priv fn is_safe_url_slow(sb: [u8], extra_schemes: [str]) -> bool {
     let n: u64 = sb.len()
     let start: u64 = 0u64
     while start < n && sb[start] <= 32u8 { start += 1u64 }
@@ -329,6 +496,18 @@ pub fn is_safe_url_bytes(sb: [u8], extra_schemes: [str]) -> bool {
         i += 1u64
     }
     true
+}
+
+@inline(always)
+pub fn is_safe_url_bytes(sb: [u8], extra_schemes: [str]) -> bool {
+    let n: u64 = sb.len()
+    if n == 0u64 { return true }
+    let b0: u8 = sb[0u64]
+    if b0 == '/' || b0 == '?' || b0 == '#' { return true }
+    if b0 == 'h' && n >= 5u64 && sb[1u64] == 't' && sb[2u64] == 't' && sb[3u64] == 'p' {
+        if sb[4u64] == ':' || (n >= 6u64 && sb[4u64] == 's' && sb[5u64] == ':') { return true }
+    }
+    is_safe_url_slow(sb, extra_schemes)
 }
 
 pub fn is_safe_url(s: str, extra_schemes: [str]) -> bool {
@@ -408,15 +587,12 @@ pub fn filter_url_html_attr_bytes(mut out: std.bytes.Bytes, sb: [u8], extra_sche
     append_url_attr(mut out, std.u64.MAX, sb, extra_schemes) ?? ()
 }
 
+@inline(never)
 @overflow(wrap)
-priv fn append_url_attr(mut out: std.bytes.Bytes, limit: u64, sb: [u8], extra_schemes: [str]) fails { RenderLimit } {
-    if !is_safe_url_bytes(sb, extra_schemes) {
-        append_bytes(mut out, limit, SENTINEL_URL)?
-        return
-    }
+priv fn append_url_attr_dirty(mut out: std.bytes.Bytes, limit: u64, sb: [u8], first: u64) fails { RenderLimit } {
     let n: u64 = sb.len()
     let at: u64 = 0u64
-    let i: u64 = 0u64
+    let i: u64 = first
     while i < n {
         let b: u8 = sb[i]
         if URL_HTML_SAFE_LUT[b.to_u64()] != 0u8 {
@@ -440,6 +616,23 @@ priv fn append_url_attr(mut out: std.bytes.Bytes, limit: u64, sb: [u8], extra_sc
         at = i
     }
     if at < n { append_bytes(mut out, limit, sb[at..n])? }
+}
+
+@inline
+@overflow(wrap)
+priv fn append_url_attr(mut out: std.bytes.Bytes, limit: u64, sb: [u8], extra_schemes: [str]) fails { RenderLimit } {
+    if !is_safe_url_bytes(sb, extra_schemes) {
+        append_bytes(mut out, limit, SENTINEL_URL)?
+        return
+    }
+    let n: u64 = sb.len()
+    if n == 0u64 { return }
+    let first: u64 = std.bytes.find_stop_nibble(sb, 0u64, n, URL_HTML_STOP_LO, URL_HTML_STOP_HI)
+    if first == n {
+        append_bytes(mut out, limit, sb)?
+        return
+    }
+    append_url_attr_dirty(mut out, limit, sb, first)?
 }
 
 pub fn filter_url_into(mut out: std.bytes.Bytes, s: str, extra_schemes: [str]) {
@@ -514,6 +707,7 @@ pub fn escape_srcset_into(mut out: std.bytes.Bytes, s: str, extra_schemes: [str]
 // 4. JavaScript String, Value (JSON-in-Script), and RegExp Escapers
 // ---------------------------------------------------------------------------
 
+@inline(always)
 priv fn is_js_str_stop(b: u8) -> bool {
     b < 32u8 || b == '"' || b == '$' || b == '&' || b == '\'' || b == '+'
         || b == '/' || b == '<' || b == '=' || b == '>' || b == '\\'
@@ -539,90 +733,62 @@ priv fn push_js_u4(mut out: std.bytes.Bytes, b: u8) {
     out.push_byte(HEX_LOWER[(b & 15u8).to_u64()])
 }
 
-/// SIMD `u8x32` AVX2 JS string escaper with clean-slice fast path + bitmask draining into `SpareWriter`.
-pub fn escape_js_str_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
+@inline(never)
+priv fn escape_js_str_dirty(mut out: std.bytes.Bytes, sb: [u8], first: u64) {
     let n: u64 = sb.len()
-    if n == 0u64 { return }
-    let lo32: simd<u8, 32> = std.simd.u8x32.from_array(JS_STOP_LO32)
-    let hi32: simd<u8, 32> = std.simd.u8x32.from_array(JS_STOP_HI32)
-    let nib32: simd<u8, 32> = std.simd.u8x32.splat(15u8)
-    let sh4: simd<u8, 32> = std.simd.u8x32.splat(4u8)
-    let min_ok: simd<u8, 32> = std.simd.u8x32.splat(32u8)
-    let del_v: simd<u8, 32> = std.simd.u8x32.splat(127u8)
-    let e2_v: simd<u8, 32> = std.simd.u8x32.splat(0xE2u8)
-
-    // Fast clean-string scan (32B/iter)
-    let first: u64 = 0u64
-    let first_mask: u32 = 0u32
-    while n - first >= 32u64 {
-        let v: simd<u8, 32> = std.simd.u8x32.load(sb, first)
-        let sw = (std.simd.u8x32.swizzle(lo32, v & nib32) & std.simd.u8x32.swizzle(hi32, v >> sh4)) != 0u8
-        let m: u32 = (sw | (v < min_ok) | (v == del_v) | (v == e2_v)).bitmask()
-        if m != 0u32 {
-            first_mask = m
-            break
-        }
-        first += 32u64
-    }
-    if first_mask == 0u32 {
-        while first < n && !is_js_str_stop(sb[first]) { first += 1u64 }
-        if first == n {
-            out.push_bytes(sb)
-            return
-        }
-    }
-
     let max_add: u64 = first + (n - first) * 6u64
     let _ = out.write_spare(max_add) { mut w =>
         let at: u64 = 0u64
         let i: u64 = first
-        let rem: u32 = first_mask
-        while n - i >= 32u64 {
-            if rem == 0u32 {
+        if n - i >= 32u64 {
+            let lo32: simd<u8, 32> = std.simd.u8x32.from_array(JS_STOP_LO32)
+            let hi32: simd<u8, 32> = std.simd.u8x32.from_array(JS_STOP_HI32)
+            let nib32: simd<u8, 32> = std.simd.u8x32.splat(15u8)
+            let sh4: simd<u8, 32> = std.simd.u8x32.splat(4u8)
+            while n - i >= 32u64 {
                 let v: simd<u8, 32> = std.simd.u8x32.load(sb, i)
-                let sw = (std.simd.u8x32.swizzle(lo32, v & nib32) & std.simd.u8x32.swizzle(hi32, v >> sh4)) != 0u8
-                rem = (sw | (v < min_ok) | (v == del_v) | (v == e2_v)).bitmask()
-            }
-            while rem != 0u32 {
-                let hit: u64 = i + rem.trailing_zeros().to_u64()
-                rem = rem & (rem - 1u32)
-                if hit < at { continue }
-                if at < hit { w.push_bytes(sb[at..hit]) }
-                let b: u8 = sb[hit]
-                if b == 0xE2u8 {
-                    if hit + 2u64 < n && sb[hit + 1u64] == 0x80u8 && (sb[hit + 2u64] == 0xA8u8 || sb[hit + 2u64] == 0xA9u8) {
-                        w.push_bytes(if sb[hit + 2u64] == 0xA8u8 { b"\\u2028" } else { b"\\u2029" })
-                        at = hit + 3u64
-                    } else {
-                        w.push(0xE2u8)
-                        at = hit + 1u64
+                let rem: u32 = ((std.simd.u8x32.swizzle(lo32, v & nib32) & std.simd.u8x32.swizzle(hi32, v >> sh4)) != 0u8).bitmask()
+                while rem != 0u32 {
+                    let hit: u64 = i + rem.trailing_zeros().to_u64()
+                    rem = rem & (rem - 1u32)
+                    if hit < at { continue }
+                    if at < hit { w.push_bytes(sb[at..hit]) }
+                    let b: u8 = sb[hit]
+                    if b == 0xE2u8 {
+                        if hit + 2u64 < n && sb[hit + 1u64] == 0x80u8 && (sb[hit + 2u64] == 0xA8u8 || sb[hit + 2u64] == 0xA9u8) {
+                            w.push_bytes(if sb[hit + 2u64] == 0xA8u8 { b"\\u2028" } else { b"\\u2029" })
+                            at = hit + 3u64
+                        } else {
+                            w.push(0xE2u8)
+                            at = hit + 1u64
+                        }
+                        continue
                     }
-                    continue
+                    match b {
+                        92u8 => w.push_bytes(b"\\\\"),
+                        10u8 => w.push_bytes(b"\\n"),
+                        13u8 => w.push_bytes(b"\\r"),
+                        9u8 => w.push_bytes(b"\\t"),
+                        47u8 => w.push_bytes(b"\\/"),
+                        _ => {
+                            w.push_bytes(b"\\u00")
+                            w.push(HEX_LOWER[(b >> 4u8).to_u64()])
+                            w.push(HEX_LOWER[(b & 15u8).to_u64()])
+                        },
+                    }
+                    at = hit + 1u64
                 }
-                match b {
-                    92u8 => w.push_bytes(b"\\\\"),
-                    10u8 => w.push_bytes(b"\\n"),
-                    13u8 => w.push_bytes(b"\\r"),
-                    9u8 => w.push_bytes(b"\\t"),
-                    47u8 => w.push_bytes(b"\\/"),
-                    _ => {
-                        w.push_bytes(b"\\u00")
-                        w.push(HEX_LOWER[(b >> 4u8).to_u64()])
-                        w.push(HEX_LOWER[(b & 15u8).to_u64()])
-                    },
-                }
-                at = hit + 1u64
+                i += 32u64
             }
-            i += 32u64
         }
         let j: u64 = if at > i { at } else { i }
         while j < n {
-            if !is_js_str_stop(sb[j]) {
+            let b: u8 = sb[j]
+            if (JS_STOP_LO_FULL[(b & 15u8).to_u64()] & JS_STOP_HI_FULL[(b >> 4u8).to_u64()]) == 0u8 {
                 j += 1u64
                 continue
             }
             if at < j { w.push_bytes(sb[at..j]) }
-            let b: u8 = sb[j]
             if b == 0xE2u8 {
                 if j + 2u64 < n && sb[j + 1u64] == 0x80u8 && (sb[j + 2u64] == 0xA8u8 || sb[j + 2u64] == 0xA9u8) {
                     w.push_bytes(if sb[j + 2u64] == 0xA8u8 { b"\\u2028" } else { b"\\u2029" })
@@ -652,6 +818,20 @@ pub fn escape_js_str_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
         }
         if at < n { w.push_bytes(sb[at..n]) }
     }
+}
+
+/// SIMD `find_stop_nibble` (64B/iter) JS string escaper with single-swizzle bitmask draining into `SpareWriter`.
+@inline
+@overflow(wrap)
+pub fn escape_js_str_bytes(mut out: std.bytes.Bytes, sb: [u8]) {
+    let n: u64 = sb.len()
+    if n == 0u64 { return }
+    let first: u64 = std.bytes.find_stop_nibble(sb, 0u64, n, JS_STOP_LO_FULL, JS_STOP_HI_FULL)
+    if first == n {
+        out.push_bytes(sb)
+        return
+    }
+    escape_js_str_dirty(mut out, sb, first)
 }
 
 /// Alternate `u8x16` SIMD JS string escaper (kept for Race 2 A/B benchmarking against `u8x32`).

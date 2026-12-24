@@ -82,21 +82,44 @@ priv fn can_escape_direct(out: std.bytes.Bytes, limit: u64, n: u64) -> bool {
     // the limit. Past that point use only already reserved space.
     let safe_end = if limit >= 64 { limit / 2 } else { 0u64 }
     let end = std.num.min(limit, std.num.max(safe_end, out.cap()))
-    n <= (end - out.len()) / 6
+    n <= 0x2AAA_AAAA_AAAA_AAAAu64 && n * 6 <= end - out.len()
 }
 
 @inline(always)
 priv fn append_html(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails { RenderLimit } {
-    if can_escape_direct(out, limit, sb.len()) {
-        escape_html_bytes(mut out, sb)
+    let n: u64 = sb.len()
+    if n == 0u64 { return }
+    let first: u64 = find_html_stop(sb)
+    if first == n {
+        append_bytes(mut out, limit, sb)?
+        return
+    }
+    let tail = n - first
+    if tail <= 0x2AAA_AAAA_AAAA_AAAAu64 && can_escape_direct_add(out, limit, first + tail * 6u64) {
+        escape_html_dirty(mut out, sb, first)
     } else {
         append_html_scalar(mut out, limit, sb)?
     }
 }
 
+@inline(always)
+priv fn can_escape_direct_add(out: std.bytes.Bytes, limit: u64, max_add: u64) -> bool {
+    let safe_end = if limit >= 64 { limit / 2 } else { 0u64 }
+    let end = std.num.min(limit, std.num.max(safe_end, out.cap()))
+    max_add <= end - out.len()
+}
+
 priv fn append_js_string(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails { RenderLimit } {
-    if can_escape_direct(out, limit, sb.len()) {
-        escape_js_str_bytes(mut out, sb)
+    let n: u64 = sb.len()
+    if n == 0u64 { return }
+    let first: u64 = std.bytes.find_stop_nibble(sb, 0u64, n, JS_STOP_LO_FULL, JS_STOP_HI_FULL)
+    if first == n {
+        append_bytes(mut out, limit, sb)?
+        return
+    }
+    let tail = n - first
+    if tail <= 0x2AAA_AAAA_AAAA_AAAAu64 && can_escape_direct_add(out, limit, first + tail * 6u64) {
+        escape_js_str_dirty(mut out, sb, first)
     } else {
         append_js_scalar(mut out, limit, sb)?
     }

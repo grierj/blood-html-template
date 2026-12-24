@@ -579,6 +579,15 @@ priv fn register_parsed_template(mut arena: ParsedArena, name: str, root_start: 
 /// Parse `text` as template `name` (plus any `{{define}}` / `{{block}}` sub-templates) into `arena`.
 pub fn parse_into_arena(mut arena: ParsedArena, name: str, text: str) fails { Error } {
     let toks = lex_template(name, text)?
+    let est_nodes: u64 = std.num.max(toks.len() / 2u64, 8u64)
+    arena.nodes.reserve(est_nodes)
+    arena.child_lists.reserve(est_nodes)
+    arena.strings.reserve(est_nodes)
+    let est_acts: u64 = std.num.max(toks.len() / 4u64, 4u64)
+    arena.pipes.reserve(est_acts)
+    arena.cmds.reserve(est_acts)
+    arena.args.reserve(est_acts)
+    arena.field_segs.reserve(est_acts)
     let p = Parser { tmpl_name: name.clone(), toks, pos: 0u64, depth: 0u32, range_depth: 0u32 }
     let (roots, sr) = parse_list(mut p, mut arena, false, false)?
     if !(sr is .Eof) {

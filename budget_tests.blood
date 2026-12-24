@@ -338,3 +338,32 @@ test "budget index key depth allows the boundary and rejects one more" {
     let .Err(e) = try deep.render("main", data) else { assert(false); return }
     assert(e.kind is .RecursionLimit)
 }
+
+test "budget fast-row SpareWriter pause, resume, growth, and exact fit across Value and JSON" {
+    let s = compile("{{range .}}<tr><td>{{.id}}</td><td>{{.name}}</td><td><a href=\"{{.url}}\">x</a></td></tr>{{end}}")?
+    let data = Value.list([
+        Value.map([("id", Value.int(-12345i64)), ("name", Value.str("Alice & Bob <1>")), ("url", Value.str("https://example.com/a?x=1&y=2"))]),
+        Value.map([("id", Value.int(7i64)), ("name", Value.str("plain")), ("url", Value.str("javascript:alert(1)"))]),
+        Value.map([("url", Value.str("https://example.com/reordered")), ("name", Value.str("reordered > key")), ("id", Value.int(999999i64))]),
+    ])
+    let json = std.json.decode<std.json.Value>("[{\"id\":-12345,\"name\":\"Alice & Bob <1>\",\"url\":\"https://example.com/a?x=1&y=2\"},{\"id\":7,\"name\":\"plain\",\"url\":\"javascript:alert(1)\"},{\"url\":\"https://example.com/reordered\",\"name\":\"reordered > key\",\"id\":999999}]")?
+    let expected = s.render("main", data)?.into_str()
+    assert(s.render_json("main", json)?.into_str() == expected)
+
+    // Exact-fit and off-by-one budget checks when initial capacity triggers the SpareWriter path (>= 64B).
+    let scratch = RenderScratch.new()
+    let out = std.bytes.Bytes.with_capacity(80)
+    out.push_str("PRE:")
+    let short = RenderOptions { max_output_bytes: expected.len() - 1 }
+    let .Err(e1) = try s.render_into_with("main", data, short, mut scratch, mut out) else { assert(false); return }
+    assert(e1.kind is .OutputTooLarge && out.cap() <= expected.len() + 3 && out.to_str()? == "PRE:")
+    let .Err(e2) = try s.render_json_into_with("main", json, short, mut scratch, mut out) else { assert(false); return }
+    assert(e2.kind is .OutputTooLarge && out.cap() <= expected.len() + 3 && out.to_str()? == "PRE:")
+
+    let exact = RenderOptions { max_output_bytes: expected.len() }
+    s.render_into_with("main", data, exact, mut scratch, mut out)?
+    assert(out.to_str()? == "PRE:$expected" && out.cap() <= expected.len() + 4)
+    out.truncate(4)
+    s.render_json_into_with("main", json, exact, mut scratch, mut out)?
+    assert(out.to_str()? == "PRE:$expected" && out.cap() <= expected.len() + 4)
+}

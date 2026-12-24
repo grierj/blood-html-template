@@ -1134,19 +1134,226 @@ priv fn pic_miss_esc_val(
 priv fn emit_field_prefix(ins: Instr, slab: [u8], limit: u64, mut out: std.bytes.Bytes) -> (u16, u16, EscPipeline) fails { RenderLimit } {
     match ins {
         .EmitLitField1Html { lit_start, lit_len, field_id, pic_id, allow_safe_html } => {
-            let start = lit_start.to_u64()
-            append_bytes(mut out, limit, slab[start..(start + lit_len.to_u64())])?
+            if lit_len > 0u32 {
+                let start = lit_start.to_u64()
+                append_bytes(mut out, limit, slab[start..(start + lit_len.to_u64())])?
+            }
             (field_id, pic_id, esc_pipe1(if allow_safe_html { .HtmlText } else { .HtmlAttr }))
+        },
+        .EmitLitField1UrlAttr { lit_start, lit_len, field_id, pic_id } => {
+            if lit_len > 0u32 {
+                let start = lit_start.to_u64()
+                append_bytes(mut out, limit, slab[start..(start + lit_len.to_u64())])?
+            }
+            (field_id, pic_id, esc_pipe2(.UrlFilter, .HtmlAttr))
         },
         .EmitLitField1Esc { lit_start, lit_len, field_id, pic_id, esc } => {
             let start = lit_start.to_u64()
             append_bytes(mut out, limit, slab[start..(start + lit_len.to_u64())])?
             (field_id, pic_id, esc)
         },
-        .EmitField1Html { field_id, pic_id, allow_safe_html } => (field_id, pic_id, esc_pipe1(if allow_safe_html { .HtmlText } else { .HtmlAttr })),
         .EmitField1Esc { field_id, pic_id, esc } => (field_id, pic_id, esc),
         _ => (0, 0, esc_pipe1(.Drop)),
     }
+}
+
+@inline(never)
+priv fn str_eq_long(a: str, b: str) -> bool { a == b }
+
+@inline(always)
+@overflow(wrap)
+priv fn fast_field_eq(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n: u64 = ab.len()
+    if n != bb.len() { return false }
+    if n <= 16u64 {
+        let i: u64 = 0u64
+        while i < n {
+            if ab[i] != bb[i] { return false }
+            i += 1u64
+        }
+        return true
+    }
+    str_eq_long(a, b)
+}
+
+@inline(never)
+priv fn spare_push_u64_cold(mut w: std.bytes.SpareWriter, x: u64) {
+    let dbuf: [u8; 24] = [0u8; 24]
+    let dn: u64 = std.text.write_decimal(mut dbuf, 0u64, x)
+    w.push_bytes(dbuf[0u64..dn])
+}
+
+@inline(never)
+priv fn spare_push_i64_cold(mut w: std.bytes.SpareWriter, x: i64) {
+    let dbuf: [u8; 24] = [0u8; 24]
+    let dn: u64 = std.text.write_i64(mut dbuf, 0u64, x)
+    w.push_bytes(dbuf[0u64..dn])
+}
+
+@inline(always)
+priv fn spare_push_u64_fit(mut w: std.bytes.SpareWriter, x: u64) {
+    if x < 10u64 {
+        w.push(48u8 + x.to_u8())
+        return
+    }
+    if x < 100u64 {
+        w.push(48u8 + (x / 10u64).to_u8())
+        w.push(48u8 + (x % 10u64).to_u8())
+        return
+    }
+    if x < 1000u64 {
+        let q: u64 = x / 100u64
+        let rem: u64 = x - q * 100u64
+        w.push(48u8 + q.to_u8())
+        w.push(48u8 + (rem / 10u64).to_u8())
+        w.push(48u8 + (rem % 10u64).to_u8())
+        return
+    }
+    spare_push_u64_cold(mut w, x)
+}
+
+@inline(always)
+priv fn spare_push_i64_fit(mut w: std.bytes.SpareWriter, x: i64) {
+    if x >= 0i64 {
+        spare_push_u64_fit(mut w, x.to_u64())
+        return
+    }
+    spare_push_i64_cold(mut w, x)
+}
+
+@inline(always)
+priv fn spare_push_bytes_fast(mut w: std.bytes.SpareWriter, sb: [u8]) {
+    let n: u64 = sb.len()
+    if n > 32u64 && n <= 64u64 {
+        w.push_bytes(sb[0u64..32u64])
+        w.push_bytes(sb[32u64..n])
+        return
+    }
+    w.push_bytes(sb)
+}
+
+@inline(always)
+priv fn spare_try_lit_val_html(mut w: std.bytes.SpareWriter, lit: [u8], v: Value) -> bool {
+    let ll: u64 = lit.len()
+    match v {
+        .Str { value } => {
+            let sb: [u8] = value
+            let n: u64 = sb.len()
+            if n == 0u64 {
+                if ll > w.remaining() { return false }
+                if ll > 0u64 { w.push_bytes(lit) }
+                return true
+            }
+            let first: u64 = find_html_stop(sb)
+            if first == n {
+                if ll + n > w.remaining() { return false }
+                if ll > 0u64 { w.push_bytes(lit) }
+                w.push_bytes(sb)
+                return true
+            }
+            let tail: u64 = n - first
+            if tail > 0x2AAA_AAAA_AAAA_AAAAu64 || ll + first + tail * 6u64 > w.remaining() { return false }
+            if ll > 0u64 { w.push_bytes(lit) }
+            spare_push_html_dirty(mut w, sb, first)
+            true
+        },
+        .Int { value } => {
+            if ll + 20u64 > w.remaining() { return false }
+            if ll > 0u64 { w.push_bytes(lit) }
+            spare_push_i64_fit(mut w, value)
+            true
+        },
+        .Uint { value } => {
+            if ll + 20u64 > w.remaining() { return false }
+            if ll > 0u64 { w.push_bytes(lit) }
+            spare_push_u64_fit(mut w, value)
+            true
+        },
+        .Bool { value } => {
+            let btxt: [u8] = if value { b"true" } else { b"false" }
+            if ll + btxt.len() > w.remaining() { return false }
+            if ll > 0u64 { w.push_bytes(lit) }
+            w.push_bytes(btxt)
+            true
+        },
+        .Null => {
+            if ll > w.remaining() { return false }
+            if ll > 0u64 { w.push_bytes(lit) }
+            true
+        },
+        _ => false,
+    }
+}
+
+@inline(always)
+priv fn spare_try_lit_json_html(mut w: std.bytes.SpareWriter, lit: [u8], v: std.json.Value) -> bool {
+    let ll: u64 = lit.len()
+    match v {
+        .Str { value } => {
+            let sb: [u8] = value
+            let n: u64 = sb.len()
+            if n == 0u64 {
+                if ll > w.remaining() { return false }
+                if ll > 0u64 { w.push_bytes(lit) }
+                return true
+            }
+            let first: u64 = find_html_stop(sb)
+            if first == n {
+                if ll + n > w.remaining() { return false }
+                if ll > 0u64 { w.push_bytes(lit) }
+                w.push_bytes(sb)
+                return true
+            }
+            let tail: u64 = n - first
+            if tail > 0x2AAA_AAAA_AAAA_AAAAu64 || ll + first + tail * 6u64 > w.remaining() { return false }
+            if ll > 0u64 { w.push_bytes(lit) }
+            spare_push_html_dirty(mut w, sb, first)
+            true
+        },
+        .Number { value } => {
+            let nb: [u8] = value.text
+            if ll + nb.len() > w.remaining() { return false }
+            if ll > 0u64 { w.push_bytes(lit) }
+            w.push_bytes(nb)
+            true
+        },
+        .Bool { value } => {
+            let btxt: [u8] = if value { b"true" } else { b"false" }
+            if ll + btxt.len() > w.remaining() { return false }
+            if ll > 0u64 { w.push_bytes(lit) }
+            w.push_bytes(btxt)
+            true
+        },
+        .Null => {
+            if ll > w.remaining() { return false }
+            if ll > 0u64 { w.push_bytes(lit) }
+            true
+        },
+        _ => false,
+    }
+}
+
+@inline(always)
+priv fn spare_try_lit_url_attr(mut w: std.bytes.SpareWriter, lit: [u8], sb: [u8], extra: [str]) -> bool {
+    let ll: u64 = lit.len()
+    if !is_safe_url_bytes(sb, extra) {
+        if ll + 8u64 > w.remaining() { return false }
+        if ll > 0u64 { w.push_bytes(lit) }
+        w.push_bytes(b"#ZbloodZ")
+        return true
+    }
+    let n: u64 = sb.len()
+    if n == 0u64 {
+        if ll > w.remaining() { return false }
+        if ll > 0u64 { w.push_bytes(lit) }
+        return true
+    }
+    if !is_url_html_clean_fast(sb) || ll + n > w.remaining() { return false }
+    if ll > 0u64 { w.push_bytes(lit) }
+    spare_push_bytes_fast(mut w, sb)
+    true
 }
 
 // Non-map rows still emit the literal half of a fused instruction. A Value.List
@@ -1186,9 +1393,94 @@ priv fn exec_other_row(
     }
 }
 
+@inline(never)
+priv fn exec_row_fallback_val(
+    row: Value,
+    body_code: [Instr],
+    start_ip: u64,
+    slab: [u8],
+    fields: [str],
+    extra: [str],
+    mut scratch: RenderScratch,
+    limit: u64,
+    mut out: std.bytes.Bytes,
+) fails { RenderLimit } {
+    match row {
+        .Map { entries } => {
+            let ent = entries.view_of()
+            let n_ent: u64 = ent.len()
+            for ip in start_ip..body_code.len() {
+                match body_code[ip] {
+                    .EmitLit { start, len } => {
+                        let s64: u64 = start.to_u64()
+                        append_bytes(mut out, limit, slab[s64..(s64 + len.to_u64())])?
+                    },
+                    .EmitLitField1Html { lit_start, lit_len, field_id, pic_id, allow_safe_html } => {
+                        if lit_len > 0u32 {
+                            let s64: u64 = lit_start.to_u64()
+                            append_bytes(mut out, limit, slab[s64..(s64 + lit_len.to_u64())])?
+                        }
+                        let fname = fields[field_id.to_u64()]
+                        let hint: u64 = scratch.pic_hints[pic_id.to_u64()].to_u64()
+                        if hint < n_ent && ent[hint].0 == fname {
+                            emit_val_html_direct(limit, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, ent[hint].1, allow_safe_html, extra)?
+                        } else {
+                            pic_miss_html_val(ent, fname, pic_id, allow_safe_html, extra, mut scratch, limit, mut out)?
+                        }
+                    },
+                    .EmitLitField1UrlAttr { lit_start, lit_len, field_id, pic_id } => {
+                        if lit_len > 0u32 {
+                            let s64: u64 = lit_start.to_u64()
+                            append_bytes(mut out, limit, slab[s64..(s64 + lit_len.to_u64())])?
+                        }
+                        let fname = fields[field_id.to_u64()]
+                        let hint: u64 = scratch.pic_hints[pic_id.to_u64()].to_u64()
+                        let esc = esc_pipe2(.UrlFilter, .HtmlAttr)
+                        if hint < n_ent && ent[hint].0 == fname {
+                            match ent[hint].1 {
+                                .Str { value } => append_url_attr(mut out, limit, value, extra)?,
+                                _ => emit_value(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, ent[hint].1, extra)?,
+                            }
+                        } else {
+                            pic_miss_esc_val(ent, fname, pic_id, esc, extra, mut scratch, limit, mut out)?
+                        }
+                    },
+                    .EmitLitField1Esc { lit_start, lit_len, field_id, pic_id, esc } => {
+                        let s64: u64 = lit_start.to_u64()
+                        append_bytes(mut out, limit, slab[s64..(s64 + lit_len.to_u64())])?
+                        let fname = fields[field_id.to_u64()]
+                        let hint: u64 = scratch.pic_hints[pic_id.to_u64()].to_u64()
+                        if hint < n_ent && ent[hint].0 == fname {
+                            emit_value(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, ent[hint].1, extra)?
+                        } else {
+                            pic_miss_esc_val(ent, fname, pic_id, esc, extra, mut scratch, limit, mut out)?
+                        }
+                    },
+                    .EmitField1Esc { field_id, pic_id, esc } => {
+                        let fname = fields[field_id.to_u64()]
+                        let hint: u64 = scratch.pic_hints[pic_id.to_u64()].to_u64()
+                        if hint < n_ent && ent[hint].0 == fname {
+                            emit_value(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, ent[hint].1, extra)?
+                        } else {
+                            pic_miss_esc_val(ent, fname, pic_id, esc, extra, mut scratch, limit, mut out)?
+                        }
+                    },
+                    .EmitDotEsc { esc } => {
+                        emit_value(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, row, extra)?
+                    },
+                    _ => (),
+                }
+            }
+        },
+        .Json { value } => exec_other_row(.Null, value, true, body_code[start_ip..body_code.len()], slab, fields, extra, mut scratch, limit, mut out)?,
+        _ => exec_other_row(row, .Null, false, body_code[start_ip..body_code.len()], slab, fields, extra, mut scratch, limit, mut out)?,
+    }
+}
+
 /// Ultra-fast direct borrowed-row executor for straight-line `{{range .list}}...{{end}}` over `Value.List`.
-/// Borrows `items[r]` directly once per row (0 root-to-row path traversals, 1 `.Map` match per row,
-/// O(1) monomorphic row PIC probe per column with cold-outlined miss path, 0 clones, 0 heap allocations).
+/// Renders whole runs of rows inside a single bounded `SpareWriter` window (zero `memcpy` calls for <=32B
+/// literals/fields, immutable register-resident `pic_hints` slice, zero clones, zero heap allocations),
+/// pausing cleanly to the exact `append_*` fallback on PIC misses, tight budgets, or buffer growth.
 @inline(never)
 priv fn exec_fast_list_rows_val(
     items: [Value],
@@ -1200,87 +1492,85 @@ priv fn exec_fast_list_rows_val(
     mut scratch: RenderScratch,
     mut out: std.bytes.Bytes,
 ) -> u64 fails { Error, RenderLimit } {
-    if items.len() > rem_iters {
+    let n_rows: u64 = items.len()
+    if n_rows > rem_iters {
         fail make_err(.IterationLimit, "", 0u32, 0u32, "loop iteration limit exceeded")
     }
     let body_code: [Instr] = sealed.code.view_of()[body_pc.to_u64()..body_end_pc.to_u64()]
+    let body_len: u64 = body_code.len()
     let slab = sealed.lit_slab.view_of()
     let fields = sealed.fields.view_of()
     let extra = sealed.extra_schemes.view_of()
 
-    for r in 0u64..items.len() {
-        match items[r] {
-            .Map { entries } => {
-                let ent = entries.view_of()
-                let n_ent: u64 = ent.len()
-                for ip in 0u64..body_code.len() {
-                    match body_code[ip] {
-                        .EmitLit { start, len } => {
-                            let s64: u64 = start.to_u64()
-                            append_bytes(mut out, limit, slab[s64..(s64 + len.to_u64())])?
-                        },
-                        .EmitLitField1Html { lit_start, lit_len, field_id, pic_id, allow_safe_html } => {
-                            let s64: u64 = lit_start.to_u64()
-                            append_bytes(mut out, limit, slab[s64..(s64 + lit_len.to_u64())])?
-                            let fname = fields[field_id.to_u64()]
-                            let hint: u64 = scratch.pic_hints[pic_id.to_u64()].to_u64()
-                            if hint < n_ent && ent[hint].0 == fname {
-                                emit_val_html_direct(limit, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, ent[hint].1, allow_safe_html, extra)?
-                            } else {
-                                pic_miss_html_val(ent, fname, pic_id, allow_safe_html, extra, mut scratch, limit, mut out)?
-                            }
-                        },
-                        .EmitLitField1Esc { lit_start, lit_len, field_id, pic_id, esc } => {
-                            let s64: u64 = lit_start.to_u64()
-                            append_bytes(mut out, limit, slab[s64..(s64 + lit_len.to_u64())])?
-                            let fname = fields[field_id.to_u64()]
-                            let hint: u64 = scratch.pic_hints[pic_id.to_u64()].to_u64()
-                            if hint < n_ent && ent[hint].0 == fname {
-                                if (esc.s0 is .UrlFilter) && (esc.s1 is .HtmlAttr) && (esc.s2 is .None) {
-                                    match ent[hint].1 {
-                                        .Str { value } => {
-                                            let sb: [u8] = value
-                                            append_url_attr(mut out, limit, sb, extra)?
-                                        },
-                                        _ => emit_value(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, ent[hint].1, extra)?,
-                                    }
-                                } else {
-                                    emit_value(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, ent[hint].1, extra)?
+    let r: u64 = 0u64
+    let resume_ip: u64 = 0u64
+    while r < n_rows {
+        let avail: u64 = std.num.min(limit, out.cap()) - out.len()
+        if avail >= 64u64 {
+            let pic_hints: [u16] = scratch.pic_hints.view_of()
+            let _ = out.write_spare(avail) { mut w =>
+                while r < n_rows {
+                    match items[r] {
+                        .Map { entries } => {
+                            let ent = entries.view_of()
+                            let n_ent: u64 = ent.len()
+                            let ip: u64 = resume_ip
+                            let paused: bool = false
+                            while ip < body_len {
+                                match body_code[ip] {
+                                    .EmitLit { start, len } => {
+                                        let s64: u64 = start.to_u64()
+                                        let l64: u64 = len.to_u64()
+                                        if l64 > w.remaining() { paused = true; break }
+                                        w.push_bytes(slab[s64..(s64 + l64)])
+                                    },
+                                    .EmitLitField1Html { lit_start, lit_len, field_id, pic_id, .. } => {
+                                        let hint: u64 = pic_hints[pic_id.to_u64()].to_u64()
+                                        if !(hint < n_ent && fast_field_eq(ent[hint].0, fields[field_id.to_u64()])) {
+                                            paused = true; break
+                                        }
+                                        let s64: u64 = lit_start.to_u64()
+                                        if !spare_try_lit_val_html(mut w, slab[s64..(s64 + lit_len.to_u64())], ent[hint].1) {
+                                            paused = true; break
+                                        }
+                                    },
+                                    .EmitLitField1UrlAttr { lit_start, lit_len, field_id, pic_id } => {
+                                        let hint: u64 = pic_hints[pic_id.to_u64()].to_u64()
+                                        if !(hint < n_ent && fast_field_eq(ent[hint].0, fields[field_id.to_u64()])) {
+                                            paused = true; break
+                                        }
+                                        match ent[hint].1 {
+                                            .Str { value } => {
+                                                let s64: u64 = lit_start.to_u64()
+                                                if !spare_try_lit_url_attr(mut w, slab[s64..(s64 + lit_len.to_u64())], value, extra) {
+                                                    paused = true; break
+                                                }
+                                            },
+                                            _ => { paused = true; break },
+                                        }
+                                    },
+                                    _ => { paused = true; break },
                                 }
-                            } else {
-                                pic_miss_esc_val(ent, fname, pic_id, esc, extra, mut scratch, limit, mut out)?
+                                ip += 1u64
                             }
-                        },
-                        .EmitField1Html { field_id, pic_id, allow_safe_html } => {
-                            let fname = fields[field_id.to_u64()]
-                            let hint: u64 = scratch.pic_hints[pic_id.to_u64()].to_u64()
-                            if hint < n_ent && ent[hint].0 == fname {
-                                emit_val_html_direct(limit, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, ent[hint].1, allow_safe_html, extra)?
-                            } else {
-                                pic_miss_html_val(ent, fname, pic_id, allow_safe_html, extra, mut scratch, limit, mut out)?
+                            if paused {
+                                resume_ip = ip
+                                break
                             }
+                            resume_ip = 0u64
+                            r += 1u64
                         },
-                        .EmitField1Esc { field_id, pic_id, esc } => {
-                            let fname = fields[field_id.to_u64()]
-                            let hint: u64 = scratch.pic_hints[pic_id.to_u64()].to_u64()
-                            if hint < n_ent && ent[hint].0 == fname {
-                                emit_value(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, ent[hint].1, extra)?
-                            } else {
-                                pic_miss_esc_val(ent, fname, pic_id, esc, extra, mut scratch, limit, mut out)?
-                            }
-                        },
-                        .EmitDotEsc { esc } => {
-                            emit_value(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, items[r], extra)?
-                        },
-                        _ => (),
+                        _ => break,
                     }
                 }
-            },
-            .Json { value } => exec_other_row(.Null, value, true, body_code, slab, fields, extra, mut scratch, limit, mut out)?,
-            _ => exec_other_row(items[r], .Null, false, body_code, slab, fields, extra, mut scratch, limit, mut out)?,
+            }
+            if r >= n_rows { break }
         }
+        exec_row_fallback_val(items[r], body_code, resume_ip, slab, fields, extra, mut scratch, limit, mut out)?
+        r += 1u64
+        resume_ip = 0u64
     }
-    items.len()
+    n_rows
 }
 
 @inline(never)
@@ -1328,6 +1618,90 @@ priv fn pic_miss_esc_json(
     }
 }
 
+@inline(never)
+priv fn exec_row_fallback_json(
+    row: std.json.Value,
+    body_code: [Instr],
+    start_ip: u64,
+    slab: [u8],
+    fields: [str],
+    extra: [str],
+    mut scratch: RenderScratch,
+    limit: u64,
+    mut out: std.bytes.Bytes,
+) fails { RenderLimit } {
+    match row {
+        .Object { keys, values } => {
+            let keys_v = keys.view_of()
+            let vals_v = values.view_of()
+            let n_ent: u64 = keys_v.len()
+            for ip in start_ip..body_code.len() {
+                match body_code[ip] {
+                    .EmitLit { start, len } => {
+                        let s64: u64 = start.to_u64()
+                        append_bytes(mut out, limit, slab[s64..(s64 + len.to_u64())])?
+                    },
+                    .EmitLitField1Html { lit_start, lit_len, field_id, pic_id, .. } => {
+                        if lit_len > 0u32 {
+                            let s64: u64 = lit_start.to_u64()
+                            append_bytes(mut out, limit, slab[s64..(s64 + lit_len.to_u64())])?
+                        }
+                        let fname = fields[field_id.to_u64()]
+                        let hint: u64 = scratch.pic_hints[pic_id.to_u64()].to_u64()
+                        if hint < n_ent && keys_v[hint] == fname {
+                            emit_json_html_direct(limit, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, vals_v[hint], extra)?
+                        } else {
+                            pic_miss_html_json(keys, values, fname, pic_id, extra, mut scratch, limit, mut out)?
+                        }
+                    },
+                    .EmitLitField1UrlAttr { lit_start, lit_len, field_id, pic_id } => {
+                        if lit_len > 0u32 {
+                            let s64: u64 = lit_start.to_u64()
+                            append_bytes(mut out, limit, slab[s64..(s64 + lit_len.to_u64())])?
+                        }
+                        let fname = fields[field_id.to_u64()]
+                        let hint: u64 = scratch.pic_hints[pic_id.to_u64()].to_u64()
+                        let esc = esc_pipe2(.UrlFilter, .HtmlAttr)
+                        if hint < n_ent && keys_v[hint] == fname {
+                            match vals_v[hint] {
+                                .Str { value } => append_url_attr(mut out, limit, value, extra)?,
+                                _ => emit_json(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, vals_v[hint], extra)?,
+                            }
+                        } else {
+                            pic_miss_esc_json(keys, values, fname, pic_id, esc, extra, mut scratch, limit, mut out)?
+                        }
+                    },
+                    .EmitLitField1Esc { lit_start, lit_len, field_id, pic_id, esc } => {
+                        let s64: u64 = lit_start.to_u64()
+                        append_bytes(mut out, limit, slab[s64..(s64 + lit_len.to_u64())])?
+                        let fname = fields[field_id.to_u64()]
+                        let hint: u64 = scratch.pic_hints[pic_id.to_u64()].to_u64()
+                        if hint < n_ent && keys_v[hint] == fname {
+                            emit_json(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, vals_v[hint], extra)?
+                        } else {
+                            pic_miss_esc_json(keys, values, fname, pic_id, esc, extra, mut scratch, limit, mut out)?
+                        }
+                    },
+                    .EmitField1Esc { field_id, pic_id, esc } => {
+                        let fname = fields[field_id.to_u64()]
+                        let hint: u64 = scratch.pic_hints[pic_id.to_u64()].to_u64()
+                        if hint < n_ent && keys_v[hint] == fname {
+                            emit_json(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, vals_v[hint], extra)?
+                        } else {
+                            pic_miss_esc_json(keys, values, fname, pic_id, esc, extra, mut scratch, limit, mut out)?
+                        }
+                    },
+                    .EmitDotEsc { esc } => {
+                        emit_json(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, row, extra)?
+                    },
+                    _ => (),
+                }
+            }
+        },
+        _ => exec_other_row(.Null, row, true, body_code[start_ip..body_code.len()], slab, fields, extra, mut scratch, limit, mut out)?,
+    }
+}
+
 /// Ultra-fast direct borrowed-row executor for straight-line `{{range .list}}...{{end}}` over `std.json.Value.List`.
 @inline(never)
 priv fn exec_fast_list_rows_json(
@@ -1340,85 +1714,87 @@ priv fn exec_fast_list_rows_json(
     mut scratch: RenderScratch,
     mut out: std.bytes.Bytes,
 ) -> u64 fails { Error, RenderLimit } {
-    if items.len() > rem_iters {
+    let items_v = items.view_of()
+    let n_rows: u64 = items_v.len()
+    if n_rows > rem_iters {
         fail make_err(.IterationLimit, "", 0u32, 0u32, "loop iteration limit exceeded")
     }
     let body_code: [Instr] = sealed.code.view_of()[body_pc.to_u64()..body_end_pc.to_u64()]
+    let body_len: u64 = body_code.len()
     let slab = sealed.lit_slab.view_of()
     let fields = sealed.fields.view_of()
     let extra = sealed.extra_schemes.view_of()
 
-    for r in 0u64..items.len() {
-        match items.get(r) {
-            .Object { keys, values } => {
-                let n_ent: u64 = keys.len()
-                for ip in 0u64..body_code.len() {
-                    match body_code[ip] {
-                        .EmitLit { start, len } => {
-                            let s64: u64 = start.to_u64()
-                            append_bytes(mut out, limit, slab[s64..(s64 + len.to_u64())])?
-                        },
-                        .EmitLitField1Html { lit_start, lit_len, field_id, pic_id, .. } => {
-                            let s64: u64 = lit_start.to_u64()
-                            append_bytes(mut out, limit, slab[s64..(s64 + lit_len.to_u64())])?
-                            let fname = fields[field_id.to_u64()]
-                            let hint: u64 = scratch.pic_hints[pic_id.to_u64()].to_u64()
-                            if hint < n_ent && keys.get(hint) == fname {
-                                emit_json_html_direct(limit, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, values.get(hint), extra)?
-                            } else {
-                                pic_miss_html_json(keys, values, fname, pic_id, extra, mut scratch, limit, mut out)?
-                            }
-                        },
-                        .EmitLitField1Esc { lit_start, lit_len, field_id, pic_id, esc } => {
-                            let s64: u64 = lit_start.to_u64()
-                            append_bytes(mut out, limit, slab[s64..(s64 + lit_len.to_u64())])?
-                            let fname = fields[field_id.to_u64()]
-                            let hint: u64 = scratch.pic_hints[pic_id.to_u64()].to_u64()
-                            if hint < n_ent && keys.get(hint) == fname {
-                                if (esc.s0 is .UrlFilter) && (esc.s1 is .HtmlAttr) && (esc.s2 is .None) {
-                                    match values.get(hint) {
-                                        .Str { value } => {
-                                            let sb: [u8] = value
-                                            append_url_attr(mut out, limit, sb, extra)?
-                                        },
-                                        _ => emit_json(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, values.get(hint), extra)?,
-                                    }
-                                } else {
-                                    emit_json(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, values.get(hint), extra)?
+    let r: u64 = 0u64
+    let resume_ip: u64 = 0u64
+    while r < n_rows {
+        let avail: u64 = std.num.min(limit, out.cap()) - out.len()
+        if avail >= 64u64 {
+            let pic_hints: [u16] = scratch.pic_hints.view_of()
+            let _ = out.write_spare(avail) { mut w =>
+                while r < n_rows {
+                    match items_v[r] {
+                        .Object { keys, values } => {
+                            let keys_v = keys.view_of()
+                            let vals_v = values.view_of()
+                            let n_ent: u64 = keys_v.len()
+                            let ip: u64 = resume_ip
+                            let paused: bool = false
+                            while ip < body_len {
+                                match body_code[ip] {
+                                    .EmitLit { start, len } => {
+                                        let s64: u64 = start.to_u64()
+                                        let l64: u64 = len.to_u64()
+                                        if l64 > w.remaining() { paused = true; break }
+                                        w.push_bytes(slab[s64..(s64 + l64)])
+                                    },
+                                    .EmitLitField1Html { lit_start, lit_len, field_id, pic_id, .. } => {
+                                        let hint: u64 = pic_hints[pic_id.to_u64()].to_u64()
+                                        if !(hint < n_ent && fast_field_eq(keys_v[hint], fields[field_id.to_u64()])) {
+                                            paused = true; break
+                                        }
+                                        let s64: u64 = lit_start.to_u64()
+                                        if !spare_try_lit_json_html(mut w, slab[s64..(s64 + lit_len.to_u64())], vals_v[hint]) {
+                                            paused = true; break
+                                        }
+                                    },
+                                    .EmitLitField1UrlAttr { lit_start, lit_len, field_id, pic_id } => {
+                                        let hint: u64 = pic_hints[pic_id.to_u64()].to_u64()
+                                        if !(hint < n_ent && fast_field_eq(keys_v[hint], fields[field_id.to_u64()])) {
+                                            paused = true; break
+                                        }
+                                        match vals_v[hint] {
+                                            .Str { value } => {
+                                                let s64: u64 = lit_start.to_u64()
+                                                if !spare_try_lit_url_attr(mut w, slab[s64..(s64 + lit_len.to_u64())], value, extra) {
+                                                    paused = true; break
+                                                }
+                                            },
+                                            _ => { paused = true; break },
+                                        }
+                                    },
+                                    _ => { paused = true; break },
                                 }
-                            } else {
-                                pic_miss_esc_json(keys, values, fname, pic_id, esc, extra, mut scratch, limit, mut out)?
+                                ip += 1u64
                             }
-                        },
-                        .EmitField1Html { field_id, pic_id, .. } => {
-                            let fname = fields[field_id.to_u64()]
-                            let hint: u64 = scratch.pic_hints[pic_id.to_u64()].to_u64()
-                            if hint < n_ent && keys.get(hint) == fname {
-                                emit_json_html_direct(limit, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, values.get(hint), extra)?
-                            } else {
-                                pic_miss_html_json(keys, values, fname, pic_id, extra, mut scratch, limit, mut out)?
+                            if paused {
+                                resume_ip = ip
+                                break
                             }
+                            resume_ip = 0u64
+                            r += 1u64
                         },
-                        .EmitField1Esc { field_id, pic_id, esc } => {
-                            let fname = fields[field_id.to_u64()]
-                            let hint: u64 = scratch.pic_hints[pic_id.to_u64()].to_u64()
-                            if hint < n_ent && keys.get(hint) == fname {
-                                emit_json(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, values.get(hint), extra)?
-                            } else {
-                                pic_miss_esc_json(keys, values, fname, pic_id, esc, extra, mut scratch, limit, mut out)?
-                            }
-                        },
-                        .EmitDotEsc { esc } => {
-                            emit_json(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, items.get(r), extra)?
-                        },
-                        _ => (),
+                        _ => break,
                     }
                 }
-            },
-            _ => exec_other_row(.Null, items.get(r), true, body_code, slab, fields, extra, mut scratch, limit, mut out)?,
+            }
+            if r >= n_rows { break }
         }
+        exec_row_fallback_json(items_v[r], body_code, resume_ip, slab, fields, extra, mut scratch, limit, mut out)?
+        r += 1u64
+        resume_ip = 0u64
     }
-    items.len()
+    n_rows
 }
 
 /// Returns: `(0, 0)` = empty list (jump to `else_target`), `(1, iters)` = executed list (skip to `body_end_pc + 1`), `(2, 0)` = not a list (use general range).
@@ -1642,9 +2018,36 @@ priv fn exec_vm_inner(
             .EmitDotEsc { esc } => {
                 slot_emit(dot, sealed, is_json, root_val, root_json, mut scratch, limit, mut out, esc)?
             },
-            .EmitLitField1Html { .. } | .EmitLitField1Esc { .. } | .EmitField1Html { .. } | .EmitField1Esc { .. } => {
+            .EmitLitField1Html { .. } | .EmitLitField1UrlAttr { .. } | .EmitLitField1Esc { .. } | .EmitField1Esc { .. } => {
                 let (field_id, pic_id, esc) = emit_field_prefix(ins, slab, limit, mut out)?
-                let res = slot_field1(dot, sealed.fields[field_id.to_u64()], pic_id, options.strict_vars, sealed.template_names[cur_tmpl_id.to_u64()], is_json, root_val, root_json, mut scratch)?
+                let fname = sealed.fields[field_id.to_u64()]
+                if dot is .Path { path } && path.temp_idx == NO_TEMP && path.depth == 0u8 && !options.strict_vars {
+                    let extra = sealed.extra_schemes.view_of()
+                    if is_json {
+                        if root_json is .Object { keys, values } {
+                            let pic: u16 = scratch.pic_hints[pic_id.to_u64()]
+                            match find_json_field(keys, fname, mut pic) {
+                                .Some(fi) => {
+                                    scratch.pic_hints[pic_id.to_u64()] = pic
+                                    emit_json(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, values.get(fi.to_u64()), extra)?
+                                },
+                                .None => emit_missing(mut out, limit, esc)?,
+                            }
+                            continue
+                        }
+                    } else if root_val is .Map { entries } {
+                        let pic: u16 = scratch.pic_hints[pic_id.to_u64()]
+                        match find_map_field(entries.view_of(), fname, mut pic) {
+                            .Some(fi) => {
+                                scratch.pic_hints[pic_id.to_u64()] = pic
+                                emit_value(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, entries[fi.to_u64()].1, extra)?
+                            },
+                            .None => emit_missing(mut out, limit, esc)?,
+                        }
+                        continue
+                    }
+                }
+                let res = slot_field1(dot, fname, pic_id, options.strict_vars, sealed.template_names[cur_tmpl_id.to_u64()], is_json, root_val, root_json, mut scratch)?
                 slot_emit(res, sealed, is_json, root_val, root_json, mut scratch, limit, mut out, esc)?
             },
             .EmitFieldChainEsc { seg_start, seg_len, pic_base, esc } => {

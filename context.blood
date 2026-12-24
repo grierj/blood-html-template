@@ -389,6 +389,19 @@ priv fn enter_after_tag_close(mut ctx: Context) {
 // Static Text Transition + Comment Stripping
 // ---------------------------------------------------------------------------
 
+priv const CTX_TEXT_LO: [u8; 16] = [
+    0x01u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x02u8, 0x00u8, 0x00u8, 0x00u8,
+]
+priv const CTX_TEXT_HI: [u8; 16] = [
+    0x01u8, 0x00u8, 0x00u8, 0x02u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8,
+]
+
 /// Advance `ctx` across static template text `text`, appending sanitized bytes
 /// (with HTML comments `<!-- ... -->` stripped) into `out_lit`.
 priv fn transition_static_text(
@@ -402,6 +415,7 @@ priv fn transition_static_text(
     let ctx: Context = ctx_in
     let sb: [u8] = text
     let n: u64 = sb.len()
+    out_lit.reserve(n)
     let i: u64 = 0u64
 
     while i < n {
@@ -536,9 +550,13 @@ priv fn transition_static_text(
                         i += 1u64
                         continue
                     }
+                    out_lit.push('<')
+                    i += 1u64
+                    continue
                 }
-                out_lit.push(b)
-                i += 1u64
+                let run_start: u64 = i
+                i = std.bytes.find_stop_nibble(sb, i + 1u64, n, CTX_TEXT_LO, CTX_TEXT_HI)
+                out_lit.push_bytes(sb[run_start..i])
             },
             .HtmlCmt => {
                 // Consume and strip until `-->`
@@ -561,10 +579,10 @@ priv fn transition_static_text(
                     continue
                 }
                 while i < n && is_tag_name_byte(sb[i]) {
-                    out_lit.push(sb[i])
                     i += 1u64
                 }
                 if i > start {
+                    out_lit.push_bytes(sb[start..i])
                     if !ctx.is_end_tag {
                         ctx.elem = classify_elem(sb, start, i)
                     }
@@ -597,6 +615,11 @@ priv fn transition_static_text(
                         out_lit.push('>')
                         enter_after_tag_close(mut ctx)
                         i += 1u64
+                    } else if sb[i] == '=' {
+                        if ctx.just_saw_attr_action {
+                            fail make_err(.DynamicTagOrAttr, tmpl_name, line, col, "ambiguous HTML attribute name before `=` is not allowed")
+                        }
+                        fail make_err(.UnsafeContext, tmpl_name, line, col, "unexpected `=` immediately after HTML tag name")
                     } else if is_html_space(sb[i]) || sb[i] == '/' {
                         out_lit.push(sb[i])
                         ctx.state = .Tag
@@ -632,9 +655,9 @@ priv fn transition_static_text(
                     ctx.just_saw_attr_action = false
                     let start: u64 = i
                     while i < n && is_attr_name_byte(sb[i]) {
-                        out_lit.push(sb[i])
                         i += 1u64
                     }
+                    out_lit.push_bytes(sb[start..i])
                     ctx.attr = classify_attr(ctx.elem, sb, start, i, ctx.meta_is_refresh, ctx.meta_is_content_type)
                     if i < n {
                         if sb[i] == '=' {
@@ -667,6 +690,9 @@ priv fn transition_static_text(
                 if is_attr_name_byte(b) {
                     fail make_err(.UnsafeContext, tmpl_name, line, col, "HTML attribute name split across template text chunks is not supported")
                 } else if b == '=' {
+                    if ctx.just_saw_attr_action {
+                        fail make_err(.DynamicTagOrAttr, tmpl_name, line, col, "ambiguous HTML attribute name before `=` is not allowed")
+                    }
                     out_lit.push('=')
                     ctx.state = .BeforeValue
                     i += 1u64
@@ -1274,7 +1300,8 @@ priv fn join_contexts(a: Context, b: Context, tmpl_name: str, line: u32, col: u3
         fail make_err(.AmbiguousContext, tmpl_name, line, col, "template branches end in different contexts")
     }
 
-    let joined_attr: AttrKind = if a_is_tag && b_is_tag { .None } else if a.attr == b.attr { a.attr } else {
+    let tag_attr_ambiguous: bool = a_is_tag && b_is_tag && (a.state != b.state || a.attr != b.attr)
+    let joined_attr: AttrKind = if a.attr == b.attr { a.attr } else if a_is_tag && b_is_tag { .None } else {
         fail make_err(.AmbiguousContext, tmpl_name, line, col, "template branches end in different attribute contexts")
     }
 
@@ -1309,7 +1336,7 @@ priv fn join_contexts(a: Context, b: Context, tmpl_name: str, line: u32, col: u3
         attr: joined_attr,
         elem: a.elem,
         attr_nonempty: a.attr_nonempty && b.attr_nonempty,
-        just_saw_attr_action: a.just_saw_attr_action || b.just_saw_attr_action,
+        just_saw_attr_action: a.just_saw_attr_action || b.just_saw_attr_action || tag_attr_ambiguous,
         js_in_charclass: a.js_in_charclass,
         js_tmpl_has_dollar: a.js_tmpl_has_dollar || b.js_tmpl_has_dollar,
         js_tmpl_expr_open: a.js_tmpl_expr_open,
@@ -1567,11 +1594,11 @@ priv fn specialize_template(
 pub fn analyze_and_specialize(arena: ParsedArena) -> SpecializedSet fails { Error } {
     let e = Escaper {
         spec: SpecializedSet {
-            templates: [],
+            templates: Vec.with_capacity<SpecTemplate>(arena.templates.len()),
             entry_by_name: Map.new(),
-            nodes: [],
-            child_lists: [],
-            lit_bytes: [],
+            nodes: Vec.with_capacity<SpecNode>(arena.nodes.len()),
+            child_lists: Vec.with_capacity<u32>(arena.child_lists.len()),
+            lit_bytes: Vec.with_capacity<u8>(256u64),
         },
         memo: Map.new(),
         in_progress: [],

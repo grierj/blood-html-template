@@ -70,9 +70,9 @@ pub enum Instr {
     // Direct-emit fast paths (zero eval-stack traffic!)
     EmitLit { start: u32, len: u32 }
     EmitLitField1Html { lit_start: u32, lit_len: u32, field_id: u16, pic_id: u16, allow_safe_html: bool }
+    EmitLitField1UrlAttr { lit_start: u32, lit_len: u32, field_id: u16, pic_id: u16 }
     EmitLitField1Esc { lit_start: u32, lit_len: u32, field_id: u16, pic_id: u16, esc: EscPipeline }
     EmitDotEsc { esc: EscPipeline }
-    EmitField1Html { field_id: u16, pic_id: u16, allow_safe_html: bool }
     EmitField1Esc { field_id: u16, pic_id: u16, esc: EscPipeline }
     EmitFieldChainEsc { seg_start: u32, seg_len: u16, pic_base: u16, esc: EscPipeline }
     EmitVarEsc { var_slot: u16, esc: EscPipeline }
@@ -123,6 +123,7 @@ pub struct CompiledTemplate {
 /// Immutable, thread-safe, context-escaped, bytecode-compiled template set.
 pub struct Sealed {
     pub entry_by_name: Map<str, u32>
+    pub main_entry_id: u32
     pub templates: Vec<CompiledTemplate>
     pub template_names: Vec<str>
     pub code: Vec<Instr>
@@ -426,6 +427,7 @@ priv fn try_compile_fused_action(mut c: Compiler, arena: ParsedArena, pipe_idx: 
                 let pic: u16 = c.alloc_pics(1)?
                 let fid: u16 = c.intern_field(arena.strings[sidx.to_u64()])
                 let is_simple_html: bool = ((esc.s0 is .HtmlText) || (esc.s0 is .HtmlAttr)) && (esc.s1 is .None) && !esc.standalone_unquoted
+                let is_url_attr: bool = (esc.s0 is .UrlFilter) && (esc.s1 is .HtmlAttr) && (esc.s2 is .None) && !esc.standalone_unquoted
                 let allow_safe_html: bool = esc.s0 is .HtmlText
                 // Fuse with immediately preceding `EmitLit` in the same basic block!
                 if c.code.len().to_u32() > c.block_start_pc {
@@ -434,6 +436,8 @@ priv fn try_compile_fused_action(mut c: Compiler, arena: ParsedArena, pipe_idx: 
                         .EmitLit { start: ls, len: ll } => {
                             if is_simple_html {
                                 c.code[last_idx] = .EmitLitField1Html { lit_start: ls, lit_len: ll, field_id: fid, pic_id: pic, allow_safe_html }
+                            } else if is_url_attr {
+                                c.code[last_idx] = .EmitLitField1UrlAttr { lit_start: ls, lit_len: ll, field_id: fid, pic_id: pic }
                             } else {
                                 c.code[last_idx] = .EmitLitField1Esc { lit_start: ls, lit_len: ll, field_id: fid, pic_id: pic, esc }
                             }
@@ -444,7 +448,9 @@ priv fn try_compile_fused_action(mut c: Compiler, arena: ParsedArena, pipe_idx: 
                     }
                 }
                 if is_simple_html {
-                    c.code.push(.EmitField1Html { field_id: fid, pic_id: pic, allow_safe_html })
+                    c.code.push(.EmitLitField1Html { lit_start: 0u32, lit_len: 0u32, field_id: fid, pic_id: pic, allow_safe_html })
+                } else if is_url_attr {
+                    c.code.push(.EmitLitField1UrlAttr { lit_start: 0u32, lit_len: 0u32, field_id: fid, pic_id: pic })
                 } else {
                     c.code.push(.EmitField1Esc { field_id: fid, pic_id: pic, esc })
                 }
@@ -644,8 +650,8 @@ priv fn compile_spec_list(
                 if is_fast {
                     for k in body_pc..next_pc {
                         let ok: bool = match c.code[k.to_u64()] {
-                            .EmitLit { .. } | .EmitLitField1Html { .. } | .EmitLitField1Esc { .. }
-                                | .EmitField1Html { .. } | .EmitField1Esc { .. } | .EmitDotEsc { .. } => true,
+                            .EmitLit { .. } | .EmitLitField1Html { .. } | .EmitLitField1UrlAttr { .. } | .EmitLitField1Esc { .. }
+                                | .EmitField1Esc { .. } | .EmitDotEsc { .. } => true,
                             _ => false,
                         }
                         if !ok { is_fast = false; break }
@@ -716,7 +722,7 @@ priv fn compile_spec_list(
 /// Compile a `SpecializedSet` + `ParsedArena` into a flat, immutable `Sealed` bytecode engine.
 pub fn compile_specialized(
     arena: ParsedArena,
-    spec: SpecializedSet,
+    move spec: SpecializedSet,
     func_names: Vec<str>,
     move funcs: Vec<Func>,
     move extra_schemes: Vec<str>,
@@ -730,9 +736,9 @@ pub fn compile_specialized(
     }
 
     let c = Compiler {
-        code: [],
-        lit_slab: [],
-        fields: [],
+        code: Vec.with_capacity<Instr>(spec.nodes.len() + 8u64),
+        lit_slab: Vec.with_capacity<u8>(spec.lit_bytes.len()),
+        fields: Vec.with_capacity<str>(16u64),
         field_map: Map.new(),
         field_chains: [],
         const_ints: [],
@@ -771,16 +777,12 @@ pub fn compile_specialized(
         })
     }
 
-    let entry_map: Map<str, u32> = Map.new()
-    let keys = spec.entry_by_name.keys_view()
-    for i in 0u64..keys.len() {
-        let k: str = keys[i].clone()
-        let v: u32 = spec.entry_by_name.lookup(k) ?? 0u32
-        entry_map.insert(k, v)
-    }
+    let SpecializedSet { entry_by_name, .. } = spec
+    let main_id: u32 = entry_by_name.lookup("main") ?? NO_NODE
 
     Sealed {
-        entry_by_name: entry_map,
+        entry_by_name,
+        main_entry_id: main_id,
         templates: compiled_tmpls,
         template_names: tmpl_names,
         code: c.code,

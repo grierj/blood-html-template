@@ -67,7 +67,7 @@ pub fn Templates.allow_url_scheme(mut t: Templates, scheme: str) {
 pub fn Templates.seal(move t: Templates) -> Sealed fails { Error } {
     let Templates { arena, func_names, funcs, extra_schemes } = t
     let spec: SpecializedSet = analyze_and_specialize(arena)?
-    compile_specialized(arena, spec, func_names, move funcs, move extra_schemes)?
+    compile_specialized(arena, move spec, func_names, move funcs, move extra_schemes)?
 }
 
 /// Convenience helper: parse and seal a single template named `"main"`.
@@ -81,7 +81,11 @@ pub fn compile(text: str) -> Sealed fails { Error } {
 // Rendering (`Sealed`)
 // ---------------------------------------------------------------------------
 
+@inline
 priv fn Sealed.lookup_entry(s: Sealed, name: str) -> u32 fails { Error } {
+    if name == "main" && s.main_entry_id != NO_NODE {
+        return s.main_entry_id
+    }
     match s.entry_by_name.lookup(name) {
         .Some(id) => id,
         .None => fail make_err(.UnknownTemplate, name, 0u32, 0u32, "unknown template \"$name\""),

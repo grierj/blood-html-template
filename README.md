@@ -1,11 +1,11 @@
 # blood-html-template
 
-A pure-Blood (`caps: []`, zero external dependencies), context-aware HTML templating engine modeled on Go's `html/template` — built for Blood `v0.0.19` and designed for clean upstream incorporation into Blood (`anomalyco/blood#517`, `anomalyco/blood#2562`).
+A pure-Blood (`caps: []`, zero external dependencies), context-aware HTML templating engine modeled on Go's `html/template` — built for Blood `v0.0.20` and designed for clean upstream incorporation into Blood (`anomalyco/blood#517`, `anomalyco/blood#2562`).
 
 ## Highlights
 
 - **Compile-time context-aware auto-escaping (`seal()`):** Tracks browser parser state across HTML text, quoted & unquoted attributes, URL attributes (`href`, `src`, `action`, `formaction`, `poster`, `xlink:href`, etc.), `srcset`/`imagesrcset`, `<script>` (values, strings, ES6 template literals, regex-vs-division `/`), `on*` event attributes (composed `[JsText, HtmlAttr]` / `[JsValue, HtmlAttr]`), `<style>` & `style="..."` (including 3-stage `[UrlFilter, CssText, HtmlAttr]` inside `url(...)`), RCDATA (`<textarea>`, `<title>`), `<meta http-equiv="refresh">`, and HTML comments (stripped at `seal()`).
-- **Fail-closed security:** Rejects dynamic tag/attribute names (`<{{.}}>`, `<div {{.}}="x">`), names split across template chunks, partial URL schemes around actions, `srcdoc="{{.}}"`, dynamic `<script type="{{.}}">`, `<script type="importmap">` / `speculationrules` interpolations, dynamic `<meta charset>`, unsafe `<meta content>` interpolations, literal NUL bytes, `</script>` inside JS strings/comments, JavaScript template expressions (`${...}`), ambiguous branch joins (`if`/`else`, quote-toggling `range`), and context-changing recursive templates at `seal()` time; parenthesizes negative top-level JS numbers (`(-1)`) to prevent `--1` syntax hazards.
+- **Fail-closed security:** Rejects dynamic tag/attribute names (`<{{.}}>`, `<div {{.}}="x">`), conditional attribute names before `=` (`<a {{if .X}}href{{else}}title{{end}}="{{.}}">`), names split across template chunks, partial URL schemes around actions, `srcdoc="{{.}}"`, dynamic `<script type="{{.}}">`, `<script type="importmap">` / `speculationrules` interpolations, dynamic `<meta charset>`, unsafe `<meta content>` interpolations, literal NUL bytes, `</script>` inside JS strings/comments, JavaScript template expressions (`${...}`), ambiguous branch joins (`if`/`else`, quote-toggling `range`), and context-changing recursive templates at `seal()` time; parenthesizes negative top-level JS numbers (`(-1)`) to prevent `--1` syntax hazards.
 - **Ergonomic data & resource budgets:** Pass `@derive(std.Json)` structs directly via `render_struct<T: std.Json>` / `Value.encode<T>`, assemble mixed view models with `Value.builder()`, and set output, loop, and recursion limits via `RenderOptions` with atomic `errdefer out.truncate(mark)` rollback.
 - **Reusable rendering buffers.** Allocation tests cover direct table rendering and `len` on both `Value` and `std.json.Value` inputs after warmup. Functions that construct new values, formatting, and buffer growth can still allocate.
 - **Bytecode VM + AVX2 SIMD escapers:** Single coalesced `lit_slab`, fused `EmitLitField1Html` super-instructions, direct borrowed-row list loops, per-PC Monomorphic Row PIC, and hybrid `u8x32` bitmask-draining SIMD escapers using `std.bytes.find_stop_nibble` + `SpareWriter`.
@@ -117,7 +117,7 @@ Exact companion API parity with `http.SafeHtml` (`as_str`, `into_str`, `raw_trus
 
 ## Performance: A/B Races & Go `html/template` Comparison
 
-Historical measurements on Linux x86-64-v3 (AMD Ryzen 9 3900X), Blood `v0.0.19` (`blood bench --samples 30`, `-O3`) vs Go `1.27.5` (`go test -bench=. -benchmem -count=5`).
+Measured on Linux x86-64-v3 (AMD Ryzen 9 3900X), Blood `v0.0.20` (`blood bench --samples 30`, `-O3`) vs Go `1.27.5` (`go test -bench=. -benchmem -count=5`).
 
 ### Head-to-Head: 200-Row × 10-Column Context-Escaped SSR Table (~44 KB HTML + URLs + `<script>` JSON)
 
@@ -125,20 +125,20 @@ Historical measurements on Linux x86-64-v3 (AMD Ryzen 9 3900X), Blood `v0.0.19` 
 |---|---:|---:|---:|---:|
 | Go `1.27.5` `html/template` (`map[string]any`) | 2,289,116 ns | ~19 MB/s | 17,914 allocs (374 KB) | 1.0x |
 | Go `1.27.5` `html/template` (typed `struct`) | 2,264,974 ns | ~19 MB/s | 15,707 allocs (337 KB) | 1.0x |
-| Blood Race 1 Baseline: Flat Arena AST Walker (`Value`) | 724,138 ns | ~61 MB/s | — | 3.1x |
-| Blood Race 4 Baseline: Bytecode VM without PIC (`Value`) | 85,721 ns | ~513 MB/s | 0 allocs | 26.4x |
-| Blood Bytecode VM `render()` (`Value`, fresh `SafeHtml`) | 70,341 ns | ~626 MB/s | fresh output + scratch | 32.2x |
-| **Blood Bytecode VM `render_into_with_scratch` (`Value`)** | **64,446 ns** | **~683 MB/s** | **0 allocs (0 B)** | **35.1x** |
-| **Blood Bytecode VM `render_json_into_with_scratch` (`std.json.Value`)** | **63,178 ns** | **~696 MB/s** | **0 allocs (0 B)** | **35.9x** |
+| Blood Race 1 Baseline: Flat Arena AST Walker (`Value`) | 733,802 ns | ~60 MB/s | — | 3.1x |
+| Blood Race 4 Baseline: Bytecode VM without PIC (`Value`) | 74,363 ns | ~592 MB/s | 0 allocs | 30.5x |
+| Blood Bytecode VM `render()` (`Value`, fresh `SafeHtml`) | 34,957 ns | ~1.26 GB/s | fresh output + scratch | 64.8x |
+| **Blood Bytecode VM `render_into_with_scratch` (`Value`)** | **33,258 ns** | **~1.32 GB/s** | **0 allocs (0 B)** | **68.1x** |
+| **Blood Bytecode VM `render_json_into_with_scratch` (`std.json.Value`)** | **31,168 ns** | **~1.41 GB/s** | **0 allocs (0 B)** | **72.7x** |
 
 ### Race 2: SIMD Escaper Showdown (1 KB Input)
 
 | Workload | Scalar | `u8x16` SIMD | **Hybrid `u8x32` Bitmask-Drain + `SpareWriter`** | vs Scalar | vs `u8x16` |
 |---|---:|---:|---:|---:|---:|
-| HTML clean 1 KB | 802.2 ns | 67.52 ns | **37.25 ns (~27.5 GB/s)** | **21.5x** | **1.81x** |
-| HTML dirty 1 KB | 1,898.6 ns | 1,163.1 ns | **581.8 ns** | **3.26x** | **2.00x** |
-| JS string clean 1 KB | 1,013.2 ns | 94.36 ns | **53.32 ns (~19.2 GB/s)** | **19.0x** | **1.77x** |
-| JS string dirty 1 KB | 2,647.2 ns | 1,909.6 ns | **955.4 ns** | **2.77x** | **2.00x** |
+| HTML clean 1 KB | 587.0 ns | 65.28 ns | **36.60 ns (~28.0 GB/s)** | **16.0x** | **1.78x** |
+| HTML dirty 1 KB | 1,636.6 ns | 1,252.4 ns | **563.5 ns** | **2.90x** | **2.22x** |
+| JS string clean 1 KB | 900.8 ns | 93.08 ns | **37.03 ns (~27.7 GB/s)** | **24.3x** | **2.51x** |
+| JS string dirty 1 KB | 2,382.8 ns | 1,837.3 ns | **917.4 ns** | **2.60x** | **2.00x** |
 
 ### Hill-Climbing Progression (200-Row × 10-Column SSR Table)
 
@@ -147,7 +147,8 @@ Historical measurements on Linux x86-64-v3 (AMD Ryzen 9 3900X), Blood `v0.0.19` 
 3. **Round 1 (Hybrid `u8x32` bitmask-drain + `SpareWriter` + fused `[UrlFilter, HtmlAttr]`):** Escapers 2x–3.4x faster
 4. **Round 2 (`EmitLitField1Html` super-op + direct borrowed-row `range` loop + `@inline(never)` cold outlining):** `81.5 µs` (-36%)
 5. **Round 3 (256-byte `URL_HTML_SAFE_LUT` + zero-CoW PIC miss outlining + sliced `body_code`):** `68.0 µs` (-17%)
-6. **Rounds 4–5 (`@inline` hot HTML fast-path + `@inline(never)` cold arm + direct URL dispatch):** **`64.4 µs` (`Value`) / `63.2 µs` (`std.json.Value`)**
+6. **Rounds 4–5 (`@inline` hot HTML fast-path + `@inline(never)` cold arm + direct URL dispatch + security budgets):** `64.4 µs` (`Value`) / `63.2 µs` (`std.json.Value`)
+7. **Round 6 (Chunked `SpareWriter` row windows + `EmitLitField1UrlAttr` + `buf.view_of()` + single-table AVX2 JS/URL escapers):** **`33.3 µs` (`Value`) / `31.2 µs` (`std.json.Value`)**
 
 ## Architecture & Upstream Integration Notes
 

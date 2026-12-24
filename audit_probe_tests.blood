@@ -36,3 +36,23 @@ test "audit split URL schemes" {
 test "audit nested JavaScript template expression" {
     assert(audit_reject("<script>const x = `$${ {a: 1} + {{.}} }`;</script>"))
 }
+
+test "audit conditional attribute name before equals" {
+    for src in [
+        "<a {{if .X}}href{{else}}title{{end}}=\"{{.V}}\">x</a>",
+        "<a {{if .X}}href {{else}}title {{end}}=\"{{.V}}\">x</a>",
+        "<a {{if .X}}href{{end}} = \"{{.V}}\">x</a>",
+        "<a{{if .X}} href{{end}}=\"{{.V}}\">x</a>",
+        "<div {{if .X}}onclick{{else}}title{{end}}=\"{{.V}}\"></div>",
+        "<div{{if .X}} onclick{{end}}=\"{{.V}}\"></div>",
+        "<iframe {{if .X}}srcdoc{{else}}title{{end}}=\"{{.V}}\"></iframe>",
+    ] {
+        let .Err(e) = try compile(src) else { assert(false); return }
+        assert(e.kind is .DynamicTagOrAttr)
+    }
+    // Same-class attribute selection and boolean attributes before `>` remain allowed.
+    let safe_bool = compile("<button{{if .Disabled}} disabled{{end}} class=\"btn\">ok</button>")?
+    assert(safe_bool.render("main", Value.map([("Disabled", Value.bool(true))]))?.into_str() == "<button disabled class=\"btn\">ok</button>")
+    let same_url = compile("<a {{if .X}}href{{else}}src{{end}}=\"{{.V}}\">x</a>")?
+    assert(same_url.render("main", Value.map([("X", Value.bool(true)), ("V", Value.str("javascript:alert(1)"))]))?.into_str() == "<a href=\"#ZbloodZ\">x</a>")
+}

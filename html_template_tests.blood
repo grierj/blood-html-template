@@ -548,6 +548,11 @@ test "fused URL attribute escaping matches separate passes for every byte" {
     let reference = std.bytes.Bytes.new()
     let schemes: [str; 0] = []
     for i in 0u64..256 {
+        let b = i.to_u8()
+        let lo = (b & 15u8).to_u64()
+        let hi = (b >> 4u8).to_u64()
+        assert(((URL_HTML_STOP_LO[lo] & URL_HTML_STOP_HI[hi]) != 0u8) == (URL_HTML_SAFE_LUT[i] == 0u8))
+        assert(((JS_STOP_LO_FULL[lo] & JS_STOP_HI_FULL[hi]) != 0u8) == is_js_str_stop(b))
         input.clear()
         input.push_str("/path/")
         for _ in 0..(i % 65) { input.push_byte('a') }

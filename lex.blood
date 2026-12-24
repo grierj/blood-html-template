@@ -88,6 +88,19 @@ priv fn hex_val(b: u8) -> Option<u8> {
     else { .None }
 }
 
+priv const LEX_TEXT_LO: [u8; 16] = [
+    0x01u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x01u8, 0x02u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8,
+]
+priv const LEX_TEXT_HI: [u8; 16] = [
+    0x01u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x02u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8,
+]
+
 priv fn make_tok(kind: TokKind, move text: str, line: u32, col: u32, start: u64, end: u64) -> Token {
     Token { kind, text, int_val: 0, float_val: 0.0, line, col, start: start.to_u32(), end: end.to_u32() }
 }
@@ -103,24 +116,27 @@ pub fn lex_template(tmpl_name: str, src: str) -> Vec<Token> fails { Error } {
     let trim_next_text: bool = false
 
     while pos < n {
-        // Scan literal text until `{{`
+        // Scan literal text until `{{` using SIMD stop search for `{`, `\n`, and NUL.
         let text_start: u64 = pos
         let text_line: u32 = line
         let text_col: u32 = col
         while pos < n {
-            if pos + 1u64 < n && sb[pos] == '{' && sb[pos + 1u64] == '{' {
-                break
-            }
-            if sb[pos] == 0 {
-                fail make_err(.UnsafeContext, tmpl_name, line, col, "literal NUL byte in template source is not allowed")
-            }
-            if sb[pos] == '\n' {
+            let next: u64 = std.bytes.find_stop_nibble(sb, pos, n, LEX_TEXT_LO, LEX_TEXT_HI)
+            col += (next - pos).to_u32()
+            pos = next
+            if pos >= n { break }
+            let ch: u8 = sb[pos]
+            if ch == '{' {
+                if pos + 1u64 < n && sb[pos + 1u64] == '{' { break }
+                col += 1u32
+                pos += 1u64
+            } else if ch == '\n' {
                 line += 1u32
                 col = 1u32
+                pos += 1u64
             } else {
-                col += 1u32
+                fail make_err(.UnsafeContext, tmpl_name, line, col, "literal NUL byte in template source is not allowed")
             }
-            pos += 1u64
         }
 
         // Check if upcoming `{{` has left trim marker `{{- ` (requires space after `-`)

@@ -303,6 +303,17 @@ priv fn render_table_no_pic_into_with(s: Sealed, data: Value, options: RenderOpt
                                                         }
                                                     }
                                                 },
+                                                .EmitLitField1UrlAttr { lit_start, lit_len, field_id, .. } => {
+                                                    let s64: u64 = lit_start.to_u64()
+                                                    append_bytes(mut out, limit, slab[s64..(s64 + lit_len.to_u64())])?
+                                                    let fname = fields[field_id.to_u64()]
+                                                    for k in 0u64..n_ent {
+                                                        if ent[k].0 == fname {
+                                                            emit_value(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc_pipe2(.UrlFilter, .HtmlAttr), ent[k].1, extra)?
+                                                            break
+                                                        }
+                                                    }
+                                                },
                                                 .EmitLitField1Esc { lit_start, lit_len, field_id, esc, .. } => {
                                                     let s64: u64 = lit_start.to_u64()
                                                     append_bytes(mut out, limit, slab[s64..(s64 + lit_len.to_u64())])?
