@@ -183,3 +183,7 @@ blood test --engine native
 blood test html_template_tests.blood budget_tests.blood audit_probe_tests.blood --engine vm
 blood bench --samples 30
 ```
+
+## License
+
+Licensed under the [MIT License](LICENSE).
