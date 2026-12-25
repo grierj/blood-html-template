@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.22"
+
+jobs:
+  test:
+    name: Check, lint & test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        if: steps.blood-cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tmp_install="$(mktemp)"
+          trap 'rm -f "$tmp_install"' EXIT
+          curl -fsSL "https://github.com/anomalyco/blood/raw/v${BLOOD_VERSION}/tools/install/install.sh" -o "$tmp_install"
+          sh "$tmp_install" --version "${BLOOD_VERSION}"
+
+      - name: Configure Blood PATH and verify toolchain
+        run: |
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.blood/bin:$PATH"
+          command -v clang >/dev/null || (sudo apt-get update && sudo apt-get install -y clang)
+          clang --version
+          blood --version
+
+      - name: Typecheck
+        run: blood check --all-errors
+
+      - name: Lint
+        run: blood lint
+
+      - name: Test (native + external package contract)
+        run: blood test --engine native
+
+      - name: Test (VM)
+        run: blood test html_template_tests.blood budget_tests.blood audit_probe_tests.blood --engine vm
