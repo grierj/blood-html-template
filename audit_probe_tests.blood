@@ -56,3 +56,45 @@ test "audit conditional attribute name before equals" {
     let same_url = compile("<a {{if .X}}href{{else}}src{{end}}=\"{{.V}}\">x</a>")?
     assert(same_url.render("main", Value.map([("X", Value.bool(true)), ("V", Value.str("javascript:alert(1)"))]))?.into_str() == "<a href=\"#ZbloodZ\">x</a>")
 }
+
+test "audit JS division after member calls, non-control keywords, and operators stays JsValue" {
+    for src in [
+        "<script>var x = promise.catch(cb) / {{.}} / 2;</script>",
+        "<script>var x = obj.if(a) / {{.}} / 2;</script>",
+        "<script>var x = obj?.if(a) / {{.}} / 2;</script>",
+        "<script>var x = obj./*c*/if(a) / {{.}} / 2;</script>",
+        "<script>var x = obj.while(a) / {{.}} / 2;</script>",
+        "<script>var x = obj.for(a) / {{.}} / 2;</script>",
+        "<script>var x = obj.with(a) / {{.}} / 2;</script>",
+        "<script>var x = obj.return / {{.}} / 2;</script>",
+        "<script>var x = obj.if + (b) / {{.}} / 2;</script>",
+        "<script>const o = { if: (b) / {{.}} / 2 };</script>",
+        "<script>var x = IF(a) / {{.}} / 2;</script>",
+        "<script>var x = WHILE(a) / {{.}} / 2;</script>",
+        "<script>var x = await (a) / {{.}} / 2;</script>",
+        "<script>function f() { return (a) / {{.}} / 2; }</script>",
+    ] {
+        let s = compile(src)?
+        let got = s.render("main", Value.str("alert(1)"))?.into_str()
+        assert(got.contains("/ \"alert(1)\" / 2"))
+    }
+
+    // Branch disagreement on control-flow vs expression paren must fail closed.
+    for bad in [
+        "<script>{{if .X}}if (a){{else}}foo(a){{end}} /{{.P}}/</script>",
+        "<script>{{if .X}}if (a{{else}}(a{{end}}) /{{.P}}/</script>",
+        "<script>{{if .X}}obj.{{else}}x{{end}}if(a) / {{.P}} / 2</script>",
+    ] {
+        let .Err(e) = try compile(bad) else { assert(false); return }
+        assert(e.kind is .AmbiguousContext)
+    }
+
+    // Exceeding the 64-level JS paren mask fails closed if followed by `/`.
+    let deep: str = "<script>"
+    for _ in 0u64..65u64 { deep.push("(") }
+    deep.push("() => { if (x) /{{.}}/; }")
+    for _ in 0u64..65u64 { deep.push(")") }
+    deep.push("</script>")
+    let .Err(deep_err) = try compile(deep) else { assert(false); return }
+    assert(deep_err.kind is .AmbiguousContext)
+}

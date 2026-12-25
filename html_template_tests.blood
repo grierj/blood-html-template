@@ -183,10 +183,20 @@ test "xss: script values, strings, template literals, regexp vs division, U+2028
     // JS string + ES6 template literal escaping (` and $)
     assert(render_one("<script>var s = `hi {{.}}`;</script>", Value.str("`$${alert(1)}`"))? == "<script>var s = `hi \\u0060\\u0024{alert(1)}\\u0060`;</script>")
 
-    // JS regexp vs division `/`
+    // JS regexp vs division `/` (including control-flow conditions)
     assert(render_one("<script>var r = /{{.}}/;</script>", Value.str("a/b.*(c)"))? == "<script>var r = /a\\/b\\.\\*\\(c\\)/;</script>")
+    assert(render_one("<script>var r = /{{.}}/;</script>", Value.str(")"))? == "<script>var r = /\\)/;</script>")
     assert(render_one("<script>function f(){return /{{.}}/;}</script>", Value.str("x/y"))? == "<script>function f(){return /x\\/y/;}</script>")
     assert(render_one("<script>var q = a / {{.}};</script>", Value.int(5i64))? == "<script>var q = a / 5;</script>")
+    assert(render_one("<script>if (true) /{{.}}/.test('x');</script>", Value.str("x"))? == "<script>if (true) /x/.test('x');</script>")
+    assert(render_one("<script>if (true) /{{.}}/g.test('x');</script>", Value.str("/;alert(1)//"))? == "<script>if (true) /\\/;alert\\(1\\)\\/\\//g.test('x');</script>")
+    assert(render_one("<script>while (true) /{{.}}/.test('x');</script>", Value.str("x/y"))? == "<script>while (true) /x\\/y/.test('x');</script>")
+    assert(render_one("<script>for (let i = 0; i < 1; i++) /{{.}}/.test('x');</script>", Value.str("a(b)"))? == "<script>for (let i = 0; i < 1; i++) /a\\(b\\)/.test('x');</script>")
+    assert(render_one("<script>for await (const x of xs) /{{.}}/.test(x);</script>", Value.str("a/b"))? == "<script>for await (const x of xs) /a\\/b/.test(x);</script>")
+    assert(render_one("<script>with (obj) /{{.}}/.test('x');</script>", Value.str("a/b"))? == "<script>with (obj) /a\\/b/.test('x');</script>")
+    assert(render_one("<script>if (foo(() => { if (x) bar(); })) /{{.}}/.test('x');</script>", Value.str("a/b"))? == "<script>if (foo(() => { if (x) bar(); })) /a\\/b/.test('x');</script>")
+    assert(render_one("<script>if /* c */ (s == \"(\") /{{.}}/.test('x');</script>", Value.str("a/b"))? == "<script>if /* c */ (s == \"(\") /a\\/b/.test('x');</script>")
+    assert(render_one("<button onclick=\"if (true) /{{.}}/.test('x')\">go</button>", Value.str("a/b"))? == "<button onclick=\"if (true) /a\\/b/.test('x')\">go</button>")
 
     // Composed `on*` event handler attributes (`[JsText, HtmlAttr]` and `[JsValue, HtmlAttr]`)
     assert(render_one("<button onclick=\"f('{{.}}')\">go</button>", Value.str("');alert(1)//"))? == "<button onclick=\"f('\\u0027);alert(1)\\/\\/')\">go</button>")

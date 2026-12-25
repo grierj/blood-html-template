@@ -70,6 +70,13 @@ priv enum JsCtx {
 }
 
 @derive(Copy, Eq, Hash, Show)
+priv enum JsCtrlPending {
+    None
+    For
+    Cond
+}
+
+@derive(Copy, Eq, Hash, Show)
 priv enum AttrKind {
     None
     Script
@@ -102,6 +109,10 @@ priv struct Context {
     pub url_has_prefix: bool = false
     pub url_after_action: bool = false
     pub js_ctx: JsCtx = .Regexp
+    pub js_paren_depth: u32 = 0u32
+    pub js_ctrl_paren_mask: u64 = 0u64
+    pub js_ctrl_pending: JsCtrlPending = .None
+    pub js_after_dot: bool = false
     pub attr: AttrKind = .None
     pub elem: ElemKind = .None
     pub attr_nonempty: bool = false
@@ -195,6 +206,15 @@ priv fn eq_ci(buf: [u8], s: u64, e: u64, lit: str) -> bool {
     std.bytes.eq_ignore_ascii_case(buf, s, e, lit)
 }
 
+priv fn eq_exact(buf: [u8], s: u64, e: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if e - s != lb.len() { return false }
+    for i in 0u64..lb.len() {
+        if buf[s + i] != lb[i] { return false }
+    }
+    true
+}
+
 priv fn starts_with_ci(buf: [u8], pos: u64, lit: str) -> bool {
     let n: u64 = lit.len()
     if pos + n > buf.len() { return false }
@@ -256,20 +276,26 @@ priv fn classify_attr(elem: ElemKind, buf: [u8], s: u64, e: u64, meta_is_refresh
 }
 
 priv fn is_js_regexp_keyword(buf: [u8], s: u64, e: u64) -> bool {
-    eq_ci(buf, s, e, "return")
-        || eq_ci(buf, s, e, "throw")
-        || eq_ci(buf, s, e, "case")
-        || eq_ci(buf, s, e, "delete")
-        || eq_ci(buf, s, e, "in")
-        || eq_ci(buf, s, e, "instanceof")
-        || eq_ci(buf, s, e, "new")
-        || eq_ci(buf, s, e, "typeof")
-        || eq_ci(buf, s, e, "void")
-        || eq_ci(buf, s, e, "yield")
-        || eq_ci(buf, s, e, "await")
-        || eq_ci(buf, s, e, "else")
-        || eq_ci(buf, s, e, "do")
-        || eq_ci(buf, s, e, "of")
+    eq_exact(buf, s, e, "return")
+        || eq_exact(buf, s, e, "throw")
+        || eq_exact(buf, s, e, "case")
+        || eq_exact(buf, s, e, "delete")
+        || eq_exact(buf, s, e, "in")
+        || eq_exact(buf, s, e, "instanceof")
+        || eq_exact(buf, s, e, "new")
+        || eq_exact(buf, s, e, "typeof")
+        || eq_exact(buf, s, e, "void")
+        || eq_exact(buf, s, e, "yield")
+        || eq_exact(buf, s, e, "await")
+        || eq_exact(buf, s, e, "else")
+        || eq_exact(buf, s, e, "do")
+        || eq_exact(buf, s, e, "of")
+}
+
+priv fn is_js_control_cond_keyword(buf: [u8], s: u64, e: u64) -> bool {
+    eq_exact(buf, s, e, "if")
+        || eq_exact(buf, s, e, "while")
+        || eq_exact(buf, s, e, "with")
 }
 
 priv fn is_close_tag_at(buf: [u8], pos: u64, tag: str) -> bool {
@@ -299,13 +325,21 @@ priv fn reset_url(mut ctx: Context, part: UrlPart) {
     ctx.url_after_action = false
 }
 
+priv fn reset_js_state(mut ctx: Context) {
+    ctx.js_in_charclass = false
+    ctx.js_tmpl_has_dollar = false
+    ctx.js_tmpl_expr_open = false
+    ctx.js_paren_depth = 0u32
+    ctx.js_ctrl_paren_mask = 0u64
+    ctx.js_ctrl_pending = .None
+    ctx.js_after_dot = false
+}
+
 priv fn enter_attr_value_state(mut ctx: Context) {
     ctx.attr_nonempty = false
     reset_url(mut ctx, .None)
     ctx.just_saw_attr_action = false
-    ctx.js_in_charclass = false
-    ctx.js_tmpl_has_dollar = false
-    ctx.js_tmpl_expr_open = false
+    reset_js_state(mut ctx)
     match ctx.attr {
         .Url => {
             ctx.state = .Url
@@ -334,9 +368,7 @@ priv fn leave_attr_to_tag(mut ctx: Context, ended_by_gt: bool) {
     ctx.attr = .None
     ctx.attr_nonempty = false
     ctx.just_saw_attr_action = false
-    ctx.js_in_charclass = false
-    ctx.js_tmpl_has_dollar = false
-    ctx.js_tmpl_expr_open = false
+    reset_js_state(mut ctx)
     if ended_by_gt {
         enter_after_tag_close(mut ctx)
     } else {
@@ -352,9 +384,7 @@ priv fn enter_after_tag_close(mut ctx: Context) {
     ctx.attr = .None
     ctx.attr_nonempty = false
     ctx.just_saw_attr_action = false
-    ctx.js_in_charclass = false
-    ctx.js_tmpl_has_dollar = false
-    ctx.js_tmpl_expr_open = false
+    reset_js_state(mut ctx)
     ctx.meta_is_refresh = false
     ctx.meta_is_content_type = false
     ctx.is_end_tag = false
@@ -449,6 +479,7 @@ priv fn transition_static_text(
                     fail make_err(.UnclosedJsToken, tmpl_name, line, col, "`</script>` inside unclosed JS string, regexp, or comment")
                 }
                 out_lit.push(b)
+                reset_js_state(mut ctx)
                 ctx.state = .TagStart
                 ctx.elem = .None
                 ctx.script_is_disallowed = false
@@ -808,16 +839,22 @@ priv fn transition_static_text(
                 if b == '"' {
                     out_lit.push(b)
                     ctx.state = .JsDquot
+                    ctx.js_ctrl_pending = .None
+                    ctx.js_after_dot = false
                     i += 1u64
                 } else if b == '\'' {
                     out_lit.push(b)
                     ctx.state = .JsSquot
+                    ctx.js_ctrl_pending = .None
+                    ctx.js_after_dot = false
                     i += 1u64
                 } else if b == '`' {
                     out_lit.push(b)
                     ctx.state = .JsTmplLit
                     ctx.js_tmpl_has_dollar = false
                     ctx.js_tmpl_expr_open = false
+                    ctx.js_ctrl_pending = .None
+                    ctx.js_after_dot = false
                     i += 1u64
                 } else if b == '/' && i + 1u64 < n && sb[i + 1u64] == '/' {
                     out_lit.push('/')
@@ -831,6 +868,8 @@ priv fn transition_static_text(
                     i += 2u64
                 } else if b == '/' {
                     out_lit.push('/')
+                    ctx.js_ctrl_pending = .None
+                    ctx.js_after_dot = false
                     if ctx.js_ctx is .Regexp {
                         ctx.state = .JsRegexp
                         ctx.js_in_charclass = false
@@ -846,7 +885,22 @@ priv fn transition_static_text(
                         out_lit.push(sb[i])
                         i += 1u64
                     }
-                    if is_js_regexp_keyword(sb, start, i) {
+                    let after_dot: bool = ctx.js_after_dot
+                    let prev_ctrl: JsCtrlPending = ctx.js_ctrl_pending
+                    ctx.js_after_dot = false
+                    ctx.js_ctrl_pending = .None
+                    if after_dot {
+                        ctx.js_ctx = .DivOp
+                    } else if eq_exact(sb, start, i, "for") {
+                        ctx.js_ctrl_pending = .For
+                        ctx.js_ctx = .Regexp
+                    } else if is_js_control_cond_keyword(sb, start, i) {
+                        ctx.js_ctrl_pending = .Cond
+                        ctx.js_ctx = .Regexp
+                    } else if (prev_ctrl is .For) && eq_exact(sb, start, i, "await") {
+                        ctx.js_ctrl_pending = .Cond
+                        ctx.js_ctx = .Regexp
+                    } else if is_js_regexp_keyword(sb, start, i) {
                         ctx.js_ctx = .Regexp
                     } else {
                         ctx.js_ctx = .DivOp
@@ -856,23 +910,75 @@ priv fn transition_static_text(
                         out_lit.push(sb[i])
                         i += 1u64
                     }
+                    ctx.js_ctrl_pending = .None
+                    ctx.js_after_dot = false
                     ctx.js_ctx = .DivOp
                 } else if is_html_space(b) {
                     out_lit.push(b)
                     i += 1u64
-                } else if b == ')' || b == ']' {
+                } else if b == '(' {
                     out_lit.push(b)
+                    let is_ctrl: bool = !(ctx.js_ctrl_pending is .None)
+                    ctx.js_ctrl_pending = .None
+                    ctx.js_after_dot = false
+                    if ctx.js_paren_depth < 64u32 {
+                        let bit: u64 = 1u64 << ctx.js_paren_depth.to_u64()
+                        if is_ctrl {
+                            ctx.js_ctrl_paren_mask = ctx.js_ctrl_paren_mask | bit
+                        } else if (ctx.js_ctrl_paren_mask & bit) != 0u64 {
+                            ctx.js_ctrl_paren_mask = ctx.js_ctrl_paren_mask ^ bit
+                        }
+                        ctx.js_paren_depth += 1u32
+                    } else if ctx.js_paren_depth < 0xFFFF_FFFFu32 {
+                        ctx.js_paren_depth += 1u32
+                    }
+                    ctx.js_ctx = .Regexp
+                    i += 1u64
+                } else if b == ')' {
+                    out_lit.push(b)
+                    ctx.js_ctrl_pending = .None
+                    ctx.js_after_dot = false
+                    if ctx.js_paren_depth > 64u32 {
+                        ctx.js_paren_depth -= 1u32
+                        ctx.js_ctx = .Unknown
+                    } else if ctx.js_paren_depth > 0u32 {
+                        ctx.js_paren_depth -= 1u32
+                        let bit: u64 = 1u64 << ctx.js_paren_depth.to_u64()
+                        if (ctx.js_ctrl_paren_mask & bit) != 0u64 {
+                            ctx.js_ctrl_paren_mask = ctx.js_ctrl_paren_mask ^ bit
+                            ctx.js_ctx = .Regexp
+                        } else {
+                            ctx.js_ctx = .DivOp
+                        }
+                    } else {
+                        ctx.js_ctx = .DivOp
+                    }
+                    i += 1u64
+                } else if b == ']' {
+                    out_lit.push(b)
+                    ctx.js_ctrl_pending = .None
+                    ctx.js_after_dot = false
                     ctx.js_ctx = .DivOp
                     i += 1u64
                 } else if (b == '+' || b == '-') && i + 1u64 < n && sb[i + 1u64] == b {
                     // `++` / `--` could be postfix or prefix
                     out_lit.push(b)
                     out_lit.push(b)
+                    ctx.js_ctrl_pending = .None
+                    ctx.js_after_dot = false
                     ctx.js_ctx = .Unknown
                     i += 2u64
-                } else {
-                    // Punctuation/operators `(`, `[`, `{`, `}`, `;`, `,`, `=`, `:`, `?`, `!`, `&`, `|`, `^`, `~`, `*`, `%`, `<`, `>`, `+`, `-`
+                } else if b == '.' {
                     out_lit.push(b)
+                    ctx.js_ctrl_pending = .None
+                    ctx.js_after_dot = true
+                    ctx.js_ctx = .Regexp
+                    i += 1u64
+                } else {
+                    // Punctuation/operators `[`, `{`, `}`, `;`, `,`, `=`, `:`, `?`, `!`, `&`, `|`, `^`, `~`, `*`, `%`, `<`, `>`, `+`, `-`
+                    out_lit.push(b)
+                    ctx.js_ctrl_pending = .None
+                    ctx.js_after_dot = false
                     ctx.js_ctx = .Regexp
                     i += 1u64
                 }
@@ -1237,6 +1343,8 @@ priv fn escape_action_ctx(ctx_in: Context, tmpl_name: str, line: u32, col: u32) 
         },
         .Js => {
             ctx.js_ctx = .DivOp
+            ctx.js_ctrl_pending = .None
+            ctx.js_after_dot = false
             compose_with_delim(.JsValue, .None, ctx.delim, standalone_unq)
         },
         .JsDquot | .JsSquot => compose_with_delim(.JsText, .None, ctx.delim, standalone_unq),
@@ -1308,6 +1416,10 @@ priv fn join_contexts(a: Context, b: Context, tmpl_name: str, line: u32, col: u3
     if a.delim != b.delim || a.elem != b.elem
         || a.js_in_charclass != b.js_in_charclass
         || a.js_tmpl_expr_open != b.js_tmpl_expr_open
+        || a.js_paren_depth != b.js_paren_depth
+        || a.js_ctrl_paren_mask != b.js_ctrl_paren_mask
+        || a.js_ctrl_pending != b.js_ctrl_pending
+        || a.js_after_dot != b.js_after_dot
         || a.meta_is_refresh != b.meta_is_refresh
         || a.meta_is_content_type != b.meta_is_content_type
         || a.script_is_disallowed != b.script_is_disallowed
@@ -1333,6 +1445,10 @@ priv fn join_contexts(a: Context, b: Context, tmpl_name: str, line: u32, col: u3
         url_has_prefix: a.url_has_prefix || b.url_has_prefix,
         url_after_action: a.url_after_action || b.url_after_action,
         js_ctx: jc,
+        js_paren_depth: a.js_paren_depth,
+        js_ctrl_paren_mask: a.js_ctrl_paren_mask,
+        js_ctrl_pending: a.js_ctrl_pending,
+        js_after_dot: a.js_after_dot,
         attr: joined_attr,
         elem: a.elem,
         attr_nonempty: a.attr_nonempty && b.attr_nonempty,
