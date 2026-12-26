@@ -137,6 +137,24 @@ priv struct Parser {
     pub pos: u64
     pub depth: u32
     pub range_depth: u32
+    pub pending_defines: Vec<(str, u32, u32)>
+}
+
+priv fn Parser.has_pending_define(p: Parser, name: str) -> bool {
+    for i in 0u64..p.pending_defines.len() {
+        if p.pending_defines[i].0 == name { return true }
+    }
+    false
+}
+
+priv fn Parser.stage_define(mut p: Parser, name: str, root_start: u32, root_len: u32) {
+    for i in 0u64..p.pending_defines.len() {
+        if p.pending_defines[i].0 == name {
+            p.pending_defines[i] = (name.clone(), root_start, root_len)
+            return
+        }
+    }
+    p.pending_defines.push((name.clone(), root_start, root_len))
 }
 
 priv fn Parser.peek(p: Parser) -> TokKind {
@@ -240,7 +258,7 @@ priv fn parse_arg(mut p: Parser, mut arena: ParsedArena) -> Arg fails { Error } 
                 fail make_err(.RecursionLimit, p.tmpl_name, line, col, "expression nesting limit exceeded")
             }
             p.depth += 1u32
-            let pidx: u32 = parse_pipeline(mut p, mut arena, true)?
+            let pidx: u32 = parse_pipeline(mut p, mut arena, true, false)?
             p.depth -= 1u32
             if !(p.peek() is .RParen) {
                 fail make_err(.Syntax, p.tmpl_name, p.line(), p.col(), "expected `)`")
@@ -269,7 +287,7 @@ priv fn can_start_arg(k: TokKind) -> bool {
     }
 }
 
-priv fn parse_pipeline(mut p: Parser, mut arena: ParsedArena, in_paren: bool) -> u32 fails { Error } {
+priv fn parse_pipeline(mut p: Parser, mut arena: ParsedArena, in_paren: bool, allow_two_vars: bool) -> u32 fails { Error } {
     let line: u32 = p.line()
     let col: u32 = p.col()
     let is_assign: bool = false
@@ -288,6 +306,9 @@ priv fn parse_pipeline(mut p: Parser, mut arena: ParsedArena, in_paren: bool) ->
             is_assign = next1 is .Assign
             p.pos += 2u64
         } else if next1 is .Comma && (p.peek_at(2u64) is .Var) && ((p.peek_at(3u64) is .Declare) || (p.peek_at(3u64) is .Assign)) {
+            if !allow_two_vars {
+                fail make_err(.Syntax, p.tmpl_name, line, col, "two-variable declaration is only allowed in `range`")
+            }
             let v1: str = p.take_text()
             let v2: str = std.mem.take(mut p.toks[p.pos + 2].text)
             if v1.is_empty() || v2.is_empty() {
@@ -421,7 +442,7 @@ priv fn parse_list(mut p: Parser, mut arena: ParsedArena, allow_else: bool, allo
             },
             .KwRange => {
                 p.pos += 1u64
-                let pidx: u32 = parse_pipeline(mut p, mut arena, false)?
+                let pidx: u32 = parse_pipeline(mut p, mut arena, false, true)?
                 p.expect_right_delim()?
                 p.range_depth += 1u32
                 let (body_nodes, sr) = parse_list(mut p, mut arena, true, true)?
@@ -452,7 +473,7 @@ priv fn parse_list(mut p: Parser, mut arena: ParsedArena, allow_else: bool, allo
                     fail make_err(.Syntax, p.tmpl_name, aline, acol, "expected `{{end}}` for `define \"$dname\"`")
                 }
                 let (rs, rl) = arena.add_list(dnodes.view_of())
-                register_parsed_template(mut arena, dname, rs, rl)
+                p.stage_define(dname, rs, rl)
             },
             .KwTemplate => {
                 p.pos += 1u64
@@ -463,7 +484,7 @@ priv fn parse_list(mut p: Parser, mut arena: ParsedArena, allow_else: bool, allo
                 p.pos += 1u64
                 let ni: u32 = arena.add_str(move tname)
                 let pidx: u32 = if !(p.peek() is .RightDelim) {
-                    parse_pipeline(mut p, mut arena, false)?
+                    parse_pipeline(mut p, mut arena, false, false)?
                 } else {
                     NO_NODE
                 }
@@ -477,7 +498,7 @@ priv fn parse_list(mut p: Parser, mut arena: ParsedArena, allow_else: bool, allo
                 }
                 let bname: str = p.take_text()
                 p.pos += 1u64
-                let pidx: u32 = parse_pipeline(mut p, mut arena, false)?
+                let pidx: u32 = parse_pipeline(mut p, mut arena, false, false)?
                 p.expect_right_delim()?
                 let (bnodes, sr) = parse_list(mut p, mut arena, false, true)?
                 if !(sr is .End) {
@@ -485,8 +506,8 @@ priv fn parse_list(mut p: Parser, mut arena: ParsedArena, allow_else: bool, allo
                 }
                 let (rs, rl) = arena.add_list(bnodes.view_of())
                 // `block` defines the default template ONLY if not already defined (or replaces before seal; Go defines it immediately and later `define` overrides it)
-                if !arena.by_name.contains(bname) {
-                    register_parsed_template(mut arena, bname, rs, rl)
+                if !arena.by_name.contains(bname) && !p.has_pending_define(bname) {
+                    p.stage_define(bname, rs, rl)
                 }
                 let ni: u32 = arena.add_str(move bname)
                 out.push(arena.add_node(Node { kind: .Template { name_idx: ni, pipe_idx: pidx }, line: aline, col: acol }))
@@ -508,7 +529,7 @@ priv fn parse_list(mut p: Parser, mut arena: ParsedArena, allow_else: bool, allo
                 out.push(arena.add_node(Node { kind: .Continue, line: aline, col: acol }))
             },
             _ => {
-                let pidx: u32 = parse_pipeline(mut p, mut arena, false)?
+                let pidx: u32 = parse_pipeline(mut p, mut arena, false, false)?
                 p.expect_right_delim()?
                 out.push(arena.add_node(Node { kind: .Action { pipe_idx: pidx }, line: aline, col: acol }))
             },
@@ -520,7 +541,12 @@ priv fn parse_list(mut p: Parser, mut arena: ParsedArena, allow_else: bool, allo
 }
 
 priv fn parse_if_tail(mut p: Parser, mut arena: ParsedArena, aline: u32, acol: u32) -> u32 fails { Error } {
-    let pidx: u32 = parse_pipeline(mut p, mut arena, false)?
+    if p.depth >= MAX_PARSE_DEPTH {
+        fail make_err(.RecursionLimit, p.tmpl_name, aline, acol, "template nesting limit exceeded")
+    }
+    p.depth += 1u32
+    defer p.depth -= 1u32
+    let pidx: u32 = parse_pipeline(mut p, mut arena, false, false)?
     p.expect_right_delim()?
     let (then_nodes, sr) = parse_list(mut p, mut arena, true, true)?
     let else_nodes: Vec<u32> = match sr {
@@ -542,7 +568,12 @@ priv fn parse_if_tail(mut p: Parser, mut arena: ParsedArena, aline: u32, acol: u
 }
 
 priv fn parse_with_tail(mut p: Parser, mut arena: ParsedArena, aline: u32, acol: u32) -> u32 fails { Error } {
-    let pidx: u32 = parse_pipeline(mut p, mut arena, false)?
+    if p.depth >= MAX_PARSE_DEPTH {
+        fail make_err(.RecursionLimit, p.tmpl_name, aline, acol, "template nesting limit exceeded")
+    }
+    p.depth += 1u32
+    defer p.depth -= 1u32
+    let pidx: u32 = parse_pipeline(mut p, mut arena, false, false)?
     p.expect_right_delim()?
     let (body_nodes, sr) = parse_list(mut p, mut arena, true, true)?
     let else_nodes: Vec<u32> = match sr {
@@ -588,11 +619,14 @@ priv fn parse_into_arena(mut arena: ParsedArena, name: str, text: str) fails { E
     arena.cmds.reserve(est_acts)
     arena.args.reserve(est_acts)
     arena.field_segs.reserve(est_acts)
-    let p = Parser { tmpl_name: name.clone(), toks, pos: 0u64, depth: 0u32, range_depth: 0u32 }
+    let p = Parser { tmpl_name: name.clone(), toks, pos: 0u64, depth: 0u32, range_depth: 0u32, pending_defines: [] }
     let (roots, sr) = parse_list(mut p, mut arena, false, false)?
     if !(sr is .Eof) {
         fail make_err(.Syntax, name, p.line(), p.col(), "unexpected closing directive")
     }
     let (rs, rl) = arena.add_list(roots.view_of())
+    for i in 0u64..p.pending_defines.len() {
+        register_parsed_template(mut arena, p.pending_defines[i].0, p.pending_defines[i].1, p.pending_defines[i].2)
+    }
     register_parsed_template(mut arena, name, rs, rl)
 }

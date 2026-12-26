@@ -101,6 +101,53 @@ priv const LEX_TEXT_HI: [u8; 16] = [
     0x00u8, 0x00u8, 0x00u8, 0x00u8,
 ]
 
+priv fn parse_int_literal(raw: str) -> Option<i64> {
+    let sb: [u8] = raw
+    let n: u64 = sb.len()
+    if n == 0u64 { return .None }
+    let neg: bool = false
+    let i: u64 = 0u64
+    if sb[i] == '-' {
+        neg = true
+        i += 1u64
+    } else if sb[i] == '+' {
+        i += 1u64
+    }
+    if i + 2u64 <= n && sb[i] == '0' && (sb[i + 1u64] == 'x' || sb[i + 1u64] == 'X') {
+        i += 2u64
+        let acc: u64 = 0u64
+        let saw_digit: bool = false
+        while i < n {
+            if sb[i] == '_' { i += 1u64; continue }
+            let .Some(d) = hex_val(sb[i]) else { return .None }
+            if acc > (std.u64.MAX - d.to_u64()) / 16u64 { return .None }
+            acc = acc * 16u64 + d.to_u64()
+            saw_digit = true
+            i += 1u64
+        }
+        if !saw_digit { return .None }
+        if neg {
+            if acc > 9223372036854775808u64 { return .None }
+            if acc == 9223372036854775808u64 { return .Some(std.i64.MIN) }
+            return .Some(-(acc.to_i64()))
+        }
+        if acc > std.i64.MAX.to_u64() { return .None }
+        return .Some(acc.to_i64())
+    }
+    let clean = std.bytes.Bytes.with_capacity(n)
+    if neg { clean.push_byte('-') }
+    let saw_dec: bool = false
+    while i < n {
+        if sb[i] == '_' { i += 1u64; continue }
+        clean.push_byte(sb[i])
+        saw_dec = true
+        i += 1u64
+    }
+    if !saw_dec { return .None }
+    let clean_s = clean.to_str() ?? return .None
+    try std.num.parse_i64(clean_s)
+}
+
 priv fn make_tok(kind: TokKind, move text: str, line: u32, col: u32, start: u64, end: u64) -> Token {
     Token { kind, text, int_val: 0, float_val: 0.0, line, col, start: start.to_u32(), end: end.to_u32() }
 }
@@ -426,32 +473,40 @@ priv fn lex_template(tmpl_name: str, src: str) -> Vec<Token> fails { Error } {
             } else if is_digit(c) || ((c == '-' || c == '+') && pos + 1u64 < n && is_digit(sb[pos + 1u64])) {
                 let is_float: bool = false
                 if c == '-' || c == '+' { pos += 1u64; col += 1u32 }
-                while pos < n && (is_digit(sb[pos]) || sb[pos] == '_' || sb[pos] == 'x' || sb[pos] == 'X'
-                    || (sb[pos] >= 'a' && sb[pos] <= 'f') || (sb[pos] >= 'A' && sb[pos] <= 'F')) {
-                    pos += 1u64; col += 1u32
-                }
-                if pos < n && sb[pos] == '.' && pos + 1u64 < n && is_digit(sb[pos + 1u64]) {
-                    is_float = true
-                    pos += 1u64; col += 1u32
+                if pos + 1u64 < n && sb[pos] == '0' && (sb[pos + 1u64] == 'x' || sb[pos + 1u64] == 'X') {
+                    pos += 2u64; col += 2u32
+                    while pos < n && (is_digit(sb[pos]) || sb[pos] == '_'
+                        || (sb[pos] >= 'a' && sb[pos] <= 'f') || (sb[pos] >= 'A' && sb[pos] <= 'F')) {
+                        pos += 1u64; col += 1u32
+                    }
+                } else {
                     while pos < n && (is_digit(sb[pos]) || sb[pos] == '_') {
                         pos += 1u64; col += 1u32
                     }
-                }
-                if pos < n && (sb[pos] == 'e' || sb[pos] == 'E') {
-                    is_float = true
-                    pos += 1u64; col += 1u32
-                    if pos < n && (sb[pos] == '+' || sb[pos] == '-') { pos += 1u64; col += 1u32 }
-                    while pos < n && is_digit(sb[pos]) { pos += 1u64; col += 1u32 }
+                    if pos < n && sb[pos] == '.' && pos + 1u64 < n && is_digit(sb[pos + 1u64]) {
+                        is_float = true
+                        pos += 1u64; col += 1u32
+                        while pos < n && (is_digit(sb[pos]) || sb[pos] == '_') {
+                            pos += 1u64; col += 1u32
+                        }
+                    }
+                    if pos < n && (sb[pos] == 'e' || sb[pos] == 'E') {
+                        is_float = true
+                        pos += 1u64; col += 1u32
+                        if pos < n && (sb[pos] == '+' || sb[pos] == '-') { pos += 1u64; col += 1u32 }
+                        while pos < n && is_digit(sb[pos]) { pos += 1u64; col += 1u32 }
+                    }
                 }
                 let raw_num: str = src[t_start..pos].clone()
                 if is_float {
-                    let fv_opt: Option<f64> = try std.num.parse_f64(raw_num)
+                    let clean_f = raw_num.replace("_", "")
+                    let fv_opt: Option<f64> = try std.num.parse_f64(clean_f)
                     match fv_opt {
                         .Some(fv) => toks.push(Token { kind: .Float, text: raw_num, int_val: 0i64, float_val: fv, line: t_line, col: t_col, start: t_start.to_u32(), end: pos.to_u32() }),
                         .None => fail make_err(.Syntax, tmpl_name, t_line, t_col, "bad float literal: $raw_num"),
                     }
                 } else {
-                    let iv_opt: Option<i64> = try std.num.parse_i64(raw_num)
+                    let iv_opt: Option<i64> = parse_int_literal(raw_num)
                     match iv_opt {
                         .Some(iv) => toks.push(Token { kind: .Int, text: raw_num, int_val: iv, float_val: 0.0, line: t_line, col: t_col, start: t_start.to_u32(), end: pos.to_u32() }),
                         .None => fail make_err(.Syntax, tmpl_name, t_line, t_col, "bad integer literal: $raw_num"),

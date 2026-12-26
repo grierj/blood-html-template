@@ -460,7 +460,7 @@ priv fn transition_static_text(
                 if ctx.state is .JsDquot | .JsSquot | .JsTmplLit | .JsRegexp | .JsBlockCmt {
                     fail make_err(.UnclosedJsToken, tmpl_name, line, col, "unclosed JS token at end of event handler attribute")
                 }
-                if ctx.state is .CssDquot | .CssSquot | .CssBlockCmt {
+                if ctx.state is .CssDquot | .CssSquot | .CssDqUrl | .CssSqUrl | .CssBlockCmt {
                     fail make_err(.UnsafeContext, tmpl_name, line, col, "unclosed CSS token at end of style attribute")
                 }
                 out_lit.push(b)
@@ -488,7 +488,7 @@ priv fn transition_static_text(
                 continue
             }
             if ctx.elem is .Style && b == '<' && is_close_tag_at(sb, i, "style") {
-                if ctx.state is .CssDquot | .CssSquot | .CssBlockCmt {
+                if ctx.state is .CssDquot | .CssSquot | .CssDqUrl | .CssSqUrl | .CssBlockCmt {
                     fail make_err(.UnsafeContext, tmpl_name, line, col, "`</style>` inside unclosed CSS string or comment")
                 }
                 out_lit.push(b)
@@ -670,6 +670,7 @@ priv fn transition_static_text(
                     i += 1u64
                 } else if b == '/' {
                     out_lit.push('/')
+                    ctx.attr = .None
                     // In HTML a trailing slash does not close script, style or RCDATA elements.
                     i += 1
                 } else if is_html_space(b) {
@@ -705,6 +706,7 @@ priv fn transition_static_text(
                             i += 1u64
                         } else {
                             out_lit.push(sb[i])
+                            ctx.attr = .None
                             ctx.state = .Tag
                             i += 1u64
                         }
@@ -737,6 +739,7 @@ priv fn transition_static_text(
                     i += 1u64
                 } else {
                     out_lit.push(b)
+                    ctx.attr = .None
                     ctx.state = .Tag
                     i += 1u64
                 }
@@ -824,12 +827,14 @@ priv fn transition_static_text(
             .Srcset => {
                 if b == ',' {
                     reset_url(mut ctx, .PreQuery)
-                } else if ctx.url_part is .PreQuery {
-                    if ctx.url_after_action && (b == ':' || b == '&') {
-                        fail make_err(.UnsafeContext, tmpl_name, line, col, "srcset URL scheme may be completed after an action")
+                } else {
+                    if ctx.url_part is .PreQuery {
+                        if ctx.url_after_action && (b == ':' || b == '&') {
+                            fail make_err(.UnsafeContext, tmpl_name, line, col, "srcset URL scheme may be completed after an action")
+                        }
+                        if !is_html_space(b) { ctx.url_has_prefix = true }
+                        if b == '/' { ctx.url_part = .Unknown }
                     }
-                    if !is_html_space(b) { ctx.url_has_prefix = true }
-                    if b == '/' { ctx.url_part = .Unknown }
                     if b == '?' || b == '#' { ctx.url_part = .QueryOrFrag }
                 }
                 out_lit.push(b)
@@ -1727,7 +1732,7 @@ priv fn analyze_and_specialize(arena: ParsedArena) -> SpecializedSet fails { Err
         e.cur_tmpl_name = name.clone()
         let (sid, exit_ctx) = specialize_template(mut e, arena, tid, init_ctx, 1u32, 1u32)?
         // Top-level template must not end inside an unclosed JS/CSS string/regexp/comment
-        if exit_ctx.state is .JsDquot | .JsSquot | .JsTmplLit | .JsRegexp | .JsBlockCmt | .CssDquot | .CssSquot | .CssBlockCmt {
+        if exit_ctx.state is .JsDquot | .JsSquot | .JsTmplLit | .JsRegexp | .JsBlockCmt | .CssDquot | .CssSquot | .CssDqUrl | .CssSqUrl | .CssBlockCmt {
             fail make_err(.UnclosedJsToken, name, 1u32, 1u32, "template ends inside an unclosed JS or CSS token")
         }
         e.spec.entry_by_name.insert(name, sid)

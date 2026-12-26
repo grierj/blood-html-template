@@ -1,0 +1,793 @@
+/// Formal verification proofs for `context.blood`:
+/// 1. Exhaustive escape-pipeline selection policy proof (`escape_action_ctx`)
+///    and `Safe*` wrapper confinement across all states, attrs, delims, and flags.
+/// 2. Branch context join lattice proof (`join_contexts`): idempotence, `Dead`
+///    identity, commutativity, associativity, hazard monotonicity, and
+///    continuation safety.
+/// 3. `pkg/verify` exhaustive model + `Spec.conform` + `verify.breaks` mutation
+///    gate for URL / Srcset / CSS-URL split-scheme tracking and independent reset.
+/// 4. `pkg/verify` exhaustive model + `Spec.conform` + `verify.breaks` mutation
+///    gate for JS control-parenthesis regex-vs-division disambiguation.
+/// 5. Range 2-pass fixpoint convergence and unclosed CSS URL / tag-attr safety.
+namespace html_template
+
+// ---------------------------------------------------------------------------
+// 1. Exhaustive Escape Pipeline Policy & Safe* Confinement Proof
+// ---------------------------------------------------------------------------
+
+priv fn pipeline_well_formed(p: EscPipeline) -> bool {
+    if p.s0 is .None { return (p.s1 is .None) && (p.s2 is .None) }
+    if p.s1 is .None { return p.s2 is .None }
+    true
+}
+
+priv fn pipeline_last_step(p: EscPipeline) -> EscStep {
+    if !(p.s2 is .None) { return p.s2 }
+    if !(p.s1 is .None) { return p.s1 }
+    p.s0
+}
+
+priv fn is_comment_state(s: State) -> bool {
+    s is .HtmlCmt | .JsBlockCmt | .JsLineCmt | .CssBlockCmt | .CssLineCmt
+}
+
+test "proof: escape_action_ctx satisfies fail-closed security policy across exhaustive context matrix" {
+    let states: [State; 27] = [
+        .Text, .TagStart, .TagName, .Tag, .AttrName, .AfterName, .BeforeValue,
+        .HtmlCmt, .Rcdata, .Attr, .Url, .Srcset,
+        .Js, .JsDquot, .JsSquot, .JsTmplLit, .JsRegexp, .JsBlockCmt, .JsLineCmt,
+        .Css, .CssDquot, .CssSquot, .CssDqUrl, .CssSqUrl, .CssUrl, .CssBlockCmt, .CssLineCmt,
+    ]
+    let attrs: [AttrKind; 11] = [
+        .None, .Script, .Style, .Url, .Srcset, .Srcdoc,
+        .MetaRefresh, .MetaContentType, .MetaCharset, .ScriptType, .MetaHttpEquiv,
+    ]
+    let delims: [Delim; 4] = [.None, .DoubleQuote, .SingleQuote, .SpaceOrTagEnd]
+    let url_parts: [UrlPart; 4] = [.None, .PreQuery, .QueryOrFrag, .Unknown]
+
+    // 1. Exhaustive fail-closed attribute checks across all states and delimiters.
+    for st in states {
+        for attr in attrs {
+            for delim in delims {
+                let c = Context { state: st, attr, delim }
+                let res = try escape_action_ctx(c, "t", 1u32, 1u32)
+                if attr is .Srcdoc {
+                    assert(res is .Err(e) && e.kind is .UnsupportedSrcdoc)
+                    continue
+                }
+                if attr is .ScriptType | .MetaCharset | .MetaHttpEquiv | .MetaContentType {
+                    assert(res is .Err(e) && e.kind is .UnsafeContext)
+                    continue
+                }
+                if (attr is .MetaRefresh) && ((st is .Attr) || (st is .BeforeValue)) {
+                    assert(res is .Err(e) && e.kind is .UnsafeContext)
+                    continue
+                }
+                if st is .TagStart | .TagName | .AttrName {
+                    assert(res is .Err(e) && e.kind is .DynamicTagOrAttr)
+                    continue
+                }
+                let .Ok((pipe, next)) = res else { assert(false); return }
+                assert(pipeline_well_formed(pipe))
+                // Untrusted actions must never select raw `.None`.
+                assert(!(pipe.s0 is .None))
+                if is_comment_state(st) {
+                    assert(pipe.s0 is .Drop && pipe.s1 is .None && pipe.s2 is .None)
+                } else if st is .Text {
+                    assert(pipe.s0 is .HtmlText && pipe.s1 is .None)
+                } else if st is .Rcdata {
+                    assert(pipe.s0 is .Rcdata && pipe.s1 is .None)
+                } else if st is .Tag | .AfterName {
+                    assert(pipe.s0 is .HtmlAttrFragment && next.just_saw_attr_action && next.state is .Tag)
+                } else if !(next.delim is .None) {
+                    // Inside any HTML attribute, the outermost escaping step must match the delimiter!
+                    let want_outer: EscStep = if next.delim is .SpaceOrTagEnd { .HtmlAttrUnquoted } else { .HtmlAttr }
+                    assert(pipeline_last_step(pipe) == want_outer)
+                    assert(pipe.standalone_unquoted == (next.delim is .SpaceOrTagEnd))
+                    assert(next.attr_nonempty)
+                }
+            }
+        }
+    }
+
+    // 2. Exhaustive URL / Srcset / CSS-URL prefix & url_part checks.
+    for st in [State.Url, .Srcset, .CssDqUrl, .CssSqUrl, .CssUrl] {
+        for up in url_parts {
+            for has_prefix in [false, true] {
+                for delim in delims {
+                    let c = Context { state: st, url_part: up, url_has_prefix: has_prefix, delim }
+                    let res = try escape_action_ctx(c, "t", 1u32, 1u32)
+                    if (up is .PreQuery) && has_prefix {
+                        assert(res is .Err(e) && e.kind is .UnsafeContext)
+                    } else {
+                        let .Ok((pipe, next)) = res else { assert(false); return }
+                        assert(pipeline_well_formed(pipe))
+                        if up is .PreQuery {
+                            assert(next.url_has_prefix && next.url_after_action)
+                            if st is .Srcset {
+                                assert(pipe.s0 is .Srcset)
+                            } else {
+                                assert(pipe.s0 is .UrlFilter)
+                            }
+                        } else if (up is .QueryOrFrag) && !(st is .Srcset) {
+                            assert(pipe.s0 is .UrlQuery)
+                        } else if !(st is .Srcset) {
+                            assert(pipe.s0 is .UrlNorm)
+                        }
+                        if st is .CssDqUrl | .CssSqUrl | .CssUrl {
+                            assert(pipe.s1 is .CssText)
+                            if !(delim is .None) {
+                                let want_outer: EscStep = if delim is .SpaceOrTagEnd { .HtmlAttrUnquoted } else { .HtmlAttr }
+                                assert(pipe.s2 == want_outer)
+                            } else {
+                                assert(pipe.s2 is .None)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Disallowed `<script>` types and JS template expression hazards must fail closed.
+    let bad_script = Context { state: .Js, elem: .Script, script_is_disallowed: true }
+    assert((try escape_action_ctx(bad_script, "t", 1u32, 1u32)) is .Err(e) && e.kind is .UnsafeContext)
+
+    for has_dollar in [false, true] {
+        for expr_open in [false, true] {
+            let c = Context { state: .JsTmplLit, js_tmpl_has_dollar: has_dollar, js_tmpl_expr_open: expr_open }
+            let res = try escape_action_ctx(c, "t", 1u32, 1u32)
+            if has_dollar || expr_open {
+                assert(res is .Err(e) && e.kind is .UnsafeContext)
+            } else {
+                assert(res is .Ok((p, _)) && p.s0 is .JsText)
+            }
+        }
+    }
+
+    // 4. Safe* wrapper confinement: each wrapper bypasses ONLY its exact matching step.
+    let payload = "<\"'>javascript:alert(1)"
+    let out = std.bytes.Bytes.new()
+    let s1 = std.bytes.Bytes.new()
+    let s2 = std.bytes.Bytes.new()
+    let empty: [str; 0] = []
+    let html_val = Value.html(SafeHtml.raw_trusted(payload))
+    for step in [EscStep.HtmlAttr, .HtmlAttrUnquoted, .Rcdata, .JsText, .CssText] {
+        out.clear()
+        emit_value(mut out, std.u64.MAX, mut s1, mut s2, esc_pipe1(step), html_val, empty) ?? assert(false)
+        assert(!out.to_str()?.contains("<"))
+    }
+    // Standalone unquoted SafeJs("") must emit sentinel rather than empty attribute!
+    let unq_js = EscPipeline { s0: .JsValue, s1: .HtmlAttrUnquoted, s2: .None, standalone_unquoted: true }
+    out.clear()
+    emit_value(mut out, std.u64.MAX, mut s1, mut s2, unq_js, Value.js(SafeJs.raw_trusted("")), empty) ?? assert(false)
+    assert(out.to_str()? == "ZbloodZ")
+}
+
+// ---------------------------------------------------------------------------
+// 2. Branch Context Join Lattice Proof (`join_contexts`)
+// ---------------------------------------------------------------------------
+
+priv fn build_lattice_universe() -> Vec<Context> {
+    [
+        Context { state: .Dead },
+        Context {},
+        // Tag-space states
+        Context { state: .Tag, attr: .None, just_saw_attr_action: false },
+        Context { state: .Tag, attr: .None, just_saw_attr_action: true },
+        Context { state: .TagName, attr: .None, just_saw_attr_action: false },
+        Context { state: .AttrName, attr: .Url, just_saw_attr_action: false },
+        Context { state: .AttrName, attr: .None, just_saw_attr_action: false },
+        Context { state: .AfterName, attr: .Url, just_saw_attr_action: false },
+        Context { state: .AfterName, attr: .Style, just_saw_attr_action: false },
+        Context { state: .AfterName, attr: .None, just_saw_attr_action: false },
+        // Attribute states
+        Context { state: .Attr, delim: .DoubleQuote, attr_nonempty: false },
+        Context { state: .Attr, delim: .DoubleQuote, attr_nonempty: true },
+        Context { state: .Attr, delim: .SpaceOrTagEnd, attr_nonempty: false },
+        Context { state: .Attr, delim: .SpaceOrTagEnd, attr_nonempty: true },
+        // URL states
+        Context { state: .Url, delim: .DoubleQuote, attr: .Url, url_part: .PreQuery, url_has_prefix: false, url_after_action: false },
+        Context { state: .Url, delim: .DoubleQuote, attr: .Url, url_part: .PreQuery, url_has_prefix: true, url_after_action: false },
+        Context { state: .Url, delim: .DoubleQuote, attr: .Url, url_part: .PreQuery, url_has_prefix: true, url_after_action: true },
+        Context { state: .Url, delim: .DoubleQuote, attr: .Url, url_part: .QueryOrFrag, url_has_prefix: true, url_after_action: false },
+        Context { state: .Url, delim: .DoubleQuote, attr: .Url, url_part: .Unknown, url_has_prefix: true, url_after_action: false },
+        // JS states
+        Context { state: .Js, elem: .Script, js_ctx: .Regexp },
+        Context { state: .Js, elem: .Script, js_ctx: .DivOp },
+        Context { state: .Js, elem: .Script, js_ctx: .Unknown },
+        Context { state: .Js, elem: .Script, js_ctx: .Regexp, js_paren_depth: 1u32, js_ctrl_paren_mask: 1u64 },
+        Context { state: .Js, elem: .Script, js_ctx: .Regexp, js_paren_depth: 1u32, js_ctrl_paren_mask: 0u64 },
+        Context { state: .JsTmplLit, elem: .Script, js_tmpl_has_dollar: false },
+        Context { state: .JsTmplLit, elem: .Script, js_tmpl_has_dollar: true },
+    ]
+}
+
+priv fn join_res_eq(a: Result<Context, Error>, b: Result<Context, Error>) -> bool {
+    match (a, b) {
+        (.Ok(x), .Ok(y)) => x == y,
+        (.Err(e1), .Err(e2)) => e1.kind == e2.kind,
+        _ => false,
+    }
+}
+
+test "proof: join_contexts satisfies semilattice laws, hazard monotonicity, and continuation safety" {
+    let univ = build_lattice_universe()
+    let n = univ.len()
+
+    // 1. Idempotence & Dead identity across entire universe.
+    let dead_ctx = Context { state: .Dead }
+    for i in 0u64..n {
+        let c = univ[i]
+        assert(join_res_eq(try join_contexts(c, c, "t", 1u32, 1u32), .Ok(c)))
+        assert(join_res_eq(try join_contexts(dead_ctx, c, "t", 1u32, 1u32), .Ok(c)))
+        assert(join_res_eq(try join_contexts(c, dead_ctx, "t", 1u32, 1u32), .Ok(c)))
+    }
+
+    // 2. Commutativity, hazard preservation, and continuation safety across all pairs.
+    for i in 0u64..n {
+        let a = univ[i]
+        for j in 0u64..n {
+            let b = univ[j]
+            let ab = try join_contexts(a, b, "t", 1u32, 1u32)
+            let ba = try join_contexts(b, a, "t", 1u32, 1u32)
+            assert(join_res_eq(ab, ba))
+
+            if ab is .Ok(joined) && !(a.state is .Dead) && !(b.state is .Dead) {
+                assert(joined.url_has_prefix == (a.url_has_prefix || b.url_has_prefix))
+                assert(joined.url_after_action == (a.url_after_action || b.url_after_action))
+                assert(joined.attr_nonempty == (a.attr_nonempty && b.attr_nonempty))
+                assert(joined.js_tmpl_has_dollar == (a.js_tmpl_has_dollar || b.js_tmpl_has_dollar))
+                if a.just_saw_attr_action || b.just_saw_attr_action {
+                    assert(joined.just_saw_attr_action)
+                }
+
+                // Continuation safety: if `escape_action_ctx(joined)` succeeds, it must NOT mask an unsafe branch!
+                if (try escape_action_ctx(joined, "t", 1u32, 1u32)) is .Ok((jp, _)) {
+                    let ra = try escape_action_ctx(a, "t", 1u32, 1u32)
+                    let rb = try escape_action_ctx(b, "t", 1u32, 1u32)
+                    assert(ra.is_ok() && rb.is_ok())
+                    if jp.standalone_unquoted {
+                        // Conservative: standalone_unquoted is safe even if one branch was nonempty.
+                    } else if ra is .Ok((pa, _)) && rb is .Ok((pb, _)) {
+                        assert(!pa.standalone_unquoted && !pb.standalone_unquoted)
+                    }
+                }
+
+                // Tag-space ambiguity safety: if branches disagreed on `attr`, a following `=` MUST fail closed!
+                let a_tag = a.state is .Tag | .AfterName | .AttrName | .TagName
+                let b_tag = b.state is .Tag | .AfterName | .AttrName | .TagName
+                if a_tag && b_tag && (a.attr != b.attr || a.state != b.state) {
+                    let lit: Vec<u8> = []
+                    let eq_res = try transition_static_text(joined, "=", "t", 1u32, 1u32, mut lit)
+                    assert(eq_res is .Err(e) && e.kind is .DynamicTagOrAttr)
+                }
+            }
+        }
+    }
+
+    // 3. Associativity across all triples of compatible subsets (tag-space, URL, JS).
+    for i in 0u64..n {
+        let a = univ[i]
+        for j in 0u64..n {
+            let b = univ[j]
+            let ab = try join_contexts(a, b, "t", 1u32, 1u32)
+            for k in 0u64..n {
+                let c = univ[k]
+                let bc = try join_contexts(b, c, "t", 1u32, 1u32)
+                let lhs: Result<Context, Error> = match ab {
+                    .Ok(x) => try join_contexts(x, c, "t", 1u32, 1u32),
+                    .Err(e) => .Err(e.clone()),
+                }
+                let rhs: Result<Context, Error> = match bc {
+                    .Ok(y) => try join_contexts(a, y, "t", 1u32, 1u32),
+                    .Err(e) => .Err(e.clone()),
+                }
+                assert(join_res_eq(lhs, rhs))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Formal Model 4: URL / Srcset / CSS-URL Split-Scheme & Reset Automaton
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv enum UrlHost {
+    HtmlAttrUrl
+    SrcsetAttr
+    CssSqUrlHost
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct UrlCtxState {
+    pub part: UrlPart
+    pub has_prefix: bool
+    pub after_action: bool
+    pub rejected: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum UrlCtxAct {
+    LitAlpha       // "a"
+    LitSlash       // "/"
+    LitQuery       // "?"
+    LitColon       // ":"
+    LitAmp         // "&"
+    LitBackslash   // "\\" (for CSS URL)
+    ResetBoundary  // "," in srcset or "),url('" in CSS
+    Action         // "{{.}}"
+}
+
+@derive(Copy)
+priv struct UrlCtxModel {
+    pub host: UrlHost
+    pub bug_skip_reset: bool = false
+}
+
+impl verify.Named<UrlCtxAct> for UrlCtxModel {
+    fn action_name(_m: Self, a: UrlCtxAct) -> str {
+        match a {
+            .LitAlpha => "alpha",
+            .LitSlash => "slash",
+            .LitQuery => "query",
+            .LitColon => "colon",
+            .LitAmp => "amp",
+            .LitBackslash => "backslash",
+            .ResetBoundary => "reset_boundary",
+            .Action => "action",
+        }
+    }
+}
+
+impl verify.Model<UrlCtxState, UrlCtxAct> for UrlCtxModel {
+    fn init(_m: Self, mut out: Vec<UrlCtxState>) {
+        out.push(UrlCtxState { part: .PreQuery, has_prefix: false, after_action: false, rejected: false })
+    }
+    fn actions(m: Self, s: UrlCtxState, mut out: Vec<UrlCtxAct>) {
+        if s.rejected { return }
+        out.push(.LitAlpha)
+        out.push(.LitSlash)
+        out.push(.LitQuery)
+        out.push(.LitColon)
+        out.push(.LitAmp)
+        if m.host is .CssSqUrlHost { out.push(.LitBackslash) }
+        if !(m.host is .HtmlAttrUrl) { out.push(.ResetBoundary) }
+        out.push(.Action)
+    }
+    fn step(m: Self, s: UrlCtxState, a: UrlCtxAct) -> Option<UrlCtxState> {
+        if s.rejected { return .None }
+        let next: UrlCtxState = match a {
+            .Action => {
+                if (s.part is .PreQuery) && s.has_prefix {
+                    UrlCtxState { part: s.part, has_prefix: s.has_prefix, after_action: s.after_action, rejected: true }
+                } else if s.part is .PreQuery {
+                    UrlCtxState { part: .PreQuery, has_prefix: true, after_action: true, rejected: false }
+                } else {
+                    s
+                }
+            },
+            .ResetBoundary => {
+                if m.bug_skip_reset {
+                    UrlCtxState { part: .PreQuery, has_prefix: s.has_prefix, after_action: s.after_action, rejected: false }
+                } else {
+                    UrlCtxState { part: .PreQuery, has_prefix: false, after_action: false, rejected: false }
+                }
+            },
+            .LitAlpha => UrlCtxState {
+                part: s.part,
+                has_prefix: s.has_prefix || (s.part is .PreQuery),
+                after_action: s.after_action,
+                rejected: false,
+            },
+            .LitSlash => {
+                let np: UrlPart = if s.part is .PreQuery { .Unknown } else { s.part }
+                UrlCtxState { part: np, has_prefix: s.has_prefix || (s.part is .PreQuery), after_action: s.after_action, rejected: false }
+            },
+            .LitQuery => UrlCtxState {
+                part: .QueryOrFrag,
+                has_prefix: s.has_prefix || (s.part is .PreQuery),
+                after_action: s.after_action,
+                rejected: false,
+            },
+            .LitColon => {
+                if (s.part is .PreQuery) && s.after_action {
+                    UrlCtxState { part: s.part, has_prefix: s.has_prefix, after_action: s.after_action, rejected: true }
+                } else {
+                    let np: UrlPart = if (s.part is .PreQuery) && !(m.host is .SrcsetAttr) { .Unknown } else { s.part }
+                    UrlCtxState { part: np, has_prefix: s.has_prefix || (s.part is .PreQuery), after_action: s.after_action, rejected: false }
+                }
+            },
+            .LitAmp => {
+                if (s.part is .PreQuery) && s.after_action {
+                    UrlCtxState { part: s.part, has_prefix: s.has_prefix, after_action: s.after_action, rejected: true }
+                } else {
+                    UrlCtxState { part: s.part, has_prefix: s.has_prefix || (s.part is .PreQuery), after_action: s.after_action, rejected: false }
+                }
+            },
+            .LitBackslash => {
+                if (s.part is .PreQuery) && s.after_action {
+                    UrlCtxState { part: s.part, has_prefix: s.has_prefix, after_action: s.after_action, rejected: true }
+                } else {
+                    UrlCtxState { part: s.part, has_prefix: s.has_prefix || (s.part is .PreQuery), after_action: s.after_action, rejected: false }
+                }
+            },
+        }
+        .Some(next)
+    }
+    fn check(_m: Self, s: UrlCtxState, mut broken: Vec<verify.FailureId>) {
+        // Invariant: after_action in PreQuery always implies has_prefix (blocking `{{.}}{{.}}`).
+        if !s.rejected && (s.part is .PreQuery) && s.after_action && !s.has_prefix {
+            broken.push(verify.FailureId.invariant("url_ctx", .Custom("after-action-without-prefix")))
+        }
+    }
+}
+
+@derive(Copy)
+priv struct UrlCtxSut {
+    pub host: UrlHost
+    pub ctx: Context
+    pub rejected: bool = false
+}
+
+priv fn url_host_init_ctx(host: UrlHost) -> Context {
+    match host {
+        .HtmlAttrUrl => Context { state: .Url, delim: .DoubleQuote, attr: .Url, url_part: .PreQuery },
+        .SrcsetAttr => Context { state: .Srcset, delim: .DoubleQuote, attr: .Srcset, url_part: .PreQuery },
+        .CssSqUrlHost => Context { state: .CssSqUrl, elem: .Style, url_part: .PreQuery },
+    }
+}
+
+impl verify.Sut<UrlCtxState, UrlCtxAct> for UrlCtxSut {
+    fn reset(mut sut: Self) {
+        sut.ctx = url_host_init_ctx(sut.host)
+        sut.rejected = false
+    }
+    fn apply(mut sut: Self, a: UrlCtxAct) fails { verify.Refused } {
+        if sut.rejected { fail verify.Refused {} }
+        let lit: Vec<u8> = []
+        let res: Result<Context, Error> = match a {
+            .Action => match (try escape_action_ctx(sut.ctx, "t", 1u32, 1u32)) {
+                .Ok((_, nc)) => .Ok(nc),
+                .Err(e) => .Err(e),
+            },
+            .ResetBoundary => match sut.host {
+                .SrcsetAttr => try transition_static_text(sut.ctx, ",", "t", 1u32, 1u32, mut lit),
+                .CssSqUrlHost => try transition_static_text(sut.ctx, "'),url('", "t", 1u32, 1u32, mut lit),
+                .HtmlAttrUrl => fail verify.Refused {},
+            },
+            .LitAlpha => try transition_static_text(sut.ctx, "a", "t", 1u32, 1u32, mut lit),
+            .LitSlash => try transition_static_text(sut.ctx, "/", "t", 1u32, 1u32, mut lit),
+            .LitQuery => try transition_static_text(sut.ctx, "?", "t", 1u32, 1u32, mut lit),
+            .LitColon => try transition_static_text(sut.ctx, ":", "t", 1u32, 1u32, mut lit),
+            .LitAmp => try transition_static_text(sut.ctx, "&", "t", 1u32, 1u32, mut lit),
+            .LitBackslash => try transition_static_text(sut.ctx, "\\x", "t", 1u32, 1u32, mut lit),
+        }
+        match res {
+            .Ok(nc) => { sut.ctx = nc },
+            .Err(e) => {
+                if !(e.kind is .UnsafeContext) { fail verify.Refused {} }
+                sut.rejected = true
+            },
+        }
+    }
+    fn observe(sut: Self) -> UrlCtxState {
+        UrlCtxState {
+            part: sut.ctx.url_part,
+            has_prefix: sut.ctx.url_has_prefix,
+            after_action: sut.ctx.url_after_action,
+            rejected: sut.rejected,
+        }
+    }
+}
+
+test "proof: URL, Srcset, and CSS-URL split-scheme tracking and resets conform exhaustively" {
+    for host in [UrlHost.HtmlAttrUrl, .SrcsetAttr, .CssSqUrlHost] {
+        let model = UrlCtxModel { host }
+        let sp = verify.spec<UrlCtxModel, UrlCtxState, UrlCtxAct>(model)
+        let space = sp.explore(.{ name: "url_ctx_dfa" })
+        assert(space.is_exhausted())
+
+        let sut = UrlCtxSut { host, ctx: url_host_init_ctx(host) }
+        sp.conform(space, mut sut, .{ name: "url_ctx_conform" })
+    }
+
+    // Mutation gate: failing to reset `url_has_prefix` across CSS `url(...)` boundary must be caught!
+    let bad_model = UrlCtxModel { host: .CssSqUrlHost, bug_skip_reset: true }
+    let bad_sp = verify.spec<UrlCtxModel, UrlCtxState, UrlCtxAct>(bad_model)
+    let bad_space = bad_sp.explore(.{ name: "css_url_reset_mutant" })
+    let bad_sut = UrlCtxSut { host: .CssSqUrlHost, ctx: url_host_init_ctx(.CssSqUrlHost) }
+    let bad_proof = bad_sp.try_conform(bad_space, mut bad_sut, .{ name: "css_url_reset_mutant" })
+    verify.breaks("skip_css_url_reset", bad_proof, .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+// ---------------------------------------------------------------------------
+// 4. Formal Model 5: JS Control-Parenthesis Regex-vs-Division Automaton
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv struct JsSlashState {
+    pub in_regexp: bool
+    pub js_ctx: JsCtx
+    pub paren_depth: u8        // bounded 0..=3 in exhaustive model
+    pub ctrl_mask: u8
+    pub ctrl_pending: JsCtrlPending
+    pub after_dot: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum JsTokAct {
+    KwIf        // "if "
+    KwFor       // "for "
+    KwAwait     // "await "
+    KwReturn    // "return "
+    Ident       // "x "
+    Dot         // "."
+    LParen      // "("
+    RParen      // ")"
+    Plus        // "+"
+    Slash       // "/"
+    EndRegexp   // "/" (closing regexp)
+    Action      // "{{.}}"
+}
+
+@derive(Copy)
+priv struct JsSlashModel {
+    pub bug_ignore_after_dot: bool = false
+}
+
+impl verify.Named<JsTokAct> for JsSlashModel {
+    fn action_name(_m: Self, a: JsTokAct) -> str {
+        match a {
+            .KwIf => "if",
+            .KwFor => "for",
+            .KwAwait => "await",
+            .KwReturn => "return",
+            .Ident => "ident",
+            .Dot => "dot",
+            .LParen => "lparen",
+            .RParen => "rparen",
+            .Plus => "plus",
+            .Slash => "slash",
+            .EndRegexp => "end_regexp",
+            .Action => "action",
+        }
+    }
+}
+
+impl verify.Model<JsSlashState, JsTokAct> for JsSlashModel {
+    fn init(_m: Self, mut out: Vec<JsSlashState>) {
+        out.push(JsSlashState {
+            in_regexp: false,
+            js_ctx: .Regexp,
+            paren_depth: 0u8,
+            ctrl_mask: 0u8,
+            ctrl_pending: .None,
+            after_dot: false,
+        })
+    }
+    fn actions(_m: Self, s: JsSlashState, mut out: Vec<JsTokAct>) {
+        if s.in_regexp {
+            out.push(.EndRegexp)
+            out.push(.Action)
+            return
+        }
+        out.push(.KwIf)
+        out.push(.KwFor)
+        out.push(.KwAwait)
+        out.push(.KwReturn)
+        out.push(.Ident)
+        out.push(.Dot)
+        if s.paren_depth < 3u8 { out.push(.LParen) }
+        out.push(.RParen)
+        out.push(.Plus)
+        out.push(.Slash)
+        out.push(.Action)
+    }
+    fn step(m: Self, s: JsSlashState, a: JsTokAct) -> Option<JsSlashState> {
+        if s.in_regexp {
+            return match a {
+                .EndRegexp => .Some(JsSlashState {
+                    in_regexp: false,
+                    js_ctx: .DivOp,
+                    paren_depth: s.paren_depth,
+                    ctrl_mask: s.ctrl_mask,
+                    ctrl_pending: s.ctrl_pending,
+                    after_dot: s.after_dot,
+                }),
+                .Action => .Some(s),
+                _ => .None,
+            }
+        }
+        let next: JsSlashState = match a {
+            .KwIf => {
+                if s.after_dot && !m.bug_ignore_after_dot {
+                    JsSlashState { in_regexp: false, js_ctx: .DivOp, paren_depth: s.paren_depth, ctrl_mask: s.ctrl_mask, ctrl_pending: .None, after_dot: false }
+                } else {
+                    JsSlashState { in_regexp: false, js_ctx: .Regexp, paren_depth: s.paren_depth, ctrl_mask: s.ctrl_mask, ctrl_pending: .Cond, after_dot: false }
+                }
+            },
+            .KwFor => {
+                if s.after_dot && !m.bug_ignore_after_dot {
+                    JsSlashState { in_regexp: false, js_ctx: .DivOp, paren_depth: s.paren_depth, ctrl_mask: s.ctrl_mask, ctrl_pending: .None, after_dot: false }
+                } else {
+                    JsSlashState { in_regexp: false, js_ctx: .Regexp, paren_depth: s.paren_depth, ctrl_mask: s.ctrl_mask, ctrl_pending: .For, after_dot: false }
+                }
+            },
+            .KwAwait => {
+                if s.after_dot && !m.bug_ignore_after_dot {
+                    JsSlashState { in_regexp: false, js_ctx: .DivOp, paren_depth: s.paren_depth, ctrl_mask: s.ctrl_mask, ctrl_pending: .None, after_dot: false }
+                } else if s.ctrl_pending is .For {
+                    JsSlashState { in_regexp: false, js_ctx: .Regexp, paren_depth: s.paren_depth, ctrl_mask: s.ctrl_mask, ctrl_pending: .Cond, after_dot: false }
+                } else {
+                    JsSlashState { in_regexp: false, js_ctx: .Regexp, paren_depth: s.paren_depth, ctrl_mask: s.ctrl_mask, ctrl_pending: .None, after_dot: false }
+                }
+            },
+            .KwReturn => {
+                if s.after_dot && !m.bug_ignore_after_dot {
+                    JsSlashState { in_regexp: false, js_ctx: .DivOp, paren_depth: s.paren_depth, ctrl_mask: s.ctrl_mask, ctrl_pending: .None, after_dot: false }
+                } else {
+                    JsSlashState { in_regexp: false, js_ctx: .Regexp, paren_depth: s.paren_depth, ctrl_mask: s.ctrl_mask, ctrl_pending: .None, after_dot: false }
+                }
+            },
+            .Ident => JsSlashState { in_regexp: false, js_ctx: .DivOp, paren_depth: s.paren_depth, ctrl_mask: s.ctrl_mask, ctrl_pending: .None, after_dot: false },
+            .Dot => JsSlashState { in_regexp: false, js_ctx: .Regexp, paren_depth: s.paren_depth, ctrl_mask: s.ctrl_mask, ctrl_pending: .None, after_dot: true },
+            .LParen => {
+                if s.paren_depth >= 3u8 { return .None }
+                let bit: u8 = 1u8 << s.paren_depth
+                let is_ctrl: bool = !(s.ctrl_pending is .None)
+                let nm: u8 = if is_ctrl { s.ctrl_mask | bit } else { s.ctrl_mask & ~bit }
+                JsSlashState { in_regexp: false, js_ctx: .Regexp, paren_depth: s.paren_depth + 1u8, ctrl_mask: nm, ctrl_pending: .None, after_dot: false }
+            },
+            .RParen => {
+                if s.paren_depth > 0u8 {
+                    let nd: u8 = s.paren_depth - 1u8
+                    let bit: u8 = 1u8 << nd
+                    if (s.ctrl_mask & bit) != 0u8 {
+                        JsSlashState { in_regexp: false, js_ctx: .Regexp, paren_depth: nd, ctrl_mask: s.ctrl_mask ^ bit, ctrl_pending: .None, after_dot: false }
+                    } else {
+                        JsSlashState { in_regexp: false, js_ctx: .DivOp, paren_depth: nd, ctrl_mask: s.ctrl_mask, ctrl_pending: .None, after_dot: false }
+                    }
+                } else {
+                    JsSlashState { in_regexp: false, js_ctx: .DivOp, paren_depth: 0u8, ctrl_mask: 0u8, ctrl_pending: .None, after_dot: false }
+                }
+            },
+            .Plus => JsSlashState { in_regexp: false, js_ctx: .Regexp, paren_depth: s.paren_depth, ctrl_mask: s.ctrl_mask, ctrl_pending: .None, after_dot: false },
+            .Slash => {
+                if s.js_ctx is .Regexp {
+                    JsSlashState { in_regexp: true, js_ctx: .Regexp, paren_depth: s.paren_depth, ctrl_mask: s.ctrl_mask, ctrl_pending: .None, after_dot: false }
+                } else {
+                    JsSlashState { in_regexp: false, js_ctx: .Regexp, paren_depth: s.paren_depth, ctrl_mask: s.ctrl_mask, ctrl_pending: .None, after_dot: false }
+                }
+            },
+            .Action => JsSlashState { in_regexp: false, js_ctx: .DivOp, paren_depth: s.paren_depth, ctrl_mask: s.ctrl_mask, ctrl_pending: .None, after_dot: false },
+            .EndRegexp => return .None,
+        }
+        .Some(next)
+    }
+    fn check(_m: Self, s: JsSlashState, mut broken: Vec<verify.FailureId>) {
+        // Mask bits at or above paren_depth must always be 0 (no stale control bits leak).
+        let allowed_mask: u8 = (1u8 << s.paren_depth) - 1u8
+        if (s.ctrl_mask & ~allowed_mask) != 0u8 {
+            broken.push(verify.FailureId.invariant("js_paren_mask", .Custom("stale-ctrl-bit")))
+        }
+    }
+}
+
+@derive(Copy)
+priv struct JsSlashSut {
+    pub ctx: Context
+}
+
+priv fn js_slash_init_ctx() -> Context {
+    Context { state: .Js, elem: .Script, js_ctx: .Regexp }
+}
+
+impl verify.Sut<JsSlashState, JsTokAct> for JsSlashSut {
+    fn reset(mut sut: Self) {
+        sut.ctx = js_slash_init_ctx()
+    }
+    fn apply(mut sut: Self, a: JsTokAct) fails { verify.Refused } {
+        let lit: Vec<u8> = []
+        let res: Result<Context, Error> = match a {
+            .Action => match (try escape_action_ctx(sut.ctx, "t", 1u32, 1u32)) {
+                .Ok((_, nc)) => .Ok(nc),
+                .Err(e) => .Err(e),
+            },
+            .KwIf => try transition_static_text(sut.ctx, "if ", "t", 1u32, 1u32, mut lit),
+            .KwFor => try transition_static_text(sut.ctx, "for ", "t", 1u32, 1u32, mut lit),
+            .KwAwait => try transition_static_text(sut.ctx, "await ", "t", 1u32, 1u32, mut lit),
+            .KwReturn => try transition_static_text(sut.ctx, "return ", "t", 1u32, 1u32, mut lit),
+            .Ident => try transition_static_text(sut.ctx, "x ", "t", 1u32, 1u32, mut lit),
+            .Dot => try transition_static_text(sut.ctx, ".", "t", 1u32, 1u32, mut lit),
+            .LParen => try transition_static_text(sut.ctx, "(", "t", 1u32, 1u32, mut lit),
+            .RParen => try transition_static_text(sut.ctx, ")", "t", 1u32, 1u32, mut lit),
+            .Plus => try transition_static_text(sut.ctx, "+", "t", 1u32, 1u32, mut lit),
+            .Slash => try transition_static_text(sut.ctx, "/", "t", 1u32, 1u32, mut lit),
+            .EndRegexp => try transition_static_text(sut.ctx, "/", "t", 1u32, 1u32, mut lit),
+        }
+        match res {
+            .Ok(nc) => { sut.ctx = nc },
+            .Err(_) => fail verify.Refused {},
+        }
+    }
+    fn observe(sut: Self) -> JsSlashState {
+        JsSlashState {
+            in_regexp: sut.ctx.state is .JsRegexp,
+            js_ctx: sut.ctx.js_ctx,
+            paren_depth: sut.ctx.js_paren_depth.to_u8(),
+            ctrl_mask: sut.ctx.js_ctrl_paren_mask.to_u8(),
+            ctrl_pending: sut.ctx.js_ctrl_pending,
+            after_dot: sut.ctx.js_after_dot,
+        }
+    }
+}
+
+test "proof: JS control-parenthesis regex-vs-division automaton conforms exhaustively" {
+    let sp = verify.spec<JsSlashModel, JsSlashState, JsTokAct>(JsSlashModel {})
+    let space = sp.explore(.{ name: "js_slash_dfa" })
+    assert(space.is_exhausted())
+
+    let sut = JsSlashSut { ctx: js_slash_init_ctx() }
+    sp.conform(space, mut sut, .{ name: "js_slash_conform" })
+
+    // Exhaustive boundary check around 64-bit paren mask limit (depths 63, 64, 65).
+    for depth in [63u64, 64u64, 65u64] {
+        let src: str = "<script>"
+        for _ in 0u64..depth { src.push("(") }
+        src.push("if (x) /{{.}}/;")
+        for _ in 0u64..depth { src.push(")") }
+        src.push("</script>")
+        let res = try compile(src)
+        if depth < 64u64 {
+            assert(res.is_ok())
+        } else {
+            // Closing paren at depth >= 64 yields `.Unknown`, so `/` fails closed!
+            assert(res is .Err(e) && e.kind is .AmbiguousContext)
+        }
+    }
+
+    // Mutation gate: ignoring `.after_dot` must be caught by `try_conform`!
+    let bad_sp = verify.spec<JsSlashModel, JsSlashState, JsTokAct>(JsSlashModel { bug_ignore_after_dot: true })
+    let bad_space = bad_sp.explore(.{ name: "js_slash_mutant" })
+    let bad_sut = JsSlashSut { ctx: js_slash_init_ctx() }
+    let bad_proof = bad_sp.try_conform(bad_space, mut bad_sut, .{ name: "js_slash_mutant" })
+    verify.breaks("ignore_after_dot", bad_proof, .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+// ---------------------------------------------------------------------------
+// 5. Unclosed CSS URL Tokens, Stale Tag Attrs, & Range Convergence Proofs
+// ---------------------------------------------------------------------------
+
+test "proof: unclosed CSS URL strings, stale tag attributes, and non-convergent ranges fail closed" {
+    // Unclosed CSS quoted URLs must be rejected at style attr end, </style>, and template EOF.
+    for bad_css in [
+        "<div style=\"background:url('x\"></div>",
+        "<div style='background:url(\"x'></div>",
+        "<style>a{background:url('x</style>",
+        "<style>a{background:url(\"x</style>",
+    ] {
+        assert((try compile(bad_css)) is .Err(e) && e.kind is .UnsafeContext)
+    }
+    assert((try compile("<style>a{background:url('x")) is .Err(e) && e.kind is .UnclosedJsToken)
+    assert((try compile("<style>a{background:url(\"x")) is .Err(e) && e.kind is .UnclosedJsToken)
+
+    // Stale `ctx.attr` after malformed `/` inside tag must NOT leak `href` URL mode onto a later `=`.
+    let lit: Vec<u8> = []
+    let after_slash = transition_static_text(Context {}, "<a href/", "t", 1u32, 1u32, mut lit)?
+    assert(after_slash.state is .Tag && after_slash.attr is .None)
+
+    // Range 2-pass fixpoint: quote-toggling / state-toggling ranges fail; monotone tag-space toggles converge!
+    for bad_range in [
+        "<a href=\"{{range .}}\"{{end}}\">x</a>",
+        "<script>var s = {{range .}}'{{end}};</script>",
+        "<style>p{content:{{range .}}\"{{end}}}</style>",
+        "<a href=\"{{range .}}?{{end}}\">x</a>",
+    ] {
+        assert((try compile(bad_range)) is .Err(e) && e.kind is .AmbiguousContext)
+    }
+    // Convergent range adding boolean attributes inside a tag succeeds and renders safely.
+    let good_range = compile("<div{{range .}} data-x=\"{{.}}\"{{end}}>ok</div>")?
+    assert(good_range.render("main", Value.list([Value.str("a"), Value.str("b")]))?.into_str() == "<div data-x=\"a\" data-x=\"b\">ok</div>")
+}

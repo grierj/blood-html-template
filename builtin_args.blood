@@ -14,6 +14,26 @@ priv enum BuiltinArg {
     Json { value: view std.json.Value }
 }
 
+priv fn builtin_arg_json(cur: view std.json.Value) -> BuiltinArg from { cur } {
+    match cur {
+        .Null => .Null,
+        .Bool { value } => .Bool { value },
+        .Str { value } => .Str { value },
+        .Number { value } => {
+            if !is_valid_json_number(value.text) { return .Str { value: value.text } }
+            let signed: Option<i64> = try std.num.parse_i64(value.text)
+            if signed is .Some(n) { return .Int { value: n } }
+            let unsigned: Option<u64> = try std.num.parse_u64(value.text)
+            if unsigned is .Some(n) { return .Uint { value: n } }
+            match (try std.num.parse_f64(value.text)) {
+                .Ok(fv) => .Float { value: fv },
+                .Err(_) => .Str { value: value.text },
+            }
+        },
+        _ => .Json { value: cur },
+    }
+}
+
 priv fn builtin_arg(v: Value) -> BuiltinArg {
     match v {
         .Null => .Null,
@@ -22,34 +42,17 @@ priv fn builtin_arg(v: Value) -> BuiltinArg {
         .Uint { value } => .Uint { value },
         .Float { value } => .Float { value },
         .Str { value } => .Str { value },
-        .Json { value } => .Json { value },
+        .Json { value } => builtin_arg_json(value),
         _ => .Typed { value: v },
     }
 }
 
 priv fn arg_at_depth_json(cur: view std.json.Value, path: PathSlot, spill: [u32], d: u8) -> BuiltinArg from { cur } {
-    if d == path.depth {
-        return match cur {
-            .Null => .Null,
-            .Bool { value } => .Bool { value },
-            .Str { value } => .Str { value },
-            .Number { value } => {
-                let signed: Option<i64> = try std.num.parse_i64(value.text)
-                if signed is .Some(n) { return .Int { value: n } }
-                let unsigned: Option<u64> = try std.num.parse_u64(value.text)
-                if unsigned is .Some(n) { return .Uint { value: n } }
-                match (try std.num.parse_f64(value.text)) {
-                    .Ok(fv) => .Float { value: fv },
-                    .Err(_) => .Str { value: value.text },
-                }
-            },
-            _ => .Json { value: cur },
-        }
-    }
+    if d == path.depth { return builtin_arg_json(cur) }
     let idx = path_step(path, spill, d).to_u64()
     match cur {
         .List { items } => if idx < items.len() { arg_at_depth_json(items.get(idx), path, spill, d + 1) } else { .Null },
-        .Object { values, .. } => if idx < values.len() { arg_at_depth_json(values.get(idx), path, spill, d + 1) } else { .Null },
+        .Object { keys, values } => if idx < std.num.min(keys.len(), values.len()) { arg_at_depth_json(values.get(idx), path, spill, d + 1) } else { .Null },
         _ => .Null,
     }
 }
@@ -141,6 +144,11 @@ priv fn CopyBudget.json(mut b: CopyBudget, name: str, v: std.json.Value, depth: 
 priv fn check_list_copy(mut b: CopyBudget, name: str, items: [Value], depth: u64) fails { Error } {
     b.collection(name, depth, items.len())?
     for item in items { b.check(name, item, depth + 1)? }
+}
+
+priv fn check_json_list_slice(mut b: CopyBudget, name: str, items: buf<std.json.Value>, lo: u64, hi: u64) fails { Error } {
+    b.collection(name, 0, hi - lo)?
+    for k in lo..hi { b.json(name, items.get(k), 1)? }
 }
 
 priv fn CopyBudget.check(mut b: CopyBudget, name: str, v: Value, depth: u64) fails { Error } {

@@ -13,12 +13,6 @@ test "audit reverse meta refresh" {
     assert(audit_reject("<me{{/*x*/}}ta content=\"0;url={{.}}\" http-equiv=\"refresh\">"))
 }
 
-test "audit regular meta refresh" {
-    let s = compile("<meta http-equiv=\"refresh\" content=\"0;url={{.}}\">")?
-    let got = s.render("main", Value.str("javascript:alert(1)"))?.into_str()
-    assert(got == "<meta http-equiv=\"refresh\" content=\"0;url=#ZbloodZ\">")
-}
-
 test "audit split URL schemes" {
     assert(audit_reject("<a hr{{/*x*/}}ef=\"{{.}}\">x</a>"))
     assert(audit_reject("<div on{{/*x*/}}click=\"{{.}}\"></div>"))

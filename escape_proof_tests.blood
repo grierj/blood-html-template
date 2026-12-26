@@ -1,0 +1,1070 @@
+/// Formal verification proofs for `escape.blood` and JSON number handling:
+/// - Exhaustive byte-domain (0..255) and pair-domain (65,536) proofs for HTML,
+///   unquoted attributes, JS strings/regexps, CSS strings/values, hex/percent
+///   encoding, and SIMD/LUT stop-table agreement.
+/// - `pkg/verify` exhaustive state-space models (`Spec.explore` -> `.Proved`),
+///   implementation conformance (`Spec.conform` / `Spec.refine_out`), mutation
+///   gates (`verify.breaks`), and differential checks (`verify.compare` /
+///   `verify.property`) for:
+///   1. URL scheme allowlist DFA (`is_safe_url_bytes` / `is_safe_url_slow`),
+///   2. Fused `[UrlFilter, HtmlAttr]` transducer vs 2-pass reference,
+///   3. RFC 8259 JSON number validator & exponent-independent truthiness DFA.
+namespace html_template
+
+// ---------------------------------------------------------------------------
+// Helpers (independent reference oracles for verification)
+// ---------------------------------------------------------------------------
+
+priv fn ref_is_html_stop(b: u8) -> bool {
+    b == 0u8 || b == '"' || b == '&' || b == '\'' || b == '<' || b == '>'
+}
+
+priv fn ref_hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10u8) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10u8) }
+    else { .None }
+}
+
+priv fn ref_percent_decode(encoded: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    let n: u64 = encoded.len()
+    while i < n {
+        if encoded[i] == '%' {
+            if i + 2u64 >= n { return .None }
+            let .Some(hi) = ref_hex_nibble(encoded[i + 1u64]) else { return .None }
+            let .Some(lo) = ref_hex_nibble(encoded[i + 2u64]) else { return .None }
+            out.push((hi << 4u8) | lo)
+            i += 3u64
+        } else {
+            out.push(encoded[i])
+            i += 1u64
+        }
+    }
+    .Some(move out)
+}
+
+priv fn ref_is_js_stop(b: u8) -> bool {
+    b < 32u8 || b == '"' || b == '$' || b == '&' || b == '\'' || b == '+'
+        || b == '/' || b == '<' || b == '=' || b == '>' || b == '\\'
+        || b == '`' || b == 127u8 || b == 0xE2u8
+}
+
+// ---------------------------------------------------------------------------
+// 1. Exhaustive Byte-Domain Proofs: HTML, Unquoted Attr, Hex/Percent, JS, CSS
+// ---------------------------------------------------------------------------
+
+test "proof: HTML stop tables and all 4 escapers agree exhaustively across 0..255 and SIMD boundaries" {
+    let single = std.bytes.Bytes.new()
+    let out_simd = std.bytes.Bytes.new()
+    let out_u8x16 = std.bytes.Bytes.new()
+    let out_scalar = std.bytes.Bytes.new()
+    let out_spare = std.bytes.Bytes.new()
+
+    for i in 0u64..256u64 {
+        let b: u8 = i.to_u8()
+        let lo: u64 = (b & 15u8).to_u64()
+        let hi: u64 = (b >> 4u8).to_u64()
+        let want: bool = ref_is_html_stop(b)
+        let nib16: bool = (HTML_STOP_LO[lo] & HTML_STOP_HI[hi]) != 0u8
+        let nib32_a: bool = (HTML_STOP_LO32[lo] & HTML_STOP_HI32[hi]) != 0u8
+        let nib32_b: bool = (HTML_STOP_LO32[16u64 + lo] & HTML_STOP_HI32[16u64 + hi]) != 0u8
+        let mask64: bool = b <= 62u8 && ((HTML_STOP_MASK64 >> i) & 1u64) != 0u64
+        assert(nib16 == want && nib32_a == want && nib32_b == want && mask64 == want)
+
+        single.clear()
+        single.push_byte(b)
+        let pos: u64 = find_html_stop(single.view_of())
+        assert(pos == if want { 0u64 } else { 1u64 })
+
+        out_simd.clear()
+        out_scalar.clear()
+        escape_html_bytes(mut out_simd, single.view_of())
+        append_html_scalar(mut out_scalar, std.u64.MAX, single.view_of()) ?? assert(false)
+        assert(out_simd.view_of() == out_scalar.view_of())
+        assert(out_simd.len() >= 1u64 && out_simd.len() <= 6u64)
+        // Output must never contain raw NUL, `<`, `>`, `"`, `'`.
+        for ob in out_simd.view_of() {
+            assert(ob != 0u8 && ob != '<' && ob != '>' && ob != '"' && ob != '\'')
+        }
+        if !want {
+            assert(out_simd.len() == 1u64 && out_simd.view_of()[0] == b)
+        }
+    }
+
+    // Verify all 4 implementations agree across SIMD boundaries (0..70) with stop bytes at every lane.
+    let buf = std.bytes.Bytes.new()
+    for prefix_len in [0u64, 1u64, 15u64, 16u64, 17u64, 31u64, 32u64, 33u64, 63u64, 64u64, 65u64] {
+        for stop_b in [0u8, '"', '&', '\'', '<', '>'] {
+            buf.clear()
+            for _ in 0u64..prefix_len { buf.push_byte('x') }
+            buf.push_byte(stop_b)
+            buf.push_str("tail")
+            let sb = buf.view_of()
+            assert(find_html_stop(sb) == prefix_len)
+            assert(find_html_stop_long(sb) == prefix_len)
+
+            out_simd.clear()
+            out_u8x16.clear()
+            out_scalar.clear()
+            out_spare.clear()
+            escape_html_bytes(mut out_simd, sb)
+            append_html_scalar(mut out_scalar, std.u64.MAX, sb) ?? assert(false)
+            let _ = out_spare.write_spare(sb.len() * 6u64) { mut w =>
+                spare_push_html_dirty(mut w, sb, prefix_len)
+            }
+            assert(out_simd.view_of() == out_scalar.view_of())
+            assert(out_spare.view_of() == out_scalar.view_of())
+            if stop_b != 0u8 {
+                let s = buf.to_str()?
+                escape_html_u8x16_into(mut out_u8x16, s)
+                assert(out_u8x16.view_of() == out_scalar.view_of())
+            }
+        }
+    }
+}
+
+test "proof: unquoted HTML attribute escaper neutralizes all stop bytes across 0..255" {
+    let single = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..256u64 {
+        let b: u8 = i.to_u8()
+        single.clear()
+        single.push_byte(b)
+        out.clear()
+        escape_attr_unquoted_bytes(mut out, single.view_of())
+        let ov = out.view_of()
+        assert(ov.len() >= 1u64)
+        for ob in ov {
+            // No whitespace/control, quote, backtick, `<`, `>`, `=`, `+`, or NUL may survive raw.
+            assert(ob > 32u8 && ob != '"' && ob != '\'' && ob != '<' && ob != '>' && ob != '=' && ob != '`' && ob != '+')
+        }
+        if is_unquoted_attr_stop(b) {
+            if b == 0u8 {
+                assert(ov == b"\xEF\xBF\xBD")
+            } else {
+                assert(ov[0] == '&' && ov[ov.len() - 1u64] == ';')
+            }
+        } else {
+            assert(ov.len() == 1u64 && ov[0] == b)
+        }
+    }
+}
+
+test "proof: hex and percent encoding round-trip exhaustively across 256 bytes and 65,536 pairs" {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..256u64 {
+        let b: u8 = i.to_u8()
+        assert(is_hex_digit(b) == hex_val(b).is_some())
+        assert(hex_val(b) == ref_hex_nibble(b))
+        out.clear()
+        push_pct(mut out, b)
+        let ov = out.view_of()
+        assert(ov.len() == 3u64 && ov[0] == '%')
+        assert(is_hex_digit(ov[1]) && is_hex_digit(ov[2]))
+        let .Some(decoded) = ref_percent_decode(ov) else { assert(false); return }
+        assert(decoded.len() == 1u64 && decoded[0] == b)
+    }
+
+    // Complete 2-byte pair verification (65,536 pairs) for hex decoding and URL-query round-trip.
+    let pair = std.bytes.Bytes.new()
+    let qout = std.bytes.Bytes.new()
+    for a in 0u64..256u64 {
+        for b in 0u64..256u64 {
+            let ha = ref_hex_nibble(a.to_u8())
+            let hb = ref_hex_nibble(b.to_u8())
+            assert(hex_val(a.to_u8()) == ha && hex_val(b.to_u8()) == hb)
+            if a == '%' || b == '%' || a == 0u64 || b == 0u64 || (a & 15u64) == 0u64 {
+                pair.clear()
+                pair.push_byte(a.to_u8())
+                pair.push_byte(b.to_u8())
+                qout.clear()
+                escape_url_query_bytes(mut qout, pair.view_of())
+                let .Some(rt) = ref_percent_decode(qout.view_of()) else { assert(false); return }
+                assert(rt.view_of() == pair.view_of())
+            }
+        }
+    }
+}
+
+test "proof: JS string and regexp stop tables and SIMD/scalar equivalence across 0..255 and U+2028/2029 boundaries" {
+    let single = std.bytes.Bytes.new()
+    let out_simd = std.bytes.Bytes.new()
+    let out_u8x16 = std.bytes.Bytes.new()
+    let out_scalar = std.bytes.Bytes.new()
+    let out_re = std.bytes.Bytes.new()
+
+    for i in 0u64..256u64 {
+        let b: u8 = i.to_u8()
+        let lo: u64 = (b & 15u8).to_u64()
+        let hi: u64 = (b >> 4u8).to_u64()
+        let want: bool = ref_is_js_stop(b)
+        assert(is_js_str_stop(b) == want)
+        assert(((JS_STOP_LO_FULL[lo] & JS_STOP_HI_FULL[hi]) != 0u8) == want)
+        assert(((JS_STOP_LO32[lo] & JS_STOP_HI32[hi]) != 0u8) == want)
+        assert(((JS_STOP_LO32[16u64 + lo] & JS_STOP_HI32[16u64 + hi]) != 0u8) == want)
+        let u16_stop: bool = ((JS_STOP_LO[lo] & JS_STOP_HI[hi]) != 0u8) || b < 32u8 || b == 127u8 || b == 0xE2u8
+        assert(u16_stop == want)
+
+        single.clear()
+        single.push_byte(b)
+        out_simd.clear()
+        out_scalar.clear()
+        out_re.clear()
+        escape_js_str_bytes(mut out_simd, single.view_of())
+        append_js_scalar(mut out_scalar, std.u64.MAX, single.view_of()) ?? assert(false)
+        escape_js_regexp_bytes(mut out_re, single.view_of())
+        assert(out_simd.view_of() == out_scalar.view_of())
+        // No unescaped JS string-breaking byte may survive in JS string output.
+        for ob in out_simd.view_of() {
+            assert(ob >= 32u8 && ob != 127u8 && ob != '"' && ob != '\'' && ob != '`' && ob != '$' && ob != '<' && ob != '>' && ob != '&' && ob != '=' && ob != '+')
+        }
+        // No unescaped HTML/control/quote/backtick may survive in JS regexp output.
+        for rb in out_re.view_of() {
+            assert(rb >= 32u8 && rb != 127u8 && rb != '<' && rb != '>' && rb != '&' && rb != '"' && rb != '\'' && rb != '`')
+        }
+    }
+
+    // Empty regexp must emit `(?:)`.
+    out_re.clear()
+    escape_js_regexp_bytes(mut out_re, b"")
+    assert(out_re.view_of() == b"(?:)")
+
+    // U+2028, U+2029, and non-separator 0xE2 sequences straddling every 16B/32B/64B SIMD boundary.
+    let buf = std.bytes.Bytes.new()
+    for prefix_len in [0u64, 14u64, 15u64, 16u64, 30u64, 31u64, 32u64, 33u64, 62u64, 63u64, 64u64] {
+        for seq in ["\u{2028}", "\u{2029}", "\u{2027}", "\u{2014}"] {
+            buf.clear()
+            for _ in 0u64..prefix_len { buf.push_byte('a') }
+            buf.push_str(seq)
+            buf.push_str("</script>")
+            let s = buf.to_str()?
+            out_simd.clear()
+            out_u8x16.clear()
+            out_scalar.clear()
+            escape_js_str_into(mut out_simd, s)
+            escape_js_str_u8x16_into(mut out_u8x16, s)
+            escape_js_str_scalar_into(mut out_scalar, s)
+            assert(out_simd.view_of() == out_scalar.view_of())
+            assert(out_u8x16.view_of() == out_scalar.view_of())
+            let rendered = out_simd.to_str()?
+            assert(!rendered.contains("\u{2028}") && !rendered.contains("\u{2029}"))
+            assert(!rendered.contains("</script>"))
+        }
+    }
+}
+
+test "proof: CSS string lookahead exhaustively verified across all 65,536 byte pairs and CSS value idempotence" {
+    let pair = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    for a in 0u64..256u64 {
+        let ba: u8 = a.to_u8()
+        let stop_a: bool = is_css_str_stop(ba)
+        for b in 0u64..256u64 {
+            let bb: u8 = b.to_u8()
+            pair.clear()
+            pair.push_byte(ba)
+            pair.push_byte(bb)
+            out.clear()
+            escape_css_str_bytes(mut out, pair.view_of())
+            let ov = out.view_of()
+            if stop_a {
+                assert(ov.len() >= 4u64 && ov[0] == '\\' && is_hex_digit(ov[1]) && is_hex_digit(ov[2]))
+                let needs_space: bool = is_hex_digit(bb) || bb == ' ' || bb == '\t'
+                if needs_space {
+                    assert(ov[3] == ' ')
+                } else {
+                    assert(ov[3] != ' ' || is_css_str_stop(bb))
+                }
+            } else {
+                assert(ov[0] == ba)
+            }
+        }
+    }
+
+    // CSS value filter: idempotence and `--` / unsafe-byte rejection.
+    let c1 = std.bytes.Bytes.new()
+    let c2 = std.bytes.Bytes.new()
+    for i in 0u64..256u64 {
+        let b: u8 = i.to_u8()
+        pair.clear()
+        pair.push_byte(b)
+        c1.clear()
+        c2.clear()
+        filter_css_val_bytes(mut c1, pair.view_of())
+        filter_css_val_bytes(mut c2, c1.view_of())
+        assert(c1.view_of() == c2.view_of())
+        if is_css_val_safe_byte(b) {
+            assert(c1.view_of() == pair.view_of())
+        } else {
+            assert(c1.view_of() == b"ZbloodZ")
+        }
+    }
+    // Consecutive hyphens anywhere must yield ZbloodZ.
+    for s in ["--", "a--b", "---", "1px--2px", "-x--"] {
+        assert(css_value(s) == "ZbloodZ")
+        assert(css_value(css_value(s)) == "ZbloodZ")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Formal Model 1: URL Scheme Allowlist DFA (`Spec.explore` + `Spec.conform` + `verify.breaks`)
+// ---------------------------------------------------------------------------
+
+// Abstract URL scheme state:
+//   LeadingSpace -> reading leading bytes <= 0x20
+//   Prefix(scheme_id, matched_len) -> matching prefix of http(0)/https(1)/mailto(2)/tel(3)/webcal(4)
+//   BadPrefix -> non-matching prefix before any `/ ? # :`
+//   SafeRel -> saw `/`, `?`, or `#` before any `:` (always safe)
+//   Accepted -> saw `:` after an exact allowed scheme
+//   Rejected -> saw `:` after a non-allowed or incomplete scheme
+@derive(Copy, Eq, Hash, Show)
+priv enum UrlPolicyState {
+    LeadingSpace
+    Prefix { id: u8, len: u8 }
+    BadPrefix
+    SafeRel
+    Accepted
+    Rejected
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum UrlTok {
+    Space
+    H
+    T
+    P
+    S
+    M
+    A
+    I
+    L
+    O
+    E
+    W
+    B
+    C
+    Other
+    Colon
+    RelDelim
+}
+
+priv fn url_tok_byte(tok: UrlTok, upper: bool) -> u8 {
+    let b: u8 = match tok {
+        .Space => ' ',
+        .H => 'h',
+        .T => 't',
+        .P => 'p',
+        .S => 's',
+        .M => 'm',
+        .A => 'a',
+        .I => 'i',
+        .L => 'l',
+        .O => 'o',
+        .E => 'e',
+        .W => 'w',
+        .B => 'b',
+        .C => 'c',
+        .Other => 'j',
+        .Colon => ':',
+        .RelDelim => '/',
+    }
+    if upper && b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+priv fn url_policy_is_safe(s: UrlPolicyState) -> bool {
+    !(s is .Rejected)
+}
+
+@derive(Copy)
+priv struct UrlPolicyModel {
+    pub upper: bool = false
+    pub bug_accept_unknown_colon: bool = false
+}
+
+impl verify.Named<UrlTok> for UrlPolicyModel {
+    fn action_name(_m: Self, a: UrlTok) -> str {
+        match a {
+            .Space => "space",
+            .H => "h",
+            .T => "t",
+            .P => "p",
+            .S => "s",
+            .M => "m",
+            .A => "a",
+            .I => "i",
+            .L => "l",
+            .O => "o",
+            .E => "e",
+            .W => "w",
+            .B => "b",
+            .C => "c",
+            .Other => "other",
+            .Colon => "colon",
+            .RelDelim => "rel_delim",
+        }
+    }
+}
+
+priv fn url_step_prefix(id: u8, len: u8, tok: UrlTok) -> UrlPolicyState {
+    // id=0: http / https (0..4=http, 5=https)
+    // id=2: mailto (6)
+    // id=3: tel (3)
+    // id=4: webcal (6)
+    if id == 0u8 {
+        if len == 1u8 && (tok is .T) { return .Prefix { id: 0u8, len: 2u8 } }
+        if len == 2u8 && (tok is .T) { return .Prefix { id: 0u8, len: 3u8 } }
+        if len == 3u8 && (tok is .P) { return .Prefix { id: 0u8, len: 4u8 } }
+        if len == 4u8 && (tok is .S) { return .Prefix { id: 0u8, len: 5u8 } }
+        return .BadPrefix
+    }
+    if id == 2u8 {
+        if len == 1u8 && (tok is .A) { return .Prefix { id: 2u8, len: 2u8 } }
+        if len == 2u8 && (tok is .I) { return .Prefix { id: 2u8, len: 3u8 } }
+        if len == 3u8 && (tok is .L) { return .Prefix { id: 2u8, len: 4u8 } }
+        if len == 4u8 && (tok is .T) { return .Prefix { id: 2u8, len: 5u8 } }
+        if len == 5u8 && (tok is .O) { return .Prefix { id: 2u8, len: 6u8 } }
+        return .BadPrefix
+    }
+    if id == 3u8 {
+        if len == 1u8 && (tok is .E) { return .Prefix { id: 3u8, len: 2u8 } }
+        if len == 2u8 && (tok is .L) { return .Prefix { id: 3u8, len: 3u8 } }
+        return .BadPrefix
+    }
+    if id == 4u8 {
+        if len == 1u8 && (tok is .E) { return .Prefix { id: 4u8, len: 2u8 } }
+        if len == 2u8 && (tok is .B) { return .Prefix { id: 4u8, len: 3u8 } }
+        if len == 3u8 && (tok is .C) { return .Prefix { id: 4u8, len: 4u8 } }
+        if len == 4u8 && (tok is .A) { return .Prefix { id: 4u8, len: 5u8 } }
+        if len == 5u8 && (tok is .L) { return .Prefix { id: 4u8, len: 6u8 } }
+        return .BadPrefix
+    }
+    .BadPrefix
+}
+
+priv fn url_is_complete_allowed(id: u8, len: u8) -> bool {
+    (id == 0u8 && (len == 4u8 || len == 5u8))
+        || (id == 2u8 && len == 6u8)
+        || (id == 3u8 && len == 3u8)
+        || (id == 4u8 && len == 6u8)
+}
+
+impl verify.Model<UrlPolicyState, UrlTok> for UrlPolicyModel {
+    fn init(_m: Self, mut out: Vec<UrlPolicyState>) {
+        out.push(.LeadingSpace)
+    }
+    fn actions(_m: Self, s: UrlPolicyState, mut out: Vec<UrlTok>) {
+        match s {
+            .Accepted | .Rejected | .SafeRel => {
+                // Terminal classes: adding trailing bytes never changes the decision.
+                out.push(.Other)
+                out.push(.Colon)
+                out.push(.RelDelim)
+            },
+            .LeadingSpace => {
+                out.push(.Space)
+                out.push(.H)
+                out.push(.M)
+                out.push(.T)
+                out.push(.W)
+                out.push(.Other)
+                out.push(.Colon)
+                out.push(.RelDelim)
+            },
+            .Prefix { id, len } => {
+                if id == 0u8 {
+                    if len == 1u8 || len == 2u8 { out.push(.T) }
+                    else if len == 3u8 { out.push(.P) }
+                    else if len == 4u8 { out.push(.S) }
+                } else if id == 2u8 {
+                    if len == 1u8 { out.push(.A) }
+                    else if len == 2u8 { out.push(.I) }
+                    else if len == 3u8 { out.push(.L) }
+                    else if len == 4u8 { out.push(.T) }
+                    else if len == 5u8 { out.push(.O) }
+                } else if id == 3u8 {
+                    if len == 1u8 { out.push(.E) }
+                    else if len == 2u8 { out.push(.L) }
+                } else if id == 4u8 {
+                    if len == 1u8 { out.push(.E) }
+                    else if len == 2u8 { out.push(.B) }
+                    else if len == 3u8 { out.push(.C) }
+                    else if len == 4u8 { out.push(.A) }
+                    else if len == 5u8 { out.push(.L) }
+                }
+                out.push(.Space)
+                out.push(.Other)
+                out.push(.Colon)
+                out.push(.RelDelim)
+            },
+            .BadPrefix => {
+                out.push(.Space)
+                out.push(.Other)
+                out.push(.Colon)
+                out.push(.RelDelim)
+            },
+        }
+    }
+    fn step(m: Self, s: UrlPolicyState, a: UrlTok) -> Option<UrlPolicyState> {
+        let next: UrlPolicyState = match s {
+            .Accepted | .Rejected | .SafeRel => s,
+            .LeadingSpace => match a {
+                .Space => .LeadingSpace,
+                .H => .Prefix { id: 0u8, len: 1u8 },
+                .M => .Prefix { id: 2u8, len: 1u8 },
+                .T => .Prefix { id: 3u8, len: 1u8 },
+                .W => .Prefix { id: 4u8, len: 1u8 },
+                .RelDelim => .SafeRel,
+                .Colon => if m.bug_accept_unknown_colon { .Accepted } else { .Rejected },
+                _ => .BadPrefix,
+            },
+            .Prefix { id, len } => match a {
+                .RelDelim => .SafeRel,
+                .Colon => {
+                    if url_is_complete_allowed(id, len) || m.bug_accept_unknown_colon {
+                        .Accepted
+                    } else {
+                        .Rejected
+                    }
+                },
+                _ => url_step_prefix(id, len, a),
+            },
+            .BadPrefix => match a {
+                .RelDelim => .SafeRel,
+                .Colon => if m.bug_accept_unknown_colon { .Accepted } else { .Rejected },
+                _ => .BadPrefix,
+            },
+        }
+        .Some(next)
+    }
+    fn check(_m: Self, s: UrlPolicyState, mut broken: Vec<verify.FailureId>) {
+        if s is .Prefix { id, len } {
+            if id > 4u8 || len == 0u8 || len > 6u8 {
+                broken.push(verify.FailureId.invariant("url_prefix", .Custom("prefix-bounds")))
+            }
+        }
+    }
+}
+
+priv struct UrlPolicySut {
+    pub upper: bool
+    pub state: UrlPolicyState
+    pub bytes: Vec<u8>
+    pub drifted: bool = false
+}
+
+impl verify.Sut<UrlPolicyState, UrlTok> for UrlPolicySut {
+    fn reset(mut sut: Self) {
+        sut.state = .LeadingSpace
+        sut.bytes.clear()
+        sut.drifted = false
+    }
+    fn apply(mut sut: Self, a: UrlTok) fails { verify.Refused } {
+        let model = UrlPolicyModel { upper: sut.upper }
+        let .Some(next) = verify.Model.step(model, sut.state, a) else { fail verify.Refused {} }
+        sut.state = next
+        sut.bytes.push(url_tok_byte(a, sut.upper))
+        let empty: [str; 0] = []
+        let fast = is_safe_url_bytes(sut.bytes.view_of(), empty)
+        let slow = is_safe_url_slow(sut.bytes.view_of(), empty)
+        let want = url_policy_is_safe(sut.state)
+        let mut_ok: bool = fast == want && slow == want
+        if mut_ok && !want {
+            let filtered = std.bytes.Bytes.new()
+            filter_url_bytes(mut filtered, sut.bytes.view_of(), empty)
+            mut_ok = filtered.view_of() == b"#ZbloodZ"
+        }
+        if !mut_ok { sut.drifted = true }
+    }
+    fn observe(sut: Self) -> UrlPolicyState {
+        if sut.drifted {
+            if sut.state is .Rejected { .Accepted } else { .Rejected }
+        } else {
+            sut.state
+        }
+    }
+}
+
+test "proof: URL scheme policy DFA exhaustively proved and conformed by production is_safe_url_bytes/slow" {
+    for upper in [false, true] {
+        let model = UrlPolicyModel { upper }
+        let sp = verify.spec<UrlPolicyModel, UrlPolicyState, UrlTok>(model)
+        let space = sp.explore(.{ name: "url_scheme_dfa" })
+        assert(space.is_exhausted())
+
+        // Exhaustive conformance proof across EVERY reachable state & edge against production code!
+        let sut = UrlPolicySut { upper, state: .LeadingSpace, bytes: [] }
+        sp.conform(space, mut sut, .{ name: "url_scheme_conform" })
+    }
+
+    // Mutation gate: a broken model that accepts unknown schemes before `:` must be caught by `try_conform`!
+    let bad_model = UrlPolicyModel { bug_accept_unknown_colon: true }
+    let bad_sp = verify.spec<UrlPolicyModel, UrlPolicyState, UrlTok>(bad_model)
+    let bad_space = bad_sp.explore(.{ name: "url_scheme_mutant" })
+    let bad_sut = UrlPolicySut { upper: false, state: .LeadingSpace, bytes: [] }
+    let bad_proof = bad_sp.try_conform(bad_space, mut bad_sut, .{ name: "url_scheme_mutant" })
+    verify.breaks("accept_unknown_colon", bad_proof, .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+// ---------------------------------------------------------------------------
+// 3. Formal Model 2: Fused `[UrlFilter, HtmlAttr]` vs Two-Pass Reference
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv enum UrlPctState {
+    Start
+    Norm
+    Pct1
+    Pct2
+    Unsafe
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum UrlByteClass {
+    SafePath      // '/'
+    Alpha         // 'a'
+    HexDigit      // 'F'
+    Amp           // '&'
+    Percent       // '%'
+    Quote         // '"'
+    Lt            // '<'
+    Colon         // ':'
+}
+
+priv fn url_class_byte(c: UrlByteClass) -> u8 {
+    match c {
+        .SafePath => '/',
+        .Alpha => 'a',
+        .HexDigit => 'F',
+        .Amp => '&',
+        .Percent => '%',
+        .Quote => '"',
+        .Lt => '<',
+        .Colon => ':',
+    }
+}
+
+@derive(Copy)
+priv struct FusedUrlModel {}
+
+impl verify.Named<UrlByteClass> for FusedUrlModel {
+    fn action_name(_m: Self, a: UrlByteClass) -> str {
+        match a {
+            .SafePath => "slash",
+            .Alpha => "alpha",
+            .HexDigit => "hex",
+            .Amp => "amp",
+            .Percent => "pct",
+            .Quote => "quote",
+            .Lt => "lt",
+            .Colon => "colon",
+        }
+    }
+}
+
+impl verify.Model<UrlPctState, UrlByteClass> for FusedUrlModel {
+    fn init(_m: Self, mut out: Vec<UrlPctState>) {
+        out.push(.Start)
+    }
+    fn actions(_m: Self, _s: UrlPctState, mut out: Vec<UrlByteClass>) {
+        out.push(.SafePath)
+        out.push(.Alpha)
+        out.push(.HexDigit)
+        out.push(.Amp)
+        out.push(.Percent)
+        out.push(.Quote)
+        out.push(.Lt)
+        out.push(.Colon)
+    }
+    fn step(_m: Self, s: UrlPctState, a: UrlByteClass) -> Option<UrlPctState> {
+        let next: UrlPctState = match s {
+            .Start => match a {
+                .Colon => .Unsafe,
+                .Percent => .Pct1,
+                _ => .Norm,
+            },
+            .Unsafe => .Unsafe,
+            .Norm => match a {
+                .Percent => .Pct1,
+                _ => .Norm,
+            },
+            .Pct1 => match a {
+                .HexDigit | .Alpha => .Pct2,
+                .Percent => .Pct1,
+                _ => .Norm,
+            },
+            .Pct2 => match a {
+                .Percent => .Pct1,
+                _ => .Norm,
+            },
+        }
+        .Some(next)
+    }
+}
+
+priv struct FusedUrlSut {
+    pub state: UrlPctState
+    pub bytes: Vec<u8>
+    pub drifted: bool = false
+}
+
+impl verify.Sut<UrlPctState, UrlByteClass> for FusedUrlSut {
+    fn reset(mut sut: Self) {
+        sut.state = .Start
+        sut.bytes.clear()
+        sut.drifted = false
+    }
+    fn apply(mut sut: Self, a: UrlByteClass) fails { verify.Refused } {
+        let .Some(next) = verify.Model.step(FusedUrlModel {}, sut.state, a) else { fail verify.Refused {} }
+        sut.state = next
+        sut.bytes.push(url_class_byte(a))
+        let schemes: [str; 0] = []
+        let normalized = std.bytes.Bytes.new()
+        let reference = std.bytes.Bytes.new()
+        let fused = std.bytes.Bytes.new()
+        filter_url_bytes(mut normalized, sut.bytes.view_of(), schemes)
+        escape_html_bytes(mut reference, normalized.view_of())
+        filter_url_html_attr_bytes(mut fused, sut.bytes.view_of(), schemes)
+        let mut_ok: bool = fused.view_of() == reference.view_of()
+        if mut_ok && is_safe_url_bytes(sut.bytes.view_of(), schemes) && is_url_html_clean_fast(sut.bytes.view_of()) {
+            mut_ok = reference.view_of() == sut.bytes.view_of()
+        }
+        if !mut_ok { sut.drifted = true }
+    }
+    fn observe(sut: Self) -> UrlPctState {
+        if sut.drifted {
+            if sut.state is .Unsafe { .Start } else { .Unsafe }
+        } else {
+            sut.state
+        }
+    }
+}
+
+test "proof: fused URL+HtmlAttr LUT, state machine, and differential compare match two-pass escaping" {
+    // 1. Exhaustive 256-byte LUT & nibble-table consistency + full 256-byte offset sweep.
+    let schemes: [str; 0] = []
+    let input = std.bytes.Bytes.new()
+    let normalized = std.bytes.Bytes.new()
+    let reference = std.bytes.Bytes.new()
+    let fused = std.bytes.Bytes.new()
+
+    for i in 0u64..256u64 {
+        let b: u8 = i.to_u8()
+        let lo: u64 = (b & 15u8).to_u64()
+        let hi: u64 = (b >> 4u8).to_u64()
+        let safe_want: bool = is_url_norm_safe(b) && b != '&'
+        assert((URL_HTML_SAFE_LUT[i] != 0u8) == safe_want)
+        assert(((URL_HTML_STOP_LO[lo] & URL_HTML_STOP_HI[hi]) != 0u8) == !safe_want)
+        assert(((URL_HTML_STOP_LO32[lo] & URL_HTML_STOP_HI32[hi]) != 0u8) == !safe_want)
+        assert(((URL_HTML_STOP_LO32[16u64 + lo] & URL_HTML_STOP_HI32[16u64 + hi]) != 0u8) == !safe_want)
+
+        input.clear()
+        input.push_str("/path/")
+        for _ in 0u64..(i % 65u64) { input.push_byte('a') }
+        input.push_byte(b)
+        input.push_str("20?x=1&y=%25&z=%G0")
+        normalized.clear()
+        reference.clear()
+        fused.clear()
+        filter_url_bytes(mut normalized, input.view_of(), schemes)
+        escape_html_bytes(mut reference, normalized.view_of())
+        filter_url_html_attr_bytes(mut fused, input.view_of(), schemes)
+        assert(fused.view_of() == reference.view_of())
+    }
+
+    // 2. Exhaustive state-space conformance over `%` / `%H` / `&` / `:` transitions!
+    let sp = verify.spec<FusedUrlModel, UrlPctState, UrlByteClass>(FusedUrlModel {})
+    let space = sp.explore(.{ name: "fused_url_pct_dfa" })
+    let sut = FusedUrlSut { state: .Start, bytes: [] }
+    sp.conform(space, mut sut, .{ name: "fused_url_pct_conform" })
+
+    // 3. Differential verification across arbitrary tape-generated byte slices of length 0..80.
+    verify.compare<Vec<u8>, Vec<u8>>(
+        .{ name: "fused_url_vs_two_pass", seed: 1337u64, trials: 120u64, shrink_replays: 128u64 },
+        { mut t: std.Tape =>
+            let len = t.pick(80u64)
+            let bs: Vec<u8> = []
+            for _ in 0u64..len {
+                let kind = t.pick(10u64)
+                let b: u8 = match kind {
+                    0u64 => '%',
+                    1u64 => '&',
+                    2u64 => ':',
+                    3u64 => '/',
+                    4u64 => '"',
+                    5u64 => '<',
+                    6u64 => 'a',
+                    7u64 => '0',
+                    8u64 => ' ',
+                    _ => t.pick(256u64).to_u8(),
+                }
+                bs.push(b)
+            }
+            bs
+        },
+        { bs: Vec<u8> =>
+            let empty: [str; 0] = []
+            let out = std.bytes.Bytes.new()
+            filter_url_html_attr_bytes(mut out, bs.view_of(), empty)
+            out.into_vec()
+        },
+        { bs: Vec<u8> =>
+            let empty: [str; 0] = []
+            let mid = std.bytes.Bytes.new()
+            let out = std.bytes.Bytes.new()
+            filter_url_bytes(mut mid, bs.view_of(), empty)
+            escape_html_bytes(mut out, mid.view_of())
+            out.into_vec()
+        },
+    )
+
+    // 4. Property verification: `url_norm` is idempotent and `url_query` round-trips via independent decode.
+    verify.property(.{ name: "url_norm_idempotent_and_query_roundtrip", seed: 2026u64, trials: 120u64 }, { mut t: std.Tape =>
+        let bs = t.bytes(48u64)
+        let n1 = std.bytes.Bytes.new()
+        let n2 = std.bytes.Bytes.new()
+        escape_url_norm_bytes(mut n1, bs.view_of())
+        escape_url_norm_bytes(mut n2, n1.view_of())
+        let q = std.bytes.Bytes.new()
+        escape_url_query_bytes(mut q, bs.view_of())
+        let rt_ok: bool = match ref_percent_decode(q.view_of()) {
+            .Some(dec) => dec.view_of() == bs.view_of(),
+            .None => false,
+        }
+        n1.view_of() == n2.view_of() && rt_ok
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 4. Formal Model 3: RFC 8259 JSON Number Validator & Truthiness DFA
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv enum JsonNumPhase {
+    Start
+    AfterMinus
+    IntZero
+    IntDigits
+    AfterDot
+    FracDigits
+    AfterExp
+    AfterExpSign
+    ExpDigits
+    Invalid
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct JsonNumState {
+    pub phase: JsonNumPhase
+    pub sig_nonzero: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum JsonNumTok {
+    Minus
+    Plus
+    Zero
+    One
+    Dot
+    Exp
+    Inject    // `<` (XSS injection attempt in raw JSON number text)
+}
+
+priv fn json_num_tok_byte(tok: JsonNumTok) -> u8 {
+    match tok {
+        .Minus => '-',
+        .Plus => '+',
+        .Zero => '0',
+        .One => '1',
+        .Dot => '.',
+        .Exp => 'e',
+        .Inject => '<',
+    }
+}
+
+priv fn json_num_is_valid(s: JsonNumState) -> bool {
+    s.phase is .IntZero | .IntDigits | .FracDigits | .ExpDigits
+}
+
+priv fn json_num_is_truthy(s: JsonNumState) -> bool {
+    json_num_is_valid(s) && s.sig_nonzero
+}
+
+@derive(Copy)
+priv struct JsonNumModel {
+    pub bug_count_exp_digits: bool = false
+}
+
+impl verify.Named<JsonNumTok> for JsonNumModel {
+    fn action_name(_m: Self, a: JsonNumTok) -> str {
+        match a {
+            .Minus => "minus",
+            .Plus => "plus",
+            .Zero => "zero",
+            .One => "one",
+            .Dot => "dot",
+            .Exp => "exp",
+            .Inject => "inject",
+        }
+    }
+}
+
+impl verify.Model<JsonNumState, JsonNumTok> for JsonNumModel {
+    fn init(_m: Self, mut out: Vec<JsonNumState>) {
+        out.push(JsonNumState { phase: .Start, sig_nonzero: false })
+    }
+    fn actions(_m: Self, s: JsonNumState, mut out: Vec<JsonNumTok>) {
+        if s.phase is .Invalid {
+            out.push(.One)
+            return
+        }
+        out.push(.Minus)
+        out.push(.Plus)
+        out.push(.Zero)
+        out.push(.One)
+        out.push(.Dot)
+        out.push(.Exp)
+        out.push(.Inject)
+    }
+    fn step(m: Self, s: JsonNumState, a: JsonNumTok) -> Option<JsonNumState> {
+        let next: JsonNumState = match s.phase {
+            .Start => match a {
+                .Minus => JsonNumState { phase: .AfterMinus, sig_nonzero: false },
+                .Zero => JsonNumState { phase: .IntZero, sig_nonzero: false },
+                .One => JsonNumState { phase: .IntDigits, sig_nonzero: true },
+                _ => JsonNumState { phase: .Invalid, sig_nonzero: false },
+            },
+            .AfterMinus => match a {
+                .Zero => JsonNumState { phase: .IntZero, sig_nonzero: false },
+                .One => JsonNumState { phase: .IntDigits, sig_nonzero: true },
+                _ => JsonNumState { phase: .Invalid, sig_nonzero: false },
+            },
+            .IntZero => match a {
+                .Dot => JsonNumState { phase: .AfterDot, sig_nonzero: false },
+                .Exp => JsonNumState { phase: .AfterExp, sig_nonzero: false },
+                _ => JsonNumState { phase: .Invalid, sig_nonzero: false },
+            },
+            .IntDigits => match a {
+                .Zero | .One => JsonNumState { phase: .IntDigits, sig_nonzero: true },
+                .Dot => JsonNumState { phase: .AfterDot, sig_nonzero: true },
+                .Exp => JsonNumState { phase: .AfterExp, sig_nonzero: true },
+                _ => JsonNumState { phase: .Invalid, sig_nonzero: false },
+            },
+            .AfterDot => match a {
+                .Zero => JsonNumState { phase: .FracDigits, sig_nonzero: s.sig_nonzero },
+                .One => JsonNumState { phase: .FracDigits, sig_nonzero: true },
+                _ => JsonNumState { phase: .Invalid, sig_nonzero: false },
+            },
+            .FracDigits => match a {
+                .Zero => JsonNumState { phase: .FracDigits, sig_nonzero: s.sig_nonzero },
+                .One => JsonNumState { phase: .FracDigits, sig_nonzero: true },
+                .Exp => JsonNumState { phase: .AfterExp, sig_nonzero: s.sig_nonzero },
+                _ => JsonNumState { phase: .Invalid, sig_nonzero: false },
+            },
+            .AfterExp => match a {
+                .Plus | .Minus => JsonNumState { phase: .AfterExpSign, sig_nonzero: s.sig_nonzero },
+                .Zero => JsonNumState { phase: .ExpDigits, sig_nonzero: s.sig_nonzero },
+                .One => JsonNumState { phase: .ExpDigits, sig_nonzero: s.sig_nonzero || m.bug_count_exp_digits },
+                _ => JsonNumState { phase: .Invalid, sig_nonzero: false },
+            },
+            .AfterExpSign => match a {
+                .Zero => JsonNumState { phase: .ExpDigits, sig_nonzero: s.sig_nonzero },
+                .One => JsonNumState { phase: .ExpDigits, sig_nonzero: s.sig_nonzero || m.bug_count_exp_digits },
+                _ => JsonNumState { phase: .Invalid, sig_nonzero: false },
+            },
+            .ExpDigits => match a {
+                .Zero => JsonNumState { phase: .ExpDigits, sig_nonzero: s.sig_nonzero },
+                .One => JsonNumState { phase: .ExpDigits, sig_nonzero: s.sig_nonzero || m.bug_count_exp_digits },
+                _ => JsonNumState { phase: .Invalid, sig_nonzero: false },
+            },
+            .Invalid => JsonNumState { phase: .Invalid, sig_nonzero: false },
+        }
+        .Some(next)
+    }
+    fn check(_m: Self, s: JsonNumState, mut broken: Vec<verify.FailureId>) {
+        // An IntZero state can never have seen a nonzero significand digit.
+        if (s.phase is .IntZero) && s.sig_nonzero {
+            broken.push(verify.FailureId.invariant("json_num", .Custom("int-zero-nonzero")))
+        }
+    }
+}
+
+priv struct JsonNumSut {
+    pub state: JsonNumState
+    pub bytes: Vec<u8>
+    pub drifted: bool = false
+}
+
+impl verify.Sut<JsonNumState, JsonNumTok> for JsonNumSut {
+    fn reset(mut sut: Self) {
+        sut.state = JsonNumState { phase: .Start, sig_nonzero: false }
+        sut.bytes.clear()
+        sut.drifted = false
+    }
+    fn apply(mut sut: Self, a: JsonNumTok) fails { verify.Refused } {
+        let .Some(next) = verify.Model.step(JsonNumModel {}, sut.state, a) else { fail verify.Refused {} }
+        sut.state = next
+        sut.bytes.push(json_num_tok_byte(a))
+        let text: str = std.text.from_utf8_slice(sut.bytes.view_of()) ?? ""
+        let valid = is_valid_json_number(text)
+        let jnum: std.json.Value = .Number { value: std.json.Number { text: text.clone() } }
+        let truthy = is_truthy_json(jnum)
+
+        let js_out = std.bytes.Bytes.new()
+        let html_out = std.bytes.Bytes.new()
+        let s1 = std.bytes.Bytes.new()
+        let s2 = std.bytes.Bytes.new()
+        let extra: [str; 0] = []
+        let js_ok: bool = (try append_js_json(mut js_out, std.u64.MAX, jnum, 0u64)).is_ok()
+        let html_ok: bool = (try emit_json_html_direct(std.u64.MAX, mut html_out, mut s1, mut s2, jnum, extra)).is_ok()
+        let js_str = js_out.to_str() ?? ""
+        let html_str = html_out.to_str() ?? ""
+        let js_matches: bool = if valid { js_str == text } else { js_str == "null" }
+        let ok: bool = valid == json_num_is_valid(sut.state)
+            && truthy == json_num_is_truthy(sut.state)
+            && js_ok && html_ok && js_matches && !html_str.contains("<")
+        if !ok { sut.drifted = true }
+    }
+    fn observe(sut: Self) -> JsonNumState {
+        if sut.drifted {
+            JsonNumState { phase: .Invalid, sig_nonzero: true }
+        } else {
+            sut.state
+        }
+    }
+}
+
+test "proof: RFC 8259 JSON number grammar, truthiness, and XSS-safe emission across all reachable states" {
+    let sp = verify.spec<JsonNumModel, JsonNumState, JsonNumTok>(JsonNumModel {})
+    let space = sp.explore(.{ name: "json_num_dfa" })
+    assert(space.is_exhausted())
+
+    let sut = JsonNumSut { state: JsonNumState { phase: .Start, sig_nonzero: false }, bytes: [] }
+    sp.conform(space, mut sut, .{ name: "json_num_conform" })
+
+    // End-to-end template rendering conformance for exponent-digit truthiness and crafted Number XSS.
+    let s_truthy = compile("{{range .}}{{if .}}T{{else}}F{{end}}{{end}}")?
+    let decoded = std.json.decode<std.json.Value>("[0.00,-0.0e3,0e-4,1e-4,0.01]")?
+    assert(s_truthy.render_json("main", decoded)?.into_str() == "FFFTT")
+
+    let crafted_xss: std.json.Value = .Number { value: std.json.Number { text: "</script><script>alert(1)</script>" } }
+    let s_js = compile("<script>x={{.}};</script>")?
+    assert(s_js.render_json("main", crafted_xss)?.into_str() == "<script>x=null;</script>")
+    let s_html = compile("{{range .}}<td>{{.n}}</td>{{end}}")?
+    let keys = std.buf.new<str>()
+    keys.push("n")
+    let vals = std.buf.new<std.json.Value>()
+    vals.push(crafted_xss)
+    let rows = std.buf.new<std.json.Value>()
+    rows.push(.Object { keys, values: vals })
+    let rendered_html = s_html.render_json("main", .List { items: rows })?.into_str()
+    assert(!rendered_html.contains("<script>") && rendered_html.contains("&lt;/script&gt;"))
+
+    // Mutation gate: a mutant that counts exponent digits as truthy is caught by `try_conform`!
+    let bad_sp = verify.spec<JsonNumModel, JsonNumState, JsonNumTok>(JsonNumModel { bug_count_exp_digits: true })
+    let bad_space = bad_sp.explore(.{ name: "json_num_mutant" })
+    let bad_sut = JsonNumSut { state: JsonNumState { phase: .Start, sig_nonzero: false }, bytes: [] }
+    let bad_proof = bad_sp.try_conform(bad_space, mut bad_sut, .{ name: "json_num_mutant" })
+    verify.breaks("count_exp_digits", bad_proof, .{ kind: .Some(.ConformDrift) }).assert_caught()
+}

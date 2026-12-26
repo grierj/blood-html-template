@@ -22,14 +22,18 @@ priv fn output_error(name: str) -> Error {
     make_err(.OutputTooLarge, name, 0, 0, "rendered output exceeds max_output_bytes")
 }
 
-priv fn output_end(start: u64, budget: u64) -> u64 {
+priv fn output_end(start: u64, budget: u64) -> u64
+    ensures { r => r >= start && r - start <= budget }
+{
     start + std.num.min(budget, std.u64.MAX - start)
 }
 
 // Bytes normally doubles its capacity and starts at 64. Near a tight limit,
 // allocate the final block exactly instead of growing past the budget.
 @cold
-priv fn grow_output(mut out: std.bytes.Bytes, limit: u64, want: u64) {
+priv fn grow_output(mut out: std.bytes.Bytes, limit: u64, want: u64)
+    requires out.len() <= want && want <= limit
+{
     if limit < 64 || want > limit / 2 {
         let next = std.bytes.Bytes.with_capacity(limit)
         next.push_bytes(out.view_of())
@@ -40,7 +44,9 @@ priv fn grow_output(mut out: std.bytes.Bytes, limit: u64, want: u64) {
 }
 
 @inline(always)
-priv fn require_room(mut out: std.bytes.Bytes, limit: u64, count: u64) fails { RenderLimit } {
+priv fn require_room(mut out: std.bytes.Bytes, limit: u64, count: u64) fails { RenderLimit }
+    requires out.len() <= limit
+{
     if count > limit - out.len() { fail .OutputBytes }
     let want = out.len() + count
     if want > out.cap() { grow_output(mut out, limit, want) }
@@ -77,16 +83,9 @@ priv fn append_u64(mut out: std.bytes.Bytes, limit: u64, n: u64) fails { RenderL
 // SIMD escapers can reserve six bytes per input byte. Use exact scalar
 // writes when that reservation would exceed the remaining space.
 @inline(always)
-priv fn can_escape_direct(out: std.bytes.Bytes, limit: u64, n: u64) -> bool {
-    // With a large budget the normal doubling policy is safe up to half
-    // the limit. Past that point use only already reserved space.
-    let safe_end = if limit >= 64 { limit / 2 } else { 0u64 }
-    let end = std.num.min(limit, std.num.max(safe_end, out.cap()))
-    n <= 0x2AAA_AAAA_AAAA_AAAAu64 && n * 6 <= end - out.len()
-}
-
-@inline(always)
-priv fn append_html(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails { RenderLimit } {
+priv fn append_html(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails { RenderLimit }
+    requires out.len() <= limit
+{
     let n: u64 = sb.len()
     if n == 0u64 { return }
     let first: u64 = find_html_stop(sb)
@@ -103,13 +102,17 @@ priv fn append_html(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails { Rend
 }
 
 @inline(always)
-priv fn can_escape_direct_add(out: std.bytes.Bytes, limit: u64, max_add: u64) -> bool {
+priv fn can_escape_direct_add(out: std.bytes.Bytes, limit: u64, max_add: u64) -> bool
+    requires out.len() <= limit
+{
     let safe_end = if limit >= 64 { limit / 2 } else { 0u64 }
     let end = std.num.min(limit, std.num.max(safe_end, out.cap()))
     max_add <= end - out.len()
 }
 
-priv fn append_js_string(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails { RenderLimit } {
+priv fn append_js_string(mut out: std.bytes.Bytes, limit: u64, sb: [u8]) fails { RenderLimit }
+    requires out.len() <= limit
+{
     let n: u64 = sb.len()
     if n == 0u64 { return }
     let first: u64 = std.bytes.find_stop_nibble(sb, 0u64, n, JS_STOP_LO_FULL, JS_STOP_HI_FULL)

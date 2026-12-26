@@ -1,0 +1,711 @@
+/// Formal verification proofs for `output.blood`, `vm.blood`, `builtin_args.blood`,
+/// `compile.blood`, `lex.blood`, and `ast.blood`:
+/// 1. `pkg/verify` exhaustive model + `Spec.conform` + `verify.breaks` for output
+///    budget accounting, capacity ceiling (`cap <= max(init_cap, limit)`), and atomic rollback.
+/// 2. `pkg/verify` exhaustive model + `Spec.liveness` (`Eventually(Done)`) + `verify.breaks`
+///    for fast-row `SpareWriter` pause/resume/fallback progress and termination.
+/// 3. Exhaustive `PathSlot` persistence across all 255 depths & spill reallocations.
+/// 4. Exhaustive Monomorphic Row PIC conformance (`find_map_field` / `find_json_field`)
+///    and malformed `std.json.Value.Object` shape safety.
+/// 5. Exhaustive 64-bit mixed integer/float/NaN comparison laws, `Value.Json` scalar
+///    unwrapping parity, `list_index`, and `slice_bound`.
+/// 6. Bytecode structural validator + `verify.compare` VM-vs-AST differential proof +
+///    lexer/parser soundness proofs (scientific notation, 2-var rejection, depth cap, atomic `add`).
+namespace html_template
+
+// ---------------------------------------------------------------------------
+// 1. Formal Model 6: Output Budget, Capacity Ceiling & Atomic Rollback
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv struct BudgetState {
+    pub len: u8
+    pub failed: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum BudgetAct {
+    Write1           // "a" (1 byte)
+    Write7           // "1234567" (7 bytes)
+    WriteHtmlDirty   // "<&" -> "&lt;&amp;" (9 bytes)
+    WriteJsDirty     // "\"<" -> "\\u0022\\u003c" (12 bytes)
+    Rollback         // truncate back to mark
+}
+
+priv fn budget_act_cost(a: BudgetAct) -> u8 {
+    match a {
+        .Write1 => 1u8,
+        .Write7 => 7u8,
+        .WriteHtmlDirty => 9u8,
+        .WriteJsDirty => 12u8,
+        .Rollback => 0u8,
+    }
+}
+
+@derive(Copy)
+priv struct BudgetModel {
+    pub mark: u8
+    pub limit: u8
+    pub bug_allow_overflow: bool = false
+}
+
+impl verify.Named<BudgetAct> for BudgetModel {
+    fn action_name(_m: Self, a: BudgetAct) -> str {
+        match a {
+            .Write1 => "write_1",
+            .Write7 => "write_7",
+            .WriteHtmlDirty => "write_html_dirty",
+            .WriteJsDirty => "write_js_dirty",
+            .Rollback => "rollback",
+        }
+    }
+}
+
+impl verify.Model<BudgetState, BudgetAct> for BudgetModel {
+    fn init(m: Self, mut out: Vec<BudgetState>) {
+        out.push(BudgetState { len: m.mark, failed: false })
+    }
+    fn actions(_m: Self, s: BudgetState, mut out: Vec<BudgetAct>) {
+        if s.failed {
+            out.push(.Rollback)
+            return
+        }
+        out.push(.Write1)
+        out.push(.Write7)
+        out.push(.WriteHtmlDirty)
+        out.push(.WriteJsDirty)
+        out.push(.Rollback)
+    }
+    fn step(m: Self, s: BudgetState, a: BudgetAct) -> Option<BudgetState> {
+        if a is .Rollback {
+            return .Some(BudgetState { len: m.mark, failed: false })
+        }
+        if s.failed { return .None }
+        let cost = budget_act_cost(a)
+        if !m.bug_allow_overflow && cost > m.limit - s.len {
+            return .Some(BudgetState { len: s.len, failed: true })
+        }
+        let next_len: u8 = if s.len + cost > m.limit { m.limit + 1u8 } else { s.len + cost }
+        .Some(BudgetState { len: next_len, failed: false })
+    }
+    fn check(m: Self, s: BudgetState, mut broken: Vec<verify.FailureId>) {
+        if s.len < m.mark || s.len > m.limit {
+            broken.push(verify.FailureId.invariant("output_budget", .Custom("len-out-of-bounds")))
+        }
+    }
+}
+
+priv struct BudgetSut {
+    pub mark: u64
+    pub limit: u64
+    pub init_cap: u64
+    pub out: std.bytes.Bytes
+    pub failed: bool = false
+    pub cap_violated: bool = false
+    pub prefix_violated: bool = false
+}
+
+priv fn make_budget_sut(mark: u64, limit: u64) -> BudgetSut {
+    let out = std.bytes.Bytes.with_capacity(mark)
+    for _ in 0u64..mark { out.push_byte('!') }
+    let init_cap = out.cap()
+    BudgetSut { mark, limit, init_cap, out }
+}
+
+impl verify.Sut<BudgetState, BudgetAct> for BudgetSut {
+    fn reset(mut sut: Self) {
+        sut.out = std.bytes.Bytes.with_capacity(sut.mark)
+        for _ in 0u64..sut.mark { sut.out.push_byte('!') }
+        sut.init_cap = sut.out.cap()
+        sut.failed = false
+        sut.cap_violated = false
+        sut.prefix_violated = false
+    }
+    fn apply(mut sut: Self, a: BudgetAct) fails { verify.Refused } {
+        if a is .Rollback {
+            sut.out.truncate(sut.mark)
+            sut.failed = false
+            // Verify caller prefix bytes are intact after rollback.
+            let v = sut.out.view_of()
+            if v.len() != sut.mark { sut.prefix_violated = true }
+            for i in 0u64..v.len() {
+                if v[i] != '!' { sut.prefix_violated = true }
+            }
+            return
+        }
+        if sut.failed { fail verify.Refused {} }
+        let before_len = sut.out.len()
+        let res: Result<(), RenderLimit> = match a {
+            .Write1 => try append_bytes(mut sut.out, sut.limit, b"a"),
+            .Write7 => try append_bytes(mut sut.out, sut.limit, b"1234567"),
+            .WriteHtmlDirty => try append_html(mut sut.out, sut.limit, b"<&"),
+            .WriteJsDirty => try append_js_string(mut sut.out, sut.limit, b"\"<"),
+            .Rollback => .Ok(()),
+        }
+        // Capacity ceiling invariant: `Bytes` must NEVER grow past `max(init_cap, limit)`!
+        let max_cap = std.num.max(sut.init_cap, sut.limit)
+        if sut.out.cap() > max_cap || sut.out.len() > sut.limit {
+            sut.cap_violated = true
+        }
+        if res is .Err(_) {
+            sut.failed = true
+            // Even before rollback, failed write must not exceed limit; restore to before_len for model tracking.
+            sut.out.truncate(before_len)
+        }
+    }
+    fn observe(sut: Self) -> BudgetState {
+        if sut.cap_violated || sut.prefix_violated {
+            BudgetState { len: 255u8, failed: true }
+        } else {
+            BudgetState { len: sut.out.len().to_u8(), failed: sut.failed }
+        }
+    }
+}
+
+test "proof: output budget capacity ceiling, exact fit, and atomic rollback conform exhaustively" {
+    // Test across tight (<64), exact power-of-2 (64), and large (>64) limits with caller prefixes.
+    for pair in [(0u8, 16u8), (4u8, 28u8), (4u8, 64u8), (4u8, 80u8)] {
+        let model = BudgetModel { mark: pair.0, limit: pair.1 }
+        let sp = verify.spec<BudgetModel, BudgetState, BudgetAct>(model)
+        let space = sp.explore(.{ name: "output_budget_dfa" })
+        assert(space.is_exhausted())
+
+        let sut = make_budget_sut(pair.0.to_u64(), pair.1.to_u64())
+        sp.conform(space, mut sut, .{ name: "output_budget_conform" })
+    }
+
+    // Mutation gate: allowing writes past `limit` must violate the safety invariant!
+    let bad_model = BudgetModel { mark: 4u8, limit: 16u8, bug_allow_overflow: true }
+    let bad_proof = verify.spec<BudgetModel, BudgetState, BudgetAct>(bad_model)
+        .try_explore(.{ name: "output_budget_mutant" }).verdict
+    verify.breaks("allow_overflow", bad_proof, .{ kind: .Some(.Custom("len-out-of-bounds")) }).assert_caught()
+
+    // Exhaustive boundary check on `output_end` saturating arithmetic.
+    for start in [0u64, 1u64, 64u64, std.u64.MAX - 10u64, std.u64.MAX] {
+        for budget in [0u64, 1u64, 10u64, 64u64, std.u64.MAX - 1u64, std.u64.MAX] {
+            let end = output_end(start, budget)
+            assert(end >= start && end - start <= budget)
+            if budget <= std.u64.MAX - start {
+                assert(end == start + budget)
+            } else {
+                assert(end == std.u64.MAX)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Formal Model 7: Fast-Row SpareWriter Pause/Resume Progress & Liveness
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv enum RowExecMode {
+    Fast
+    Fallback
+    Done
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct FastRowState {
+    pub row: u8
+    pub ip: u8
+    pub committed: u8
+    pub mode: RowExecMode
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum FastRowAct {
+    FastCommit
+    FastPause
+    FallbackFinishRow
+    StayDone
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum FastRowPred {
+    Finished
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum FastRowLaw {
+    ProgressFast
+    ProgressFallback
+}
+
+@derive(Copy)
+priv struct FastRowModel {
+    pub n_rows: u8
+    pub body_len: u8
+    pub bug_stutter_pause: bool = false
+}
+
+impl verify.Named<FastRowAct> for FastRowModel {
+    fn action_name(_m: Self, a: FastRowAct) -> str {
+        match a {
+            .FastCommit => "fast_commit",
+            .FastPause => "fast_pause",
+            .FallbackFinishRow => "fallback_finish_row",
+            .StayDone => "stay_done",
+        }
+    }
+}
+
+impl verify.Model<FastRowState, FastRowAct> for FastRowModel {
+    fn init(_m: Self, mut out: Vec<FastRowState>) {
+        out.push(FastRowState { row: 0u8, ip: 0u8, committed: 0u8, mode: .Fast })
+    }
+    fn actions(_m: Self, s: FastRowState, mut out: Vec<FastRowAct>) {
+        match s.mode {
+            .Fast => {
+                out.push(.FastCommit)
+                out.push(.FastPause)
+            },
+            .Fallback => {
+                out.push(.FallbackFinishRow)
+            },
+            .Done => {
+                out.push(.StayDone)
+            },
+        }
+    }
+    fn step(m: Self, s: FastRowState, a: FastRowAct) -> Option<FastRowState> {
+        match (s.mode, a) {
+            (.Fast, .FastCommit) => {
+                let next_committed = s.committed + 1u8
+                if s.ip + 1u8 < m.body_len {
+                    .Some(FastRowState { row: s.row, ip: s.ip + 1u8, committed: next_committed, mode: .Fast })
+                } else if s.row + 1u8 < m.n_rows {
+                    .Some(FastRowState { row: s.row + 1u8, ip: 0u8, committed: next_committed, mode: .Fast })
+                } else {
+                    .Some(FastRowState { row: m.n_rows, ip: 0u8, committed: next_committed, mode: .Done })
+                }
+            },
+            (.Fast, .FastPause) => {
+                if m.bug_stutter_pause {
+                    // Mutant: stays in Fast at the same (row, ip) forever without switching to Fallback!
+                    .Some(s)
+                } else {
+                    .Some(FastRowState { row: s.row, ip: s.ip, committed: s.committed, mode: .Fallback })
+                }
+            },
+            (.Fallback, .FallbackFinishRow) => {
+                let rem = m.body_len - s.ip
+                let next_committed = s.committed + rem
+                if s.row + 1u8 < m.n_rows {
+                    .Some(FastRowState { row: s.row + 1u8, ip: 0u8, committed: next_committed, mode: .Fast })
+                } else {
+                    .Some(FastRowState { row: m.n_rows, ip: 0u8, committed: next_committed, mode: .Done })
+                }
+            },
+            (.Done, .StayDone) => .Some(s),
+            _ => .None,
+        }
+    }
+    fn check(m: Self, s: FastRowState, mut broken: Vec<verify.FailureId>) {
+        let total = m.n_rows * m.body_len
+        let expected_committed = s.row * m.body_len + s.ip
+        if s.row > m.n_rows || s.ip >= m.body_len || s.committed != expected_committed {
+            broken.push(verify.FailureId.invariant("fast_row", .Custom("instruction-accounting")))
+        }
+        if (s.mode is .Done) && s.committed != total {
+            broken.push(verify.FailureId.invariant("fast_row", .Custom("incomplete-done")))
+        }
+    }
+}
+
+impl verify.Temporal<FastRowState, FastRowAct, FastRowPred, FastRowLaw> for FastRowModel {
+    fn holds(_m: Self, p: FastRowPred, s: FastRowState) -> bool {
+        match p {
+            .Finished => s.mode is .Done,
+        }
+    }
+    fn law(_m: Self, a: FastRowAct) -> Option<FastRowLaw> {
+        match a {
+            .FastCommit => .Some(.ProgressFast),
+            .FallbackFinishRow => .Some(.ProgressFallback),
+            _ => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: FastRowLaw) -> u8 {
+        match law {
+            .ProgressFast => 0u8,
+            .ProgressFallback => 1u8,
+        }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<FastRowPred>>, mut _fair: Vec<verify.Fairness<FastRowLaw>>) {
+        // Unconditional termination: even under an adversarial pause schedule (no fairness needed!),
+        // every execution must eventually reach `Done` with exact instruction accounting.
+        props.push(verify.Property.Eventually { pred: .Finished })
+    }
+}
+
+test "proof: fast-row SpareWriter pause/resume guarantees exact instruction accounting and Eventually(Done) liveness" {
+    let model = FastRowModel { n_rows: 3u8, body_len: 3u8 }
+    let sp = verify.spec<FastRowModel, FastRowState, FastRowAct>(model)
+    let space = sp.explore(.{ name: "fast_row_progress", deadlock: true })
+    assert(space.is_exhausted())
+    sp.liveness(space, .{ name: "fast_row_liveness" })
+
+    // Mutation gate: a fast-row loop that pauses without falling back violates liveness (`<>Done`)!
+    let bad_model = FastRowModel { n_rows: 2u8, body_len: 2u8, bug_stutter_pause: true }
+    let bad_sp = verify.spec<FastRowModel, FastRowState, FastRowAct>(bad_model)
+    let bad_space = bad_sp.explore(.{ name: "fast_row_mutant", deadlock: true })
+    let bad_live = bad_sp.try_liveness(bad_space, .{ name: "fast_row_mutant" })
+    verify.breaks("stutter_pause", bad_live, .{ kind: .Some(.Liveness) }).assert_caught()
+}
+
+// ---------------------------------------------------------------------------
+// 3. Exhaustive `PathSlot` Persistence & Spill-Storage Proof (depths 0..255)
+// ---------------------------------------------------------------------------
+
+test "proof: PathSlot preserves all 255 depths across inline-to-spill transitions and sibling growth" {
+    let spill: Vec<u32> = []
+    let snaps: Vec<PathSlot> = []
+    let cur = path_root()
+    snaps.push(cur)
+
+    for d in 0u32..255u32 {
+        let child_id: u32 = d * 7u32 + 3u32
+        cur = path_push(cur, mut spill, child_id)?
+        assert(cur.depth == (d + 1u32).to_u8())
+        assert(cur.temp_idx == NO_TEMP)
+        assert(path_step(cur, spill.view_of(), d.to_u8()) == child_id)
+        snaps.push(cur)
+    }
+
+    // 256th push MUST fail closed with RecursionLimit instead of wrapping u8 depth!
+    assert((try path_push(cur, mut spill, 999u32)) is .Err(e) && e.kind is .RecursionLimit)
+
+    // Fork sibling branches at depths 4, 5, and 10 to grow `spill` further (simulating range loops).
+    for fork_d in [4u64, 5u64, 10u64] {
+        let base = snaps[fork_d]
+        for sibling in 0u32..8u32 {
+            let forked = path_push(base, mut spill, 10000u32 + sibling)?
+            assert(path_step(forked, spill.view_of(), fork_d.to_u8()) == 10000u32 + sibling)
+        }
+    }
+
+    // EVERY earlier snapshot (0..=255) must retain its exact original prefix unchanged!
+    let sv = spill.view_of()
+    for d in 0u64..snaps.len() {
+        let p = snaps[d]
+        assert(p.depth.to_u64() == d)
+        for k in 0u64..d {
+            assert(path_step(p, sv, k.to_u8()) == (k.to_u32() * 7u32 + 3u32))
+        }
+    }
+
+    // End-to-end VM conformance: deep range variable preserves original value across spill growth.
+    let s = compile("{{$$first := .}}{{range $$i, $$v := .a.b.c.d}}{{if eq $$i 0}}{{$$first = $$v}}{{end}}{{end}}{{$$first}}")?
+    let j = std.json.decode<std.json.Value>("{\"a\":{\"b\":{\"c\":{\"d\":[\"first\",\"last\"]}}}}")?
+    assert(s.render_json("main", j)?.into_str() == "first")
+}
+
+// ---------------------------------------------------------------------------
+// 4. Exhaustive Monomorphic Row PIC & Malformed JSON Object Safety Proof
+// ---------------------------------------------------------------------------
+
+priv fn ref_linear_map_field(entries: [(str, Value)], field: str) -> Option<u32> {
+    for i in 0u64..entries.len() {
+        if entries[i].0 == field { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+test "proof: PIC lookup matches linear scan across all sizes, targets, and stale hints, and handles malformed JSON objects" {
+    let key_names: [str; 7] = ["k0", "k1", "k2", "k3", "k4", "k5", "absent"]
+    let hints: [u16; 10] = [0u16, 1u16, 2u16, 3u16, 4u16, 5u16, 6u16, 7u16, 100u16, 0xFFFFu16]
+
+    for sz in 0u64..7u64 {
+        let map_entries: Vec<(str, Value)> = []
+        let j_keys = std.buf.new<str>()
+        let j_vals = std.buf.new<std.json.Value>()
+        for i in 0u64..sz {
+            map_entries.push((key_names[i].clone(), Value.uint(i)))
+            j_keys.push(key_names[i].clone())
+            j_vals.push(.Number { value: std.json.Number { text: "$i" } })
+        }
+        let mv = map_entries.view_of()
+        for target in key_names {
+            let want = ref_linear_map_field(mv, target)
+            for h in hints {
+                let pic_m: u16 = h
+                let got_m = find_map_field(mv, target, mut pic_m)
+                assert(got_m == want)
+                if got_m is .Some(idx) {
+                    assert(idx.to_u64() < sz && mv[idx.to_u64()].0 == target && pic_m == idx.to_u16())
+                }
+                let pic_j: u16 = h
+                let got_j = find_json_field(j_keys, j_vals.len(), target, mut pic_j)
+                assert(got_j == want)
+                if got_j is .Some(idx) {
+                    assert(idx.to_u64() < sz && j_keys.get(idx.to_u64()) == target && pic_j == idx.to_u16())
+                }
+            }
+        }
+    }
+
+    // Malformed `std.json.Value.Object` with more keys than values must NEVER trap!
+    let bad_keys = std.buf.new<str>()
+    bad_keys.push("a")
+    bad_keys.push("b")
+    let bad_vals = std.buf.new<std.json.Value>()
+    bad_vals.push(.Str { value: "ok" })
+    let malformed_obj: std.json.Value = .Object { keys: bad_keys, values: bad_vals }
+    let s_obj = compile("{{.a}}|{{.b}}|{{len .}}|<script>x={{.}};</script>")?
+    assert(s_obj.render_json("main", malformed_obj)?.into_str() == "ok||1|<script>x={\"a\":\"ok\"};</script>")
+}
+
+// ---------------------------------------------------------------------------
+// 5. Exhaustive 64-Bit Mixed Numeric, NaN, and Value/JSON Parity Proofs
+// ---------------------------------------------------------------------------
+
+test "proof: 64-bit mixed integer/float/NaN comparison laws, list_index, slice_bound, and JSON scalar parity" {
+    let int_vals: [BuiltinArg; 10] = [
+        .Int { value: std.i64.MIN },
+        .Int { value: -1i64 },
+        .Int { value: 0i64 },
+        .Int { value: 1i64 },
+        .Int { value: std.i64.MAX },
+        .Uint { value: 0u64 },
+        .Uint { value: 1u64 },
+        .Uint { value: 9223372036854775807u64 },
+        .Uint { value: 9223372036854775808u64 },
+        .Uint { value: std.u64.MAX },
+    ]
+
+    // Exhaustive all-pairs (100 pairs) mixed signed/unsigned 64-bit laws.
+    for i in 0u64..10u64 {
+        let a = int_vals[i]
+        assert(val_eq(a, a))
+        assert(val_cmp(a, a) == .Some(0i32))
+        for j in 0u64..10u64 {
+            let b = int_vals[j]
+            // Symmetry of eq
+            assert(val_eq(a, b) == val_eq(b, a))
+            // Antisymmetry of cmp & exact agreement between eq and cmp == 0
+            let .Some(cab) = val_cmp(a, b) else { assert(false); return }
+            let .Some(cba) = val_cmp(b, a) else { assert(false); return }
+            assert(cab == -cba)
+            assert(val_eq(a, b) == (cab == 0i32))
+            // Negative signed ints are strictly less than every unsigned int
+            if a is .Int { value: x } && x < 0i64 && b is .Uint { .. } {
+                assert(cab == -1i32 && !val_eq(a, b))
+            }
+        }
+    }
+    // Critical 64-bit boundary: i64.MAX < 2^63 (no f64 precision loss!)
+    assert(val_cmp(.Int { value: std.i64.MAX }, .Uint { value: 9223372036854775808u64 }) == .Some(-1i32))
+    assert(!val_eq(.Int { value: std.i64.MAX }, .Uint { value: 9223372036854775808u64 }))
+
+    // NaN unorderedness law: val_cmp(NaN, x) == .None and val_eq(NaN, x) == false for every x!
+    let nan: f64 = 0.0 / 0.0
+    let inf: f64 = 1.0 / 0.0
+    let nan_arg: BuiltinArg = .Float { value: nan }
+    for x in [nan_arg, .Float { value: 0.0 }, .Float { value: 1.0 }, .Float { value: -1.0 }, .Float { value: inf }, .Int { value: 0i64 }] {
+        assert(!val_eq(nan_arg, x) && !val_eq(x, nan_arg))
+        assert(val_cmp(nan_arg, x) is .None && val_cmp(x, nan_arg) is .None)
+    }
+    // Non-finite floats in JS expression context must emit `null` (valid JS, no bare `inf`/`NaN` hazard).
+    let s_flt = compile("<script>x={{.}};</script>")?
+    assert(s_flt.render("main", Value.float(nan))?.into_str() == "<script>x=null;</script>")
+    assert(s_flt.render("main", Value.float(inf))?.into_str() == "<script>x=null;</script>")
+    assert(s_flt.render("main", Value.float(-inf))?.into_str() == "<script>x=null;</script>")
+
+    // End-to-end mixed 64-bit comparison + Value.Json scalar unwrapping + slice parity!
+    let s_cmp = compile("{{lt .a .b}}/{{gt .b .a}}/{{eq .a .b}}/{{gt .b -1}}")?
+    let data_cmp = Value.map([("a", Value.int(std.i64.MAX)), ("b", Value.uint(9223372036854775808u64))])
+    let json_cmp = std.json.decode<std.json.Value>("{\"a\":9223372036854775807,\"b\":9223372036854775808}")?
+    assert(s_cmp.render("main", data_cmp)?.into_str() == "true/true/false/true")
+    assert(s_cmp.render_json("main", json_cmp)?.into_str() == "true/true/false/true")
+
+    let s_idx = compile("{{eq (index .items 0) \"x\"}}|{{len (slice .items 1 3)}}|{{eq .num 42}}")?
+    let j_idx = std.json.decode<std.json.Value>("{\"items\":[\"x\",\"y\",\"z\"],\"num\":42}")?
+    let v_idx = Value.map([
+        ("items", Value.list([Value.str("x"), Value.str("y"), Value.str("z")])),
+        ("num", Value.encode(42i64)?),
+    ])
+    assert(s_idx.render_json("main", j_idx)?.into_str() == "true|2|true")
+    assert(s_idx.render("main", v_idx)?.into_str() == "true|2|true")
+
+    // `list_index` never traps on u64.MAX / i64.MIN; `slice_bound` always clamps to 0 <= lo <= hi <= len.
+    for len in [0u64, 1u64, 5u64] {
+        assert((try list_index(.Uint { value: std.u64.MAX }, len, "t")) is .Err(e) && e.kind is .Runtime)
+        assert((try list_index(.Int { value: std.i64.MIN }, len, "t")) is .Err(e) && e.kind is .Runtime)
+        assert((try list_index(.Int { value: -1i64 }, len, "t")) is .Err(e) && e.kind is .Runtime)
+        for lo_arg in int_vals {
+            for hi_arg in int_vals {
+                let args: [BuiltinArg; 3] = [.Null, lo_arg, hi_arg]
+                let lo = std.num.min(slice_bound(args, 1u64, 0u64), len)
+                let hi = std.num.clamp(slice_bound(args, 2u64, len), lo, len)
+                assert(lo <= hi && hi <= len)
+            }
+        }
+    }
+    // End-to-end oversized unsigned index test.
+    let s_oob = compile("{{index .items .i}}")?
+    let oob_data = Value.map([("items", Value.list([])), ("i", Value.uint(std.u64.MAX))])
+    assert((try s_oob.render("main", oob_data)) is .Err(e) && e.kind is .Runtime)
+}
+
+// ---------------------------------------------------------------------------
+// 6. Bytecode Structural Validator, Lexer/Parser Proofs & VM-vs-AST Differential
+// ---------------------------------------------------------------------------
+
+priv fn validate_sealed_bytecode(s: Sealed) -> bool {
+    let code_len: u64 = s.code.len()
+    let slab_len: u64 = s.lit_slab.len()
+    let fields_len: u64 = s.fields.len()
+    let chains_len: u64 = s.field_chains.len()
+    let pic_len: u64 = s.pic_count.to_u64()
+    let tmpls_len: u64 = s.templates.len()
+    if tmpls_len == 0u64 || code_len == 0u64 { return false }
+
+    for ti in 0u64..tmpls_len {
+        let t = s.templates[ti]
+        if t.entry_pc.to_u64() >= code_len { return false }
+        if t.est_bytes > 1_048_576u32 { return false }
+        let end_pc: u64 = if ti + 1u64 < tmpls_len { s.templates[ti + 1u64].entry_pc.to_u64() } else { code_len }
+        if end_pc <= t.entry_pc.to_u64() { return false }
+        // Every template must end with `Ret`.
+        if !(s.code[end_pc - 1u64] is .Ret) { return false }
+
+        for pc in t.entry_pc.to_u64()..end_pc {
+            match s.code[pc] {
+                .EmitLit { start, len } => {
+                    if start.to_u64() + len.to_u64() > slab_len { return false }
+                },
+                .EmitLitField1Html { lit_start, lit_len, field_id, pic_id, .. }
+                    | .EmitLitField1UrlAttr { lit_start, lit_len, field_id, pic_id }
+                    | .EmitLitField1Esc { lit_start, lit_len, field_id, pic_id, .. } => {
+                    if lit_start.to_u64() + lit_len.to_u64() > slab_len { return false }
+                    if field_id.to_u64() >= fields_len || pic_id.to_u64() >= pic_len { return false }
+                },
+                .EmitField1Esc { field_id, pic_id, .. } | .PushDotField1 { field_id, pic_id } | .GetField1 { field_id, pic_id } => {
+                    if field_id.to_u64() >= fields_len || pic_id.to_u64() >= pic_len { return false }
+                },
+                .EmitFieldChainEsc { seg_start, seg_len, pic_base, .. } | .GetFieldChain { seg_start, seg_len, pic_base } => {
+                    if seg_start.to_u64() + seg_len.to_u64() > chains_len { return false }
+                    if pic_base.to_u64() + seg_len.to_u64() > pic_len { return false }
+                },
+                .EmitVarEsc { var_slot, .. } | .PushVar { var_slot } | .StoreVar { var_slot } | .PopStoreVar { var_slot } => {
+                    if var_slot >= t.var_count { return false }
+                },
+                .PushInt { idx } => if idx.to_u64() >= s.const_ints.len() { return false },
+                .PushFloat { idx } => if idx.to_u64() >= s.const_floats.len() { return false },
+                .PushStr { idx } => if idx.to_u64() >= s.const_strs.len() { return false },
+                .CallUserFunc { fn_id, .. } => if fn_id.to_u64() >= s.funcs.len() { return false },
+                .CallTemplate { tmpl_id, .. } => if tmpl_id.to_u64() >= tmpls_len { return false },
+                .Jump { target } | .JumpIfFalse { target } | .ShortCircuit { target, .. } => {
+                    if target.to_u64() < t.entry_pc.to_u64() || target.to_u64() >= end_pc { return false }
+                },
+                .WithEnter { else_target } => {
+                    if else_target.to_u64() < t.entry_pc.to_u64() || else_target.to_u64() >= end_pc { return false }
+                },
+                .RangeEnter { else_target, body_end_pc, key_var, val_var, .. } => {
+                    if else_target.to_u64() < t.entry_pc.to_u64() || else_target.to_u64() >= end_pc { return false }
+                    if body_end_pc.to_u64() < pc + 1u64 || body_end_pc.to_u64() >= end_pc { return false }
+                    if key_var != NO_VAR && key_var >= t.var_count { return false }
+                    if val_var != NO_VAR && val_var >= t.var_count { return false }
+                },
+                .RangeNext { body_pc } => {
+                    if body_pc.to_u64() < t.entry_pc.to_u64() || body_pc.to_u64() >= end_pc { return false }
+                },
+                .RangeBreak { exit_pc } => {
+                    if exit_pc.to_u64() < t.entry_pc.to_u64() || exit_pc.to_u64() >= end_pc { return false }
+                },
+                _ => (),
+            }
+        }
+    }
+    true
+}
+
+test "proof: lexer/parser invariants, bytecode validator, and VM-vs-AST differential equivalence" {
+    // 1. Lexer scientific notation without decimal point (fixed Bug 4.8) & hex literals.
+    assert(compile("{{1e5}}")?.render("main", .Null)?.into_str() == "100000.0")
+    assert(compile("{{2.5e2}}")?.render("main", .Null)?.into_str() == "250.0")
+    assert(compile("{{0x10}}")?.render("main", .Null)?.into_str() == "16")
+
+    // 2. Two-variable bindings rejected outside `range` (fixed Bug 4.9).
+    assert((try compile("{{$$a, $$b := 1}}")) is .Err(e) && e.kind is .Syntax)
+    assert((try compile("{{if $$a, $$b := .}}x{{end}}")) is .Err(e) && e.kind is .Syntax)
+    assert((try compile("{{with $$a, $$b := .}}x{{end}}")) is .Err(e) && e.kind is .Syntax)
+
+    // 3. Chained `else if` / `else with` respects MAX_PARSE_DEPTH (fixed Bug 4.3).
+    let deep_if: str = "{{if .}}a"
+    for _ in 0u64..70u64 { deep_if.push("{{else if .}}b") }
+    deep_if.push("{{end}}")
+    assert((try compile(deep_if)) is .Err(e) && e.kind is .RecursionLimit)
+    let deep_with: str = "{{with .}}a"
+    for _ in 0u64..70u64 { deep_with.push("{{else with .}}b") }
+    deep_with.push("{{end}}")
+    assert((try compile(deep_with)) is .Err(e) && e.kind is .RecursionLimit)
+
+    // 4. Failed `Templates.add` does NOT mutate previously registered templates (fixed Bug 4.7).
+    let t = Templates.new()
+    t.add("base", "{{define \"part\"}}GOOD{{end}}{{template \"part\" .}}")?
+    assert((try t.add("broken", "{{define \"part\"}}CORRUPTED{{end}}{{if .}}unclosed")).is_err())
+    let sealed_atomic = t.seal()?
+    assert(validate_sealed_bytecode(sealed_atomic))
+    assert(sealed_atomic.render("base", .Null)?.into_str() == "GOOD")
+
+    // 5. Differential proof (`verify.compare`): Bytecode VM == AST walker AND passes bytecode validator!
+    let sample_data = Value.map([
+        ("flag", Value.bool(true)),
+        ("title", Value.str("Hi <Blood> & \"Friends\"")),
+        ("url", Value.str("https://example.com/?a=1&b=2")),
+        ("bad", Value.str("javascript:alert(1)")),
+        ("n", Value.int(-7i64)),
+        ("rows", Value.list([
+            Value.map([("name", Value.str("A&B")), ("url", Value.str("https://a.test/1"))]),
+            Value.map([("name", Value.str("<C>")), ("url", Value.str("javascript:x"))]),
+        ])),
+    ])
+
+    verify.compare<str, str>(
+        .{ name: "vm_vs_ast_differential", seed: 4242u64, trials: 60u64, shrink_replays: 64u64 },
+        { mut tape: std.Tape =>
+            let parts = tape.pick(4u64) + 1u64
+            let src: str = ""
+            for _ in 0u64..parts {
+                match tape.pick(9u64) {
+                    0u64 => src.push("<p>{{.title}}</p>"),
+                    1u64 => src.push("<a href=\"{{.url}}\">u</a>"),
+                    2u64 => src.push("<a href=\"{{.bad}}\">b</a>"),
+                    3u64 => src.push("<script>var x={{.n}};</script>"),
+                    4u64 => src.push("{{if .flag}}<span>{{.title}}</span>{{else}}<em>no</em>{{end}}"),
+                    5u64 => src.push("{{with .title}}<b>{{.}}</b>{{else}}none{{end}}"),
+                    6u64 => src.push("<ul>{{range .rows}}<li><a href=\"{{.url}}\">{{.name}}</a></li>{{end}}</ul>"),
+                    7u64 => src.push("<!-- stripped -->{{.n}}"),
+                    _ => src.push("<div title=\"{{.title}}\">{{len .rows}}</div>"),
+                }
+            }
+            src
+        },
+        { src: str =>
+            match (try compile(src)) {
+                .Ok(s) => {
+                    if !validate_sealed_bytecode(s) { return "INVALID_BYTECODE" }
+                    match (try s.render("main", sample_data)) {
+                        .Ok(h) => h.into_str(),
+                        .Err(e) => "ERR:${e.kind}",
+                    }
+                },
+                .Err(e) => "SEAL_ERR:${e.kind}",
+            }
+        },
+        { src: str =>
+            match (try build_ast_engine(src)) {
+                .Ok(eng) => {
+                    let out = std.bytes.Bytes.new()
+                    match (try ast_render_into(eng, sample_data, mut out)) {
+                        .Ok(_) => out.into_str() ?? "UTF8_ERR",
+                        .Err(e) => "ERR:${e.kind}",
+                    }
+                },
+                .Err(e) => "SEAL_ERR:${e.kind}",
+            }
+        },
+    )
+}

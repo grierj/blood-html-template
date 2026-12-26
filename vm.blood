@@ -191,8 +191,8 @@ priv fn find_map_field(entries: [(str, Value)], field: str, mut pic: u16) -> Opt
     .None
 }
 
-priv fn find_json_field(keys: buf<str>, field: str, mut pic: u16) -> Option<u32> {
-    let n: u64 = keys.len()
+priv fn find_json_field(keys: buf<str>, limit_n: u64, field: str, mut pic: u16) -> Option<u32> {
+    let n: u64 = std.num.min(keys.len(), limit_n)
     let hint: u64 = pic.to_u64()
     if hint < n && keys.get(hint) == field {
         return .Some(hint.to_u32())
@@ -233,8 +233,8 @@ priv fn emit_at_depth_json(
                 emit_at_depth_json(items.get(idx), path, spill, d + 1u8, limit, mut out, mut sb, mut sb2, esc, extra)?
             }
         },
-        .Object { keys: _, values } => {
-            if idx < values.len() {
+        .Object { keys, values } => {
+            if idx < std.num.min(keys.len(), values.len()) {
                 emit_at_depth_json(values.get(idx), path, spill, d + 1u8, limit, mut out, mut sb, mut sb2, esc, extra)?
             }
         },
@@ -289,7 +289,7 @@ priv fn find_field_at_depth_json(
 ) -> Option<u32> {
     if d == path.depth {
         return match cur {
-            .Object { keys, values: _ } => find_json_field(keys, field, mut pic),
+            .Object { keys, values } => find_json_field(keys, values.len(), field, mut pic),
             _ => .None,
         }
     }
@@ -298,8 +298,8 @@ priv fn find_field_at_depth_json(
         .List { items } => {
             if idx < items.len() { find_field_at_depth_json(items.get(idx), path, spill, d + 1u8, field, mut pic) } else { .None }
         },
-        .Object { keys: _, values } => {
-            if idx < values.len() { find_field_at_depth_json(values.get(idx), path, spill, d + 1u8, field, mut pic) } else { .None }
+        .Object { keys, values } => {
+            if idx < std.num.min(keys.len(), values.len()) { find_field_at_depth_json(values.get(idx), path, spill, d + 1u8, field, mut pic) } else { .None }
         },
         _ => .None,
     }
@@ -338,6 +338,7 @@ priv fn is_truthy_json(v: std.json.Value) -> bool {
         .Null => false,
         .Bool { value } => value,
         .Number { value } => {
+            if !is_valid_json_number(value.text) { return false }
             // The exponent cannot change whether the significand is zero.
             let digits: [u8] = value.text
             for b in digits {
@@ -348,7 +349,7 @@ priv fn is_truthy_json(v: std.json.Value) -> bool {
         },
         .Str { value } => !value.is_empty(),
         .List { items } => items.len() > 0u64,
-        .Object { keys, values: _ } => keys.len() > 0u64,
+        .Object { keys, values } => std.num.min(keys.len(), values.len()) > 0u64,
     }
 }
 
@@ -378,7 +379,7 @@ priv fn truthy_at_depth_json(cur: std.json.Value, path: PathSlot, spill: [u32], 
     let idx: u64 = path_step(path, spill, d).to_u64()
     match cur {
         .List { items } => if idx < items.len() { truthy_at_depth_json(items.get(idx), path, spill, d + 1u8) } else { false },
-        .Object { keys: _, values } => if idx < values.len() { truthy_at_depth_json(values.get(idx), path, spill, d + 1u8) } else { false },
+        .Object { keys, values } => if idx < std.num.min(keys.len(), values.len()) { truthy_at_depth_json(values.get(idx), path, spill, d + 1u8) } else { false },
         _ => false,
     }
 }
@@ -401,14 +402,14 @@ priv fn collection_at_depth_json(cur: std.json.Value, path: PathSlot, spill: [u3
         return match cur {
             .Str { value } => (0u8, value.len()),
             .List { items } => (1u8, items.len()),
-            .Object { keys, values: _ } => (2u8, keys.len()),
+            .Object { keys, values } => (2u8, std.num.min(keys.len(), values.len())),
             _ => (0u8, 0u64),
         }
     }
     let idx: u64 = path_step(path, spill, d).to_u64()
     match cur {
         .List { items } => if idx < items.len() { collection_at_depth_json(items.get(idx), path, spill, d + 1u8) } else { (0u8, 0u64) },
-        .Object { keys: _, values } => if idx < values.len() { collection_at_depth_json(values.get(idx), path, spill, d + 1u8) } else { (0u8, 0u64) },
+        .Object { keys, values } => if idx < std.num.min(keys.len(), values.len()) { collection_at_depth_json(values.get(idx), path, spill, d + 1u8) } else { (0u8, 0u64) },
         _ => (0u8, 0u64),
     }
 }
@@ -641,7 +642,9 @@ priv fn val_cmp(a: BuiltinArg, b: BuiltinArg) -> Option<i32> {
         },
         _ => {
             match (val_as_f64(a), val_as_f64(b)) {
-                (.Some(x), .Some(y)) => .Some(if x < y { -1i32 } else if x > y { 1i32 } else { 0i32 }),
+                (.Some(x), .Some(y)) => {
+                    if x < y { .Some(-1i32) } else if x > y { .Some(1i32) } else if x == y { .Some(0i32) } else { .None }
+                },
                 _ => .None,
             }
         },
@@ -672,7 +675,7 @@ priv fn val_len(v: BuiltinArg) -> i64 {
         .Json { value } => match value {
             .Str { value: s } => s.len().to_i64(),
             .List { items } => items.len().to_i64(),
-            .Object { keys, values: _ } => keys.len().to_i64(),
+            .Object { keys, values } => std.num.min(keys.len(), values.len()).to_i64(),
             _ => 0,
         },
         _ => 0,
@@ -838,15 +841,15 @@ priv fn index_arg(cur: view BuiltinArg, key: BuiltinArg, tmpl_name: str, limit: 
         .Json { value } => match value {
             .List { items } => {
                 let i = list_index(key, items.len(), tmpl_name)?
-                .Json { value: items.get(i) }
+                builtin_arg_json(items.get(i))
             },
             .Object { keys, values } => {
                 let i = if key is .Str { value: name } {
-                    find_json_field(keys, name, mut hint)
+                    find_json_field(keys, values.len(), name, mut hint)
                 } else {
-                    find_json_field(keys, index_key(key, limit)?, mut hint)
+                    find_json_field(keys, values.len(), index_key(key, limit)?, mut hint)
                 }
-                if i is .Some(j) { .Json { value: values.get(j.to_u64()) } } else { .Null }
+                if i is .Some(j) { builtin_arg_json(values.get(j.to_u64())) } else { .Null }
             },
             _ => .Null,
         },
@@ -927,6 +930,13 @@ priv fn eval_builtin_inner(id: BuiltinId, args: [BuiltinArg], tmpl_name: str, op
                     let selected = items.view_of()[lo..hi]
                     check_list_copy(mut budget, tmpl_name, selected, 0)?
                     .List { items: selected.to_vec() }
+                } else { .Null },
+                .Json { value } => if value is .List { items } {
+                    check_json_list_slice(mut budget, tmpl_name, items, lo, hi)?
+                    let out_items = std.buf.new<std.json.Value>()
+                    out_items.reserve(hi - lo)
+                    for k in lo..hi { out_items.push(items.get(k).clone()) }
+                    .Json { value: .List { items: move out_items } }
                 } else { .Null },
                 _ => .Null,
             }
@@ -1079,7 +1089,14 @@ priv fn emit_json_html_direct(
             let sb: [u8] = value
             append_html(mut out, limit, sb)?
         },
-        .Number { value } => append_bytes(mut out, limit, value.text)?,
+        .Number { value } => {
+            if is_valid_json_number(value.text) {
+                append_bytes(mut out, limit, value.text)?
+            } else {
+                let sb: [u8] = value.text
+                append_html(mut out, limit, sb)?
+            }
+        },
         .Bool { value } => append_bytes(mut out, limit, if value { "true" } else { "false" })?,
         .Null => (),
         _ => emit_json_html_cold(limit, mut out, mut s1, mut s2, v, extra)?,
@@ -1313,6 +1330,7 @@ priv fn spare_try_lit_json_html(mut w: std.bytes.SpareWriter, lit: [u8], v: std.
             true
         },
         .Number { value } => {
+            if !is_valid_json_number(value.text) { return false }
             let nb: [u8] = value.text
             if ll + nb.len() > w.remaining() { return false }
             if ll > 0u64 { w.push_bytes(lit) }
@@ -1585,7 +1603,7 @@ priv fn pic_miss_html_json(
     mut out: std.bytes.Bytes,
 ) fails { RenderLimit } {
     let pic: u16 = scratch.pic_hints[pic_id.to_u64()]
-    match find_json_field(keys, fname, mut pic) {
+    match find_json_field(keys, values.len(), fname, mut pic) {
         .Some(fi) => {
             scratch.pic_hints[pic_id.to_u64()] = pic
             emit_json_html_direct(limit, mut out, mut scratch.esc_scratch, mut scratch.esc_scratch2, values.get(fi.to_u64()), extra)?
@@ -1607,7 +1625,7 @@ priv fn pic_miss_esc_json(
     mut out: std.bytes.Bytes,
 ) fails { RenderLimit } {
     let pic: u16 = scratch.pic_hints[pic_id.to_u64()]
-    match find_json_field(keys, fname, mut pic) {
+    match find_json_field(keys, values.len(), fname, mut pic) {
         .Some(fi) => {
             scratch.pic_hints[pic_id.to_u64()] = pic
             emit_json(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, values.get(fi.to_u64()), extra)?
@@ -1634,7 +1652,7 @@ priv fn exec_row_fallback_json(
         .Object { keys, values } => {
             let keys_v = keys.view_of()
             let vals_v = values.view_of()
-            let n_ent: u64 = keys_v.len()
+            let n_ent: u64 = std.num.min(keys_v.len(), vals_v.len())
             for ip in start_ip..body_code.len() {
                 match body_code[ip] {
                     .EmitLit { start, len } => {
@@ -1826,7 +1844,7 @@ priv fn try_fast_list_at_depth_json(
     let idx: u64 = path_step(path, scratch.path_spill.view_of(), d).to_u64()
     match cur {
         .List { items } => if idx < items.len() { try_fast_list_at_depth_json(items.get(idx), path, d + 1u8, body_pc, body_end_pc, sealed, limit, rem_iters, mut scratch, mut out)? } else { (0u8, 0u64) },
-        .Object { keys: _, values } => if idx < values.len() { try_fast_list_at_depth_json(values.get(idx), path, d + 1u8, body_pc, body_end_pc, sealed, limit, rem_iters, mut scratch, mut out)? } else { (0u8, 0u64) },
+        .Object { keys, values } => if idx < std.num.min(keys.len(), values.len()) { try_fast_list_at_depth_json(values.get(idx), path, d + 1u8, body_pc, body_end_pc, sealed, limit, rem_iters, mut scratch, mut out)? } else { (0u8, 0u64) },
         _ => (0u8, 0u64),
     }
 }
@@ -2026,7 +2044,7 @@ priv fn exec_vm_inner(
                     if is_json {
                         if root_json is .Object { keys, values } {
                             let pic: u16 = scratch.pic_hints[pic_id.to_u64()]
-                            match find_json_field(keys, fname, mut pic) {
+                            match find_json_field(keys, values.len(), fname, mut pic) {
                                 .Some(fi) => {
                                     scratch.pic_hints[pic_id.to_u64()] = pic
                                     emit_json(mut out, limit, mut scratch.esc_scratch, mut scratch.esc_scratch2, esc, values.get(fi.to_u64()), extra)?

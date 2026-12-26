@@ -145,7 +145,9 @@ priv fn find_html_stop_long(sb: [u8]) -> u64 {
 
 @inline(always)
 @overflow(wrap)
-priv fn find_html_stop(sb: [u8]) -> u64 {
+priv fn find_html_stop(sb: [u8]) -> u64
+    ensures { r => r <= sb.len() }
+{
     let n: u64 = sb.len()
     if n < 16u64 {
         let i: u64 = 0u64
@@ -988,11 +990,50 @@ priv fn append_js_key(mut out: std.bytes.Bytes, limit: u64, key: str) fails { Re
     append_js_string(mut out, limit, key)?
 }
 
+/// Validate RFC 8259 JSON number grammar so manually constructed `std.json.Number`
+/// values can never inject raw HTML or JavaScript syntax.
+priv fn is_valid_json_number(s: str) -> bool {
+    let sb: [u8] = s
+    let n: u64 = sb.len()
+    if n == 0u64 { return false }
+    let i: u64 = 0u64
+    if sb[i] == '-' {
+        i += 1u64
+        if i >= n { return false }
+    }
+    if sb[i] == '0' {
+        i += 1u64
+    } else if sb[i] >= '1' && sb[i] <= '9' {
+        i += 1u64
+        while i < n && sb[i] >= '0' && sb[i] <= '9' { i += 1u64 }
+    } else {
+        return false
+    }
+    if i < n && sb[i] == '.' {
+        i += 1u64
+        if i >= n || sb[i] < '0' || sb[i] > '9' { return false }
+        while i < n && sb[i] >= '0' && sb[i] <= '9' { i += 1u64 }
+    }
+    if i < n && (sb[i] == 'e' || sb[i] == 'E') {
+        i += 1u64
+        if i < n && (sb[i] == '+' || sb[i] == '-') { i += 1u64 }
+        if i >= n || sb[i] < '0' || sb[i] > '9' { return false }
+        while i < n && sb[i] >= '0' && sb[i] <= '9' { i += 1u64 }
+    }
+    i == n
+}
+
 priv fn append_js_json(mut out: std.bytes.Bytes, limit: u64, v: std.json.Value, depth: u64) fails { RenderLimit } {
     match v {
         .Null => append_bytes(mut out, limit, b"null")?,
         .Bool { value } => append_bytes(mut out, limit, if value { "true" } else { "false" })?,
-        .Number { value } => append_bytes(mut out, limit, value.text)?,
+        .Number { value } => {
+            if is_valid_json_number(value.text) {
+                append_bytes(mut out, limit, value.text)?
+            } else {
+                append_bytes(mut out, limit, b"null")?
+            }
+        },
         .Str { value } => {
             append_byte(mut out, limit, '"')?
             append_js_string(mut out, limit, value)?
@@ -1009,8 +1050,9 @@ priv fn append_js_json(mut out: std.bytes.Bytes, limit: u64, v: std.json.Value, 
         },
         .Object { keys, values } => {
             if depth >= MAX_DATA_DEPTH { fail .DataDepth }
+            let pair_len = std.num.min(keys.len(), values.len())
             append_byte(mut out, limit, '{')?
-            for i in 0u64..keys.len() {
+            for i in 0u64..pair_len {
                 if i > 0u64 { append_byte(mut out, limit, ',')? }
                 append_byte(mut out, limit, '"')?
                 append_js_key(mut out, limit, keys.get(i))?
@@ -1036,7 +1078,13 @@ priv fn append_js_value(mut out: std.bytes.Bytes, limit: u64, v: Value, depth: u
         .Bool { value } => append_bytes(mut out, limit, if value { "true" } else { "false" })?,
         .Int { value } => append_i64(mut out, limit, value)?,
         .Uint { value } => append_u64(mut out, limit, value)?,
-        .Float { value } => append_bytes(mut out, limit, std.text.show(value))?,
+        .Float { value } => {
+            if !std.f64.is_finite(value) {
+                append_bytes(mut out, limit, b"null")?
+            } else {
+                append_bytes(mut out, limit, std.text.show(value))?
+            }
+        },
         .Str { value } => {
             append_byte(mut out, limit, '"')?
             append_js_string(mut out, limit, value)?
@@ -1315,10 +1363,16 @@ priv fn emit_buffered(
 
 priv fn emit_js_json_expression(mut out: std.bytes.Bytes, limit: u64, v: std.json.Value) fails { RenderLimit } {
     match v {
-        .Number { value } if value.text.starts_with("-") => {
-            append_byte(mut out, limit, '(')?
-            append_bytes(mut out, limit, value.text)?
-            append_byte(mut out, limit, ')')?
+        .Number { value } => {
+            if !is_valid_json_number(value.text) {
+                append_bytes(mut out, limit, b"null")?
+            } else if value.text.starts_with("-") {
+                append_byte(mut out, limit, '(')?
+                append_bytes(mut out, limit, value.text)?
+                append_byte(mut out, limit, ')')?
+            } else {
+                append_bytes(mut out, limit, value.text)?
+            }
         },
         _ => append_js_json(mut out, limit, v, 0)?,
     }
@@ -1333,13 +1387,17 @@ priv fn emit_js_expression(mut out: std.bytes.Bytes, limit: u64, v: Value) fails
             append_byte(mut out, limit, ')')?
         },
         .Float { value } => {
-            let text = std.text.show(value)
-            if text.starts_with("-") {
-                append_byte(mut out, limit, '(')?
-                append_bytes(mut out, limit, text)?
-                append_byte(mut out, limit, ')')?
+            if !std.f64.is_finite(value) {
+                append_bytes(mut out, limit, b"null")?
             } else {
-                append_bytes(mut out, limit, text)?
+                let text = std.text.show(value)
+                if text.starts_with("-") {
+                    append_byte(mut out, limit, '(')?
+                    append_bytes(mut out, limit, text)?
+                    append_byte(mut out, limit, ')')?
+                } else {
+                    append_bytes(mut out, limit, text)?
+                }
             }
         },
         _ => append_js_value(mut out, limit, v, 0)?,
@@ -1434,7 +1492,11 @@ priv fn emit_value(
         } else {
             s1.clear()
             emit_js_expression(mut s1, limit - out.len(), v)?
-            apply_step_bytes(mut out, limit, pipe.s1, s1.view_of(), extra_schemes)?
+            if pipe.standalone_unquoted && s1.len() == 0u64 {
+                append_bytes(mut out, limit, SENTINEL_UNSAFE)?
+            } else {
+                apply_step_bytes(mut out, limit, pipe.s1, s1.view_of(), extra_schemes)?
+            }
         }
         return
     }
