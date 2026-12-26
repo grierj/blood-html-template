@@ -51,6 +51,15 @@ jobs:
           clang --version
           blood --version
 
+      - name: Cache Blood packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/blood/v1/pkgs
+          key: blood-pkgs-${{ runner.os }}-${{ hashFiles('package.lock') }}
+
+      - name: Fetch packages
+        run: blood pkg fetch
+
       - name: Typecheck
         run: blood check --all-errors
 
