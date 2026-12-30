@@ -1,7 +1,7 @@
 /// Pure-Blood context-aware HTML template engine (`caps: []`), modeled on Go's `html/template`.
 Package {
     name: "html_template"
-    version: "0.1.2"
+    version: "0.1.3"
     src: "."
     caps: []
     test_caps: [.Fs, .Stdio, .Clock, .Env, .Process]
