@@ -142,8 +142,8 @@ impl verify.Sut<BudgetState, BudgetAct> for BudgetSut {
             .WriteJsDirty => try append_js_string(mut sut.out, sut.limit, b"\"<"),
             .Rollback => .Ok(()),
         }
-        // Capacity ceiling invariant: `Bytes` must NEVER grow past `max(init_cap, limit)`!
-        let max_cap = std.num.max(sut.init_cap, sut.limit)
+        // Capacity ceiling invariant: `Bytes` must NEVER grow past `max(init_cap, budget_cap_ceiling(limit))`!
+        let max_cap = std.num.max(sut.init_cap, budget_cap_ceiling(sut.limit))
         if sut.out.cap() > max_cap || sut.out.len() > sut.limit {
             sut.cap_violated = true
         }

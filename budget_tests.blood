@@ -1,5 +1,11 @@
 namespace html_template
 
+// Exact usable capacity the active allocator grants for a single `req`-byte
+// allocation (Blood 0.0.29+ rounds cached buffers up to their TLS size class).
+priv fn budget_cap_ceiling(req: u64) -> u64 {
+    if req == 0u64 { 0u64 } else { std.bytes.Bytes.with_capacity(req).cap() }
+}
+
 // Checking only the length would miss a large allocation hidden by rollback.
 test "budget bounds output capacity for literals, escaped fields and composite values" {
     let large: str = ""
@@ -7,6 +13,7 @@ test "budget bounds output capacity for literals, escaped fields and composite v
     let data = Value.map([("x", Value.str(large.clone()))])
     let json = std.json.decode<std.json.Value>("{\"x\":\"$large\"}")?
     let options = RenderOptions { max_output_bytes: 48 }
+    let cap_max = budget_cap_ceiling(52)
     for src in ["{{.x}}", "<script>x={{.}}</script>", "<a href=\"{{.x}}\">", "<p style=\"background:url('{{.x}}')\">", "{{.}}", "1234567890123456789012345678901234567890123456789"] {
         let s = compile(src)?
         let scratch = RenderScratch.new()
@@ -14,10 +21,10 @@ test "budget bounds output capacity for literals, escaped fields and composite v
         out.push_str("keep")
         let .Err(e) = try s.render_into_with("main", data, options, mut scratch, mut out) else { assert(false); return }
         assert(e.kind is .OutputTooLarge)
-        assert(out.cap() <= 52 && out.to_str()? == "keep")
+        assert(out.cap() <= cap_max && out.to_str()? == "keep")
         let .Err(j) = try s.render_json_into_with("main", json, options, mut scratch, mut out) else { assert(false); return }
         assert(j.kind is .OutputTooLarge)
-        assert(out.cap() <= 52 && out.to_str()? == "keep")
+        assert(out.cap() <= cap_max && out.to_str()? == "keep")
     }
 }
 
@@ -34,7 +41,7 @@ test "budget exact fits match unrestricted escapes and reuse existing prefixes" 
         assert(e.kind is .OutputTooLarge && out.to_str()? == "!")
         let exact = RenderOptions { max_output_bytes: expected.len() }
         s.render_into_with("main", value, exact, mut scratch, mut out)?
-        assert(out.to_str()? == "!$expected" && out.cap() <= expected.len() + 1)
+        assert(out.to_str()? == "!$expected" && out.cap() <= budget_cap_ceiling(expected.len() + 1))
     }
 }
 
@@ -43,12 +50,13 @@ test "budget limits fused rows on both engines and stops before later actions" {
     let data = Value.list([Value.map([("x", Value.str("&&&&&&&&&&"))])])
     let json = std.json.decode<std.json.Value>("[{\"x\":\"&&&&&&&&&&\"}]")?
     let opts = RenderOptions { max_output_bytes: 13 }
+    let cap_max = budget_cap_ceiling(13)
     let out = std.bytes.Bytes.new()
     let scratch = RenderScratch.new()
     let .Err(e) = try s.render_into_with("main", data, opts, mut scratch, mut out) else { assert(false); return }
-    assert(e.kind is .OutputTooLarge && out.cap() <= 13 && out.len() == 0)
+    assert(e.kind is .OutputTooLarge && out.cap() <= cap_max && out.len() == 0)
     let .Err(j) = try s.render_json_into_with("main", json, opts, mut scratch, mut out) else { assert(false); return }
-    assert(j.kind is .OutputTooLarge && out.cap() <= 13 && out.len() == 0)
+    assert(j.kind is .OutputTooLarge && out.cap() <= cap_max && out.len() == 0)
     let t = compile("x{{.absent}}")?
     let zero = RenderOptions { max_output_bytes: 0, strict_vars: true }
     let .Err(z) = try t.render_into_with("main", .Null, zero, mut scratch, mut out) else { assert(false); return }
@@ -75,7 +83,7 @@ test "budget AST rolls back output and counts nested iterations and calls" {
     let eng = build_ast_engine("[{{.}}]")?
     let opts = RenderOptions { max_output_bytes: 7 }
     let .Err(e) = try ast_render_into_with(eng, Value.str("&&"), opts, mut out) else { assert(false); return }
-    assert(e.kind is .OutputTooLarge && out.cap() <= 10 && out.to_str()? == "pre")
+    assert(e.kind is .OutputTooLarge && out.cap() <= budget_cap_ceiling(10) && out.to_str()? == "pre")
     let loops = build_ast_engine("{{range .}}a{{range .}}b{{end}}{{end}}")?
     let rows = Value.list([Value.list([Value.int(1), Value.int(2)])])
     let .Err(i) = try ast_render_into_with(loops, rows, RenderOptions { max_loop_iterations: 2 }, mut out) else { assert(false); return }
@@ -99,11 +107,12 @@ test "budget bounds scratch buffers for composed escapes and serialized collecti
     let schemes: [str; 0] = []
     let pipe = esc_pipe3(.UrlFilter, .CssText, .HtmlAttr)
     let data = Value.str(text.clone())
+    let cap_max = budget_cap_ceiling(32)
     let .Err(_) = try emit_value(mut out, 32, mut first, mut second, pipe, data, schemes) else { assert(false); return }
-    assert(first.cap() <= 32 && second.cap() <= 32 && out.cap() <= 32)
+    assert(first.cap() <= cap_max && second.cap() <= cap_max && out.cap() <= cap_max)
     let nested = Value.list([Value.str(move text)])
     let .Err(_) = try emit_value(mut out, 32, mut first, mut second, esc_pipe1(.HtmlText), nested, schemes) else { assert(false); return }
-    assert(first.cap() <= 32 && second.cap() <= 32 && out.cap() <= 32)
+    assert(first.cap() <= cap_max && second.cap() <= cap_max && out.cap() <= cap_max)
 }
 
 test "budget AST default depth and explicit map and printf limits" {
@@ -355,15 +364,17 @@ test "budget fast-row SpareWriter pause, resume, growth, and exact fit across Va
     let out = std.bytes.Bytes.with_capacity(80)
     out.push_str("PRE:")
     let short = RenderOptions { max_output_bytes: expected.len() - 1 }
+    let short_cap_max = budget_cap_ceiling(expected.len() + 3)
+    let exact_cap_max = budget_cap_ceiling(expected.len() + 4)
     let .Err(e1) = try s.render_into_with("main", data, short, mut scratch, mut out) else { assert(false); return }
-    assert(e1.kind is .OutputTooLarge && out.cap() <= expected.len() + 3 && out.to_str()? == "PRE:")
+    assert(e1.kind is .OutputTooLarge && out.cap() <= short_cap_max && out.to_str()? == "PRE:")
     let .Err(e2) = try s.render_json_into_with("main", json, short, mut scratch, mut out) else { assert(false); return }
-    assert(e2.kind is .OutputTooLarge && out.cap() <= expected.len() + 3 && out.to_str()? == "PRE:")
+    assert(e2.kind is .OutputTooLarge && out.cap() <= short_cap_max && out.to_str()? == "PRE:")
 
     let exact = RenderOptions { max_output_bytes: expected.len() }
     s.render_into_with("main", data, exact, mut scratch, mut out)?
-    assert(out.to_str()? == "PRE:$expected" && out.cap() <= expected.len() + 4)
+    assert(out.to_str()? == "PRE:$expected" && out.cap() <= exact_cap_max)
     out.truncate(4)
     s.render_json_into_with("main", json, exact, mut scratch, mut out)?
-    assert(out.to_str()? == "PRE:$expected" && out.cap() <= expected.len() + 4)
+    assert(out.to_str()? == "PRE:$expected" && out.cap() <= exact_cap_max)
 }
